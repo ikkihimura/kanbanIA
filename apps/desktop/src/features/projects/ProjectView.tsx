@@ -3,6 +3,7 @@ import type { Project } from "../../contracts/generated/Project";
 import { renameProject } from "../../shared/ipc/commands";
 import { useMutation } from "../../shared/ipc/useMutation";
 import { FieldError } from "../../shared/ui/FieldError";
+import { Tabs } from "../../shared/ui/Tabs";
 import { ColumnsSection } from "../columns/ColumnsSection";
 import { EpicsSection } from "../epics/EpicsSection";
 import { Board } from "../board/Board";
@@ -14,15 +15,15 @@ import { StoriesSection } from "../stories/StoriesSection";
 
 export type ProjectTab = "board" | "settings";
 
-const TABS: { key: ProjectTab; label: string }[] = [
-  { key: "board", label: "Tablero" },
-  { key: "settings", label: "Configuración" },
-];
+export type SettingsTab =
+  "stories" | "epics" | "columns" | "repositories" | "export" | "access";
 
 interface Props {
   project: Project;
   tab: ProjectTab;
   onTabChange: (tab: ProjectTab) => void;
+  settingsTab: SettingsTab;
+  onSettingsTabChange: (tab: SettingsTab) => void;
   onBack: () => void;
   onChanged: (project: Project) => void;
   onOpenStory: (storyId: string) => void;
@@ -34,6 +35,8 @@ export function ProjectView({
   project,
   tab,
   onTabChange,
+  settingsTab,
+  onSettingsTabChange,
   onBack,
   onChanged,
   onOpenStory,
@@ -159,76 +162,105 @@ export function ProjectView({
         projectId={project.id}
         onOpenStory={onOpenStory}
       />
-      <div role="tablist" aria-label="Vista del proyecto" className="tabs">
-        {TABS.map((t, index) => (
-          <button
-            key={t.key}
-            type="button"
-            role="tab"
-            id={`tab-${t.key}`}
-            className="tabs__tab"
-            aria-selected={tab === t.key}
-            aria-controls={tab === t.key ? `tabpanel-${t.key}` : undefined}
-            tabIndex={tab === t.key ? 0 : -1}
-            onClick={() => {
-              onTabChange(t.key);
-            }}
-            onKeyDown={(event) => {
-              const targets: Record<string, number> = {
-                ArrowLeft: (index - 1 + TABS.length) % TABS.length,
-                ArrowRight: (index + 1) % TABS.length,
-                Home: 0,
-                End: TABS.length - 1,
-              };
-              const to = targets[event.key];
-              if (to === undefined) return;
-              event.preventDefault();
-              const next = TABS[to];
-              if (!next) return;
-              onTabChange(next.key);
-              document.getElementById(`tab-${next.key}`)?.focus();
-            }}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-      <div
-        role="tabpanel"
-        id={`tabpanel-${tab}`}
-        aria-labelledby={`tab-${tab}`}
-        className="view"
-      >
-        {tab === "board" ? (
-          <Board
-            key={`board-${project.id}`}
-            projectId={project.id}
-            onOpenStory={onOpenStory}
-          />
-        ) : (
-          <>
-            <StoriesSection
-              key={`stories-${project.id}`}
-              projectId={project.id}
-              onOpenStory={onOpenStory}
-            />
-            <EpicsSection key={`epics-${project.id}`} projectId={project.id} />
-            <ColumnsSection
-              key={`columns-${project.id}`}
-              projectId={project.id}
-            />
-            <RepositoriesSection key={project.id} projectId={project.id} />
-            <ExportSection
-              key={`export-${project.id}`}
-              projectId={project.id}
-            />
-            <AgentAccessSection
-              key={`access-${project.id}`}
-              projectId={project.id}
-            />
-          </>
-        )}
-      </div>
+      <Tabs
+        label="Vista del proyecto"
+        idPrefix="project"
+        selected={tab}
+        onSelect={onTabChange}
+        panelClassName="view"
+        tabs={[
+          {
+            key: "board",
+            label: "Tablero",
+            content: (
+              <Board
+                key={`board-${project.id}`}
+                projectId={project.id}
+                onOpenStory={onOpenStory}
+              />
+            ),
+          },
+          {
+            key: "settings",
+            label: "Configuración",
+            content: (
+              // Los paneles ocultos siguen montados: un formulario a medias no se pierde al
+              // cambiar de pestaña.
+              <Tabs
+                label="Configuración del proyecto"
+                idPrefix="project-settings"
+                selected={settingsTab}
+                onSelect={onSettingsTabChange}
+                keepMounted
+                panelClassName="view"
+                tabs={[
+                  {
+                    key: "stories",
+                    label: "Historias",
+                    content: (
+                      <StoriesSection
+                        key={`stories-${project.id}`}
+                        projectId={project.id}
+                        onOpenStory={onOpenStory}
+                      />
+                    ),
+                  },
+                  {
+                    key: "epics",
+                    label: "Épicas",
+                    content: (
+                      <EpicsSection
+                        key={`epics-${project.id}`}
+                        projectId={project.id}
+                      />
+                    ),
+                  },
+                  {
+                    key: "columns",
+                    label: "Columnas",
+                    content: (
+                      <ColumnsSection
+                        key={`columns-${project.id}`}
+                        projectId={project.id}
+                      />
+                    ),
+                  },
+                  {
+                    key: "repositories",
+                    label: "Repositorios",
+                    content: (
+                      <RepositoriesSection
+                        key={project.id}
+                        projectId={project.id}
+                      />
+                    ),
+                  },
+                  {
+                    key: "export",
+                    label: "Exportar",
+                    content: (
+                      <ExportSection
+                        key={`export-${project.id}`}
+                        projectId={project.id}
+                      />
+                    ),
+                  },
+                  {
+                    key: "access",
+                    label: "Acceso de agentes",
+                    content: (
+                      <AgentAccessSection
+                        key={`access-${project.id}`}
+                        projectId={project.id}
+                      />
+                    ),
+                  },
+                ]}
+              />
+            ),
+          },
+        ]}
+      />
     </main>
   );
 }

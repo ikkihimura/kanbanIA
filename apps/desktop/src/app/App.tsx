@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { AppInfoPanel } from "../features/app-info/AppInfoPanel";
 import { BackupPanel } from "../features/backup/BackupPanel";
 import { RetentionPanel } from "../features/runs/RetentionPanel";
 import { RunSettingsPanel } from "../features/runs/RunSettingsPanel";
 import { CloseConfirmDialog } from "./CloseConfirmDialog";
+import { GearIcon } from "./GearIcon";
+import { SystemDialog, type SystemTab } from "./SystemDialog";
 import { Workspace } from "../features/projects/Workspace";
 import { StoragePanel } from "../features/storage-status/StoragePanel";
 import { getStorageStatus } from "../shared/ipc/commands";
@@ -19,6 +21,9 @@ export function App() {
   const [generation, setGeneration] = useState(0);
   const [restoring, setRestoring] = useState(false);
   const [notice, setNotice] = useState("");
+  const [systemOpen, setSystemOpen] = useState(false);
+  const [systemTab, setSystemTab] = useState<SystemTab>("storage");
+  const gearRef = useRef<HTMLButtonElement>(null);
   const backupProps = {
     onRestoring: setRestoring,
     onFinished: (message: string | null) => {
@@ -29,48 +34,94 @@ export function App() {
     },
   };
 
+  const closeSystem = useCallback(() => {
+    setSystemOpen(false);
+    // El foco vuelve al botón que abrió el diálogo (antes de que `inert` se retire, tras pintar).
+    requestAnimationFrame(() => gearRef.current?.focus());
+  }, []);
+
+  // Si el almacenamiento deja de estar listo, el diálogo desaparece: que no vuelva a abrirse
+  // solo cuando se recupere.
+  const [wasReady, setWasReady] = useState(ready);
+  if (ready !== wasReady) {
+    setWasReady(ready);
+    if (!ready) setSystemOpen(false);
+  }
+  const systemShown = ready && systemOpen;
+
   return (
     <div className="shell">
-      <CloseConfirmDialog />
-      <header className="shell__header">
-        <p className="shell__brand" aria-hidden="true">
-          Kanban IA
-          <span className="shell__cursor" />
-        </p>
-      </header>
-
-      <p role="status" className={notice ? "notice" : "visually-hidden"}>
-        {notice && `✓ ${notice}`}
-      </p>
-
-      {/* Sin almacenamiento listo no se muestran datos: solo el estado y la opción de reintentar. */}
-      {ready ? (
-        // Durante la restauración no se puede interactuar: ninguna escritura llega a mitad.
-        <div inert={restoring} aria-busy={restoring}>
-          <Workspace key={generation} />
-        </div>
-      ) : (
-        <main className="view">
-          <h1 className="view__title">Kanban IA</h1>
-          <StoragePanel {...storage} />
-          {storage.state.status === "ready" && (
-            <BackupPanel canCreate={false} {...backupProps} />
+      {/* Con el diálogo de sistema abierto, el resto de la app no es interactivo. */}
+      <div className="shell__app" inert={systemShown}>
+        <header className="shell__header">
+          <p className="shell__brand" aria-hidden="true">
+            Kanban IA
+            <span className="shell__cursor" />
+          </p>
+          {ready && (
+            <button
+              ref={gearRef}
+              type="button"
+              className="icon-button"
+              aria-label="Sistema"
+              title="Sistema"
+              aria-haspopup="dialog"
+              aria-expanded={systemOpen}
+              onClick={() => {
+                setSystemOpen(true);
+              }}
+            >
+              <GearIcon />
+            </button>
           )}
-        </main>
+        </header>
+
+        {/* Con el diálogo abierto, el aviso se muestra dentro de él (aquí sería inerte). */}
+        <p
+          role="status"
+          className={notice && !systemShown ? "notice" : "visually-hidden"}
+        >
+          {!systemShown && notice && `✓ ${notice}`}
+        </p>
+
+        {/* Sin almacenamiento listo no se muestran datos: solo el estado y la opción de reintentar. */}
+        {ready ? (
+          // Durante la restauración no se puede interactuar: ninguna escritura llega a mitad.
+          <div inert={restoring} aria-busy={restoring}>
+            <Workspace key={generation} />
+          </div>
+        ) : (
+          <main className="view">
+            <h1 className="view__title">Kanban IA</h1>
+            <StoragePanel {...storage} />
+            {storage.state.status === "ready" && (
+              <BackupPanel canCreate={false} {...backupProps} />
+            )}
+          </main>
+        )}
+      </div>
+
+      {/* Montado aunque esté cerrado: los paneles conservan borradores y su protección. */}
+      {ready && (
+        <SystemDialog
+          open={systemShown}
+          onClose={closeSystem}
+          restoring={restoring}
+          notice={notice}
+          tab={systemTab}
+          onTabChange={setSystemTab}
+          panels={{
+            storage: <StoragePanel {...storage} />,
+            backups: <BackupPanel canCreate {...backupProps} />,
+            runs: <RunSettingsPanel key={generation} />,
+            retention: <RetentionPanel key={generation} />,
+            about: <AppInfoPanel />,
+          }}
+        />
       )}
 
-      {ready && (
-        <details className="system">
-          <summary>Sistema</summary>
-          <div className="shell__panels">
-            <StoragePanel {...storage} />
-            <BackupPanel canCreate {...backupProps} />
-            <RunSettingsPanel key={generation} />
-            <RetentionPanel key={generation} />
-            <AppInfoPanel />
-          </div>
-        </details>
-      )}
+      {/* El último: la confirmación de cierre queda por encima de cualquier diálogo. */}
+      <CloseConfirmDialog />
     </div>
   );
 }

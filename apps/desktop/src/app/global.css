@@ -40,6 +40,11 @@ body {
   outline-offset: 2px;
 }
 
+/* `hidden` gana a cualquier `display` de clase (pestañas y diálogos ocultos). */
+[hidden] {
+  display: none !important;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -58,6 +63,10 @@ body {
 }
 
 .shell__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   margin-bottom: 24px;
 }
 
@@ -106,15 +115,27 @@ body {
   overflow-wrap: anywhere;
 }
 
-.system {
-  margin-top: 48px;
-  color: var(--color-muted);
+.icon-button {
+  display: inline-grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  color: var(--color-text);
+  background: var(--color-surface-raised);
+  border: none;
+  box-shadow: var(--pixel) var(--pixel) 0 0 var(--color-border);
+  cursor: pointer;
 }
 
-.system > summary {
-  cursor: pointer;
-  font-family: var(--font-mono);
-  margin-bottom: 16px;
+.icon-button:hover,
+.icon-button[aria-expanded="true"] {
+  color: var(--color-accent);
+}
+
+.icon-button:active {
+  transform: translate(var(--pixel), var(--pixel));
+  box-shadow: none;
 }
 
 /* ---------- paneles ---------- */
@@ -672,7 +693,7 @@ textarea[aria-invalid="true"] {
   max-width: 480px;
 }
 
-.modal p {
+.modal:not(.modal--system) p {
   margin: 0 0 16px;
 }
 
@@ -838,6 +859,7 @@ textarea {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   border-bottom: 2px solid var(--color-border);
 }
@@ -1018,6 +1040,41 @@ textarea {
 .card__move:disabled {
   cursor: not-allowed;
   opacity: 0.6;
+}
+
+/* Sistema: alto fijo para que cambiar de pestaña no haga saltar el diálogo. */
+.modal--system {
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  gap: 16px;
+  width: min(960px, 100%);
+  height: calc(100vh - 48px);
+  max-width: none;
+}
+
+.modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.modal__header .panel__title {
+  margin: 0;
+}
+
+/* Dentro del diálogo los paneles no llevan su propio marco: ya lo pone el diálogo. */
+.modal--system .panel {
+  padding: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.modal__body {
+  display: grid;
+  align-content: start;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .modal--wide {
@@ -1389,7 +1446,8 @@ fieldset.run-start__scenarios legend {
     animation: none;
   }
 
-  .button:active:not(:disabled) {
+  .button:active:not(:disabled),
+  .icon-button:active {
     transform: none;
   }
 

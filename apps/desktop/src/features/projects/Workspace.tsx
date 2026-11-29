@@ -8,7 +8,7 @@ import {
 import { ProjectList } from "./ProjectList";
 import { StoryEditor } from "../stories/StoryEditor";
 import { TeamView } from "../team/TeamView";
-import { ProjectView, type ProjectTab } from "./ProjectView";
+import { ProjectView, type ProjectTab, type SettingsTab } from "./ProjectView";
 
 type View =
   | { kind: "starting" }
@@ -24,6 +24,7 @@ export function Workspace() {
   const latestOpen = useRef(0);
   // La pestaña del proyecto se conserva al abrir una historia y volver.
   const [tab, setTab] = useState<ProjectTab>("board");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("stories");
 
   useEffect(() => {
     let cancelled = false;
@@ -136,6 +137,8 @@ export function Workspace() {
             notice={view.notice}
             tab={tab}
             onTabChange={setTab}
+            settingsTab={settingsTab}
+            onSettingsTabChange={setSettingsTab}
             onBack={backToList}
             onChanged={replaceProject}
             onOpenStory={(storyId) => {
