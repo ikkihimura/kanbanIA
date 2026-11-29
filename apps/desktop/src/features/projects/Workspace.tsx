@@ -5,6 +5,11 @@ import {
   getLastOpenedProject,
   openProject,
 } from "../../shared/ipc/commands";
+import { LeaveConfirmDialog } from "../../shared/ui/LeaveConfirmDialog";
+import {
+  UnsavedScopeProvider,
+  useUnsavedScope,
+} from "../../shared/ui/useUnsavedChangesGuard";
 import { ProjectList } from "./ProjectList";
 import { StoryEditor } from "../stories/StoryEditor";
 import { TeamView } from "../team/TeamView";
@@ -25,6 +30,12 @@ export function Workspace() {
   // La pestaña del proyecto se conserva al abrir una historia y volver.
   const [tab, setTab] = useState<ProjectTab>("board");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("stories");
+  // Borradores del proyecto abierto (configuración): salir de él los perdería.
+  const unsaved = useUnsavedScope();
+  const [pendingLeave, setPendingLeave] = useState<{
+    go: () => void;
+    returnFocus: Element | null;
+  } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -70,6 +81,15 @@ export function Workspace() {
     setView({ kind: "list" });
   }, []);
 
+  /** Navegación que desmonta el proyecto o su pestaña: con borradores, pregunta antes. */
+  function guardLeave(go: () => void) {
+    if (view.kind === "project" && unsaved.dirty) {
+      setPendingLeave({ go, returnFocus: document.activeElement });
+    } else {
+      go();
+    }
+  }
+
   const replaceProject = useCallback((project: Project) => {
     setView({ kind: "project", project });
   }, []);
@@ -94,7 +114,11 @@ export function Workspace() {
         className="main-nav__item"
         aria-current={current === "team" ? "page" : undefined}
         onClick={() => {
-          if (view.kind !== "team") setView({ kind: "team", from: view });
+          if (view.kind !== "team") {
+            guardLeave(() => {
+              setView({ kind: "team", from: view });
+            });
+          }
         }}
       >
         Equipo
@@ -102,64 +126,99 @@ export function Workspace() {
     </nav>
   );
 
-  switch (view.kind) {
-    case "starting":
-      return (
-        <p className="view" role="status">
-          Abriendo…
-        </p>
-      );
-    case "team":
-      return (
-        <>
-          {nav("team")}
-          <TeamView />
-        </>
-      );
-    case "list":
-      return (
-        <>
-          {nav("projects")}
-          {view.notice && (
-            <p className="view panel__error" role="alert">
-              {view.notice}
-            </p>
-          )}
-          <ProjectList onOpen={open} />
-        </>
-      );
-    case "project":
-      return (
-        <>
-          {nav("projects")}
-          <ProjectView
-            project={view.project}
-            notice={view.notice}
-            tab={tab}
-            onTabChange={setTab}
-            settingsTab={settingsTab}
-            onSettingsTabChange={setSettingsTab}
-            onBack={backToList}
-            onChanged={replaceProject}
+  return (
+    <>
+      {renderView()}
+      {pendingLeave && (
+        <LeaveConfirmDialog
+          what="la configuración del proyecto"
+          onStay={() => {
+            const { returnFocus } = pendingLeave;
+            setPendingLeave(null);
+            if (returnFocus instanceof HTMLElement) returnFocus.focus();
+          }}
+          onLeave={() => {
+            const { go } = pendingLeave;
+            setPendingLeave(null);
+            go();
+          }}
+        />
+      )}
+    </>
+  );
+
+  function renderView() {
+    switch (view.kind) {
+      case "starting":
+        return (
+          <p className="view" role="status">
+            Abriendo…
+          </p>
+        );
+      case "team":
+        return (
+          <>
+            {nav("team")}
+            <TeamView />
+          </>
+        );
+      case "list":
+        return (
+          <>
+            {nav("projects")}
+            {view.notice && (
+              <p className="view panel__error" role="alert">
+                {view.notice}
+              </p>
+            )}
+            <ProjectList onOpen={open} />
+          </>
+        );
+      case "project":
+        return (
+          <>
+            {nav("projects")}
+            <UnsavedScopeProvider value={unsaved.api}>
+              <ProjectView
+                project={view.project}
+                notice={view.notice}
+                tab={tab}
+                onTabChange={(next) => {
+                  if (next !== tab) {
+                    guardLeave(() => {
+                      setTab(next);
+                    });
+                  }
+                }}
+                settingsTab={settingsTab}
+                onSettingsTabChange={setSettingsTab}
+                onBack={() => {
+                  guardLeave(backToList);
+                }}
+                onChanged={replaceProject}
+                onOpenStory={(storyId) => {
+                  guardLeave(() => {
+                    setView({ kind: "story", project: view.project, storyId });
+                  });
+                }}
+              />
+            </UnsavedScopeProvider>
+          </>
+        );
+      case "story":
+        return (
+          <StoryEditor
+            key={view.storyId}
+            projectId={view.project.id}
+            storyId={view.storyId}
+            onBack={(notice) => {
+              setView({ kind: "project", project: view.project, notice });
+            }}
             onOpenStory={(storyId) => {
               setView({ kind: "story", project: view.project, storyId });
             }}
           />
-        </>
-      );
-    case "story":
-      return (
-        <StoryEditor
-          key={view.storyId}
-          projectId={view.project.id}
-          storyId={view.storyId}
-          onBack={(notice) => {
-            setView({ kind: "project", project: view.project, notice });
-          }}
-          onOpenStory={(storyId) => {
-            setView({ kind: "story", project: view.project, storyId });
-          }}
-        />
-      );
+        );
+    }
   }
 }

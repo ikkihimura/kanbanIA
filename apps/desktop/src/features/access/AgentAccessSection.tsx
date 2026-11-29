@@ -10,6 +10,7 @@ import {
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { useMutation } from "../../shared/ipc/useMutation";
 import { formatDateTime } from "../../shared/ui/format";
+import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
 interface Props {
   projectId: string;
@@ -37,6 +38,8 @@ export function AgentAccessSection({ projectId }: Props) {
     agentName: string;
   } | null>(null);
   const [copied, setCopied] = useState<"idle" | "ok" | "failed">("idle");
+  // El token recién creado solo se muestra una vez: salir sin guardarlo lo pierde.
+  useUnsavedChangesGuard(created !== null);
   const [confirm, setConfirm] = useState<AgentCredential | null>(null);
   const [message, setMessage] = useState("");
   const tokenRef = useRef<HTMLInputElement>(null);

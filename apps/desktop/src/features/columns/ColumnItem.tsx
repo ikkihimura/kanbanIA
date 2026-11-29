@@ -9,6 +9,7 @@ import {
 import { useMutation } from "../../shared/ipc/useMutation";
 import { CATEGORY_LABEL, cardsLabel, parseWip } from "./categories";
 import { ColumnFields, type ColumnDraft } from "./ColumnFields";
+import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
 export interface FocusTarget {
   id: string;
@@ -40,6 +41,13 @@ export function ColumnItem({
   const [localError, setLocalError] = useState<UiError | null>(null);
   const [destination, setDestination] = useState("");
   const update = useMutation(updateColumn);
+  const saved = toDraft(column);
+  useUnsavedChangesGuard(
+    mode === "editing" &&
+      (draft.name !== saved.name ||
+        draft.category !== saved.category ||
+        draft.wip !== saved.wip),
+  );
   const reorder = useMutation(reorderColumn);
   const remove = useMutation(deleteColumn);
   const destinationId = useId();

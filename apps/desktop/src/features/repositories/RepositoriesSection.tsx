@@ -8,6 +8,7 @@ import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { useMutation } from "../../shared/ipc/useMutation";
 import { FolderField } from "./FolderField";
 import { RepositoryItem } from "./RepositoryItem";
+import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
 interface Props {
   projectId: string;
@@ -19,6 +20,7 @@ export function RepositoriesSection({ projectId }: Props) {
   const [path, setPath] = useState("");
   const requestId = useRef(newRequestId());
   const link = useMutation(linkRepository);
+  useUnsavedChangesGuard(path.trim() !== "");
   const [announcement, setAnnouncement] = useState("");
   const titleRef = useRef<HTMLHeadingElement>(null);
 

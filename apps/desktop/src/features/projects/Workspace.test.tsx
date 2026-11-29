@@ -1,8 +1,10 @@
 import { render, screen, within } from "@testing-library/react";
+import { useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "../../contracts/generated/Project";
 import * as commands from "../../shared/ipc/commands";
+import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 import { Workspace } from "./Workspace";
 
 // Las secciones se sustituyen por marcadores: se prueba la navegación por pestañas, no cada
@@ -11,24 +13,40 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof commands>()),
   getLastOpenedProject: vi.fn(),
   openProject: vi.fn(),
+  setUnsavedChanges: vi.fn(),
 }));
 
+// Cada marcador tiene un campo que cuenta como borrador, como los formularios reales.
 function section(name: string) {
-  return ({ onOpenStory }: { onOpenStory?: (id: string) => void }) => (
-    <div>
-      <input aria-label={`Borrador de ${name}`} />
-      {onOpenStory && (
-        <button
-          type="button"
-          onClick={() => {
-            onOpenStory("s1");
+  return function Section({
+    onOpenStory,
+  }: {
+    onOpenStory?: (id: string) => void;
+  }) {
+    const [value, setValue] = useState("");
+    useUnsavedChangesGuard(value !== "");
+    return (
+      <div>
+        <input
+          aria-label={`Borrador de ${name}`}
+          value={value}
+          onChange={(event) => {
+            setValue(event.target.value);
           }}
-        >
-          Abrir historia desde {name}
-        </button>
-      )}
-    </div>
-  );
+        />
+        {onOpenStory && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenStory("s1");
+            }}
+          >
+            Abrir historia desde {name}
+          </button>
+        )}
+      </div>
+    );
+  };
 }
 
 vi.mock("../board/Board", () => ({ Board: section("tablero") }));
@@ -51,6 +69,10 @@ vi.mock("../portability/ExportSection", () => ({
 vi.mock("../access/AgentAccessSection", () => ({
   AgentAccessSection: section("acceso"),
 }));
+vi.mock("./ProjectList", () => ({
+  ProjectList: () => <p>Lista de proyectos</p>,
+}));
+vi.mock("../team/TeamView", () => ({ TeamView: () => <p>Vista de equipo</p> }));
 vi.mock("../stories/StoryEditor", () => ({
   StoryEditor: ({ onBack }: { onBack: () => void }) => (
     <button
@@ -75,6 +97,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocked.getLastOpenedProject.mockResolvedValue(project);
   mocked.openProject.mockResolvedValue(project);
+  mocked.setUnsavedChanges.mockResolvedValue(undefined);
 });
 
 async function openSettings() {
@@ -146,5 +169,86 @@ describe("Workspace: configuración del proyecto", () => {
       "true",
     );
     expect(screen.getByLabelText("Borrador de columnas")).toBeVisible();
+  });
+});
+
+describe("Workspace: salir de la configuración con cambios sin guardar", () => {
+  async function withDraft() {
+    const user = await openSettings();
+    await user.click(screen.getByRole("tab", { name: "Épicas" }));
+    await user.type(screen.getByLabelText("Borrador de épicas"), "E-nueva");
+    return user;
+  }
+
+  it("ir al tablero pregunta; «Seguir editando» conserva pestaña, borrador y foco", async () => {
+    const user = await withDraft();
+    screen.getByRole("tab", { name: "Configuración" }).focus();
+    await user.keyboard("{ArrowLeft}");
+
+    const dialog = screen.getByRole("alertdialog", {
+      name: "Cambios sin guardar",
+    });
+    expect(dialog).toHaveTextContent(
+      "Hay cambios sin guardar en la configuración del proyecto",
+    );
+    expect(
+      within(dialog).getByRole("button", { name: "Seguir editando" }),
+    ).toHaveFocus();
+
+    await user.click(
+      within(dialog).getByRole("button", { name: "Seguir editando" }),
+    );
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByRole("tab", { name: "Configuración" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("tab", { name: "Configuración" })).toHaveFocus();
+    expect(screen.getByLabelText("Borrador de épicas")).toHaveValue("E-nueva");
+  });
+
+  it("Escape también se queda; «Salir sin guardar» va al tablero", async () => {
+    const user = await withDraft();
+    await user.click(screen.getByRole("tab", { name: "Tablero" }));
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByLabelText("Borrador de épicas")).toHaveValue("E-nueva");
+
+    await user.click(screen.getByRole("tab", { name: "Tablero" }));
+    await user.click(screen.getByRole("button", { name: "Salir sin guardar" }));
+    expect(screen.getByRole("tab", { name: "Tablero" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // Sin borrador ya no pregunta al volver.
+    await user.click(screen.getByRole("tab", { name: "Configuración" }));
+    await user.click(screen.getByRole("tab", { name: "Tablero" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("abrir una historia, volver a la lista o ir a Equipo también preguntan", async () => {
+    const user = await withDraft();
+    await user.click(screen.getByRole("tab", { name: "Historias" }));
+    await user.click(
+      screen.getByRole("button", { name: "Abrir historia desde historias" }),
+    );
+    expect(screen.getByRole("alertdialog")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Seguir editando" }));
+
+    await user.click(screen.getByRole("button", { name: "← Proyectos" }));
+    expect(screen.getByRole("alertdialog")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Seguir editando" }));
+
+    await user.click(screen.getByRole("button", { name: "Equipo" }));
+    expect(screen.getByRole("alertdialog")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Salir sin guardar" }));
+    expect(screen.getByText("Vista de equipo")).toBeVisible();
+  });
+
+  it("sin borradores no pregunta", async () => {
+    const user = await openSettings();
+    await user.click(screen.getByRole("button", { name: "← Proyectos" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByText("Lista de proyectos")).toBeVisible();
   });
 });

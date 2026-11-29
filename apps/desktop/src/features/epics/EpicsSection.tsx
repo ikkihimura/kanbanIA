@@ -10,6 +10,7 @@ import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { useMutation } from "../../shared/ipc/useMutation";
 import { FieldError } from "../../shared/ui/FieldError";
 import { EpicProgressBar } from "./EpicProgressBar";
+import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
 interface Props {
   projectId: string;
@@ -21,6 +22,7 @@ export function EpicsSection({ projectId }: Props) {
   const [title, setTitle] = useState("");
   const requestId = useRef(newRequestId());
   const create = useMutation(createEpic);
+  useUnsavedChangesGuard(title.trim() !== "");
   const [announcement, setAnnouncement] = useState("");
 
   const reload = useCallback(() => {
@@ -132,6 +134,10 @@ function EpicItem({
     description: epic.description,
   });
   const update = useMutation(updateEpic);
+  useUnsavedChangesGuard(
+    editing &&
+      (draft.title !== epic.title || draft.description !== epic.description),
+  );
   const label = `E-${String(epic.number)} ${epic.title}`;
 
   async function handleSave() {

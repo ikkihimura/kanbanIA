@@ -10,6 +10,7 @@ import { useMutation } from "../../shared/ipc/useMutation";
 import { parseWip } from "./categories";
 import { ColumnFields, type ColumnDraft } from "./ColumnFields";
 import { ColumnItem, type FocusTarget } from "./ColumnItem";
+import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
 interface Props {
   projectId: string;
@@ -26,6 +27,7 @@ export function ColumnsSection({ projectId }: Props) {
   const [localError, setLocalError] = useState<UiError | null>(null);
   const requestId = useRef(newRequestId());
   const create = useMutation(createColumn);
+  useUnsavedChangesGuard(draft.name.trim() !== "" || draft.wip.trim() !== "");
   // Tras reordenar, devolver el foco al mismo botón de la columna movida.
   const pendingFocus = useRef<FocusTarget | null>(null);
 

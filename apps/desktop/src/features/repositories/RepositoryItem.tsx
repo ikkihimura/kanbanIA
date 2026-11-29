@@ -7,6 +7,7 @@ import {
 } from "../../shared/ipc/commands";
 import { useMutation } from "../../shared/ipc/useMutation";
 import { FolderField } from "./FolderField";
+import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
 const STATUS_LABEL: Record<RepositoryStatus, string> = {
   available: "Disponible",
@@ -34,6 +35,7 @@ export function RepositoryItem({
   const [mode, setMode] = useState<Mode>("idle");
   const [path, setPath] = useState(repository.path);
   const relocate = useMutation(relocateRepository);
+  useUnsavedChangesGuard(mode === "relocating" && path !== repository.path);
   const unlink = useMutation(unlinkRepository);
   const healthy = repository.status === "available";
 

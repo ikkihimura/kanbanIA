@@ -15,6 +15,7 @@ import { useMutation } from "../../shared/ipc/useMutation";
 import { FieldError } from "../../shared/ui/FieldError";
 import { PixelAvatar } from "../team/PixelAvatar";
 import { PRIORITIES, PRIORITY_LABEL } from "./priorities";
+import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
 interface Props {
   projectId: string;
@@ -37,6 +38,8 @@ export function StoriesSection({ projectId, onOpenStory }: Props) {
   const [priority, setPriority] = useState<Priority>("medium");
   const requestId = useRef(newRequestId());
   const create = useMutation(createStory);
+  // Una historia nueva a medio escribir es un borrador.
+  useUnsavedChangesGuard(title.trim() !== "");
   // Subtareas, columnas y bloqueos que cambian los agentes (HU-015). Solo la lista: el
   // formulario de nueva historia conserva lo escrito.
   const { run: runStories } = stories;
