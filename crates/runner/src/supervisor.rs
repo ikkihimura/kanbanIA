@@ -50,9 +50,10 @@ use crate::acp::{
     AcpClient, AcpFailure, AcpLimits, AcpProfile, AcpStop, AgentDeclaration, CLAUDE_CODE_PROFILE,
     CLAUDE_SANDBOX_AVAILABLE, CLAUDE_SANDBOX_NOTE, CLAUDE_UNCONFINED_NOTE, CODEX_CONFINEMENT_NOTE,
     CODEX_HOME_NOTE, CODEX_PROFILE, DataConfinement, OpenedSession, PermissionAnswer,
-    PermissionEvent, PermissionPolicy, PermissionReply, TurnEnd, clear_codex_plugin_cache,
-    codex_config, codex_env, codex_home_config, configured_node_unusable, effective_path,
-    ensure_codex_home, has_repository_config, missing_node, node_path_env, permission_bridge,
+    PermissionEvent, PermissionPolicy, PermissionReply, SubagentDefinition, TurnEnd,
+    clear_codex_plugin_cache, codex_config, codex_env, codex_home_config, configured_node_unusable,
+    effective_path, ensure_codex_home, has_repository_config, missing_node, node_path_env,
+    permission_bridge,
 };
 use crate::guard::{EXIT_GUARD_ERROR, EXIT_NOT_EXECUTABLE, GuardLauncher};
 use crate::output::{AgentKind, MAX_TAIL_LINES, OutputLog, ParticipantsHook, Stream, read_tail};
@@ -276,6 +277,8 @@ pub fn read_run_participants(
                     } else {
                         RunParticipantState::Working
                     },
+                    // Lo asocia el host con la instantánea del intento (HU-031).
+                    agent_id: None,
                     activity_kind: activity.as_ref().map(|a| match a.kind {
                         ActivityKind::Tool => RunActivityKind::Tool,
                         ActivityKind::Message => RunActivityKind::Message,
@@ -661,12 +664,22 @@ async fn execute(
             adapter_path,
             node_path,
             instructions,
+            subagents,
         } => {
             let launch = AcpLaunch {
                 agent,
                 adapter_path,
                 node_path,
                 instructions,
+                // HU-031: definiciones de la instantánea (el núcleo solo las da con Claude Code).
+                subagents: subagents
+                    .into_iter()
+                    .map(|s| SubagentDefinition {
+                        handle: s.handle,
+                        description: s.description,
+                        prompt: s.prompt,
+                    })
+                    .collect(),
                 worktree: created,
                 timeout,
             };
@@ -782,6 +795,8 @@ struct AcpLaunch {
     /// Ruta de `node` configurada (HU-026): su carpeta va delante del `PATH` del adaptador.
     node_path: Option<PathBuf>,
     instructions: String,
+    /// Subagentes del Equipo que se definen en la sesión (HU-031).
+    subagents: Vec<SubagentDefinition>,
     worktree: PathBuf,
     timeout: Duration,
 }
@@ -1080,7 +1095,8 @@ async fn run_acp(
     let deadline = process.deadline();
     let (bridge, events, answers) = permission_bridge();
     let mut client = AcpClient::new(io, limits, Some(shared.shutting_down.clone()))
-        .with_permissions(PermissionPolicy::Ask(bridge));
+        .with_permissions(PermissionPolicy::Ask(bridge))
+        .with_subagents(launch.subagents);
     // El broker de permisos vive mientras dure la sesión. Al terminar esta, acaba lo que tenga
     // en curso (nunca se suelta a medias una escritura del núcleo), registra las retiradas que
     // queden en la cola y sale; lo que quede abierto lo cierra `finish_run`.
@@ -1292,6 +1308,7 @@ async fn record_session(
     let info = reported
         .info
         .with_model(session.model.as_deref())
+        .with_subagents(&session.subagents)
         .with_prompt(prompt);
     if session.model.is_some() && info.model.is_none() {
         sink.system(

@@ -103,7 +103,23 @@ pub enum DispatchExecutor {
         /// (`snapshot::agent_instructions`): el único texto del prompt. El contenido de la
         /// historia ya va delimitado como datos. La ruta del worktree es el `cwd`.
         instructions: String,
+        /// Definiciones de subagentes de la instantánea (HU-031) para añadir a la sesión. Solo
+        /// con Claude Code; con cualquier otro agente va vacía (y las instrucciones no los
+        /// anuncian).
+        subagents: Vec<DispatchSubagent>,
     },
+}
+
+/// Definición de un subagente que el runner envía al adaptador (HU-031): sale de la instantánea
+/// del intento (`SnapshotSubagent`), nunca de archivos del repositorio ni del usuario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchSubagent {
+    /// Nombre con el que el coordinador lo invoca (`[a-z0-9-]`, ≤ 64).
+    pub handle: String,
+    /// Lo que lee el coordinador para decidir a quién encargar.
+    pub description: String,
+    /// Instrucciones del subagente.
+    pub prompt: String,
 }
 
 /// Todo lo que el supervisor necesita para preparar y lanzar un intento despachado. Contiene
@@ -498,14 +514,28 @@ async fn prepare(
                     RunFailure::AdapterMissing(agent).reason().to_owned(),
                 ));
             };
+            let snapshot = load_snapshot(conn, &run.id).await?;
+            // Solo Claude Code recibe definiciones de subagentes (Codex: `multi_agent`
+            // desactivado, HU-030).
+            let subagents: Vec<DispatchSubagent> = if agent == AcpAgent::ClaudeCode {
+                snapshot
+                    .subagents
+                    .iter()
+                    .map(|s| DispatchSubagent {
+                        handle: s.handle.clone(),
+                        description: s.description.clone(),
+                        prompt: s.prompt.clone(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             DispatchExecutor::Acp {
                 agent,
                 adapter_path: PathBuf::from(path),
                 node_path: settings.node_path.as_deref().map(PathBuf::from),
-                instructions: agent_instructions(
-                    &load_snapshot(conn, &run.id).await?,
-                    repository_id,
-                ),
+                instructions: agent_instructions(&snapshot, repository_id, !subagents.is_empty()),
+                subagents,
             }
         }
     };

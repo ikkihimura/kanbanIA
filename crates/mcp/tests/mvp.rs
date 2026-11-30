@@ -191,6 +191,8 @@ async fn mvp_cycle_survives_an_app_restart() {
                 model: String::new(),
                 capabilities: vec![],
                 avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: String::new(),
+                instructions: String::new(),
             },
         },
     )

@@ -7,8 +7,8 @@ mod claim_owner;
 mod user;
 
 pub use agents::{
-    Agent, AgentFields, Capability, CreateAgentInput, UpdateAgentInput, create_agent, list_agents,
-    update_agent,
+    Agent, AgentFields, Capability, CreateAgentInput, MAX_AGENT_INSTRUCTIONS_CHARS,
+    MAX_AGENT_SPECIALTY_CHARS, UpdateAgentInput, create_agent, list_agents, update_agent,
 };
 pub use avatar::{AVATAR_LIMITS, AvatarSpec};
 pub use claim_owner::ClaimOwner;

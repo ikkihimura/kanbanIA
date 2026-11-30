@@ -45,7 +45,9 @@
 //! subagente llega intercalada con `_meta.claudeCode.parentToolUseId`, uno pide permiso (y el
 //! escenario espera la respuesta, como `approval`) y los dos terminan. También envía una
 //! herramienta con un padre desconocido. `subagents_unattributed` envía el mismo `_meta` sin
-//! permisos, para comprobar que un perfil sin atribución no crea subagentes.
+//! permisos, para comprobar que un perfil sin atribución no crea subagentes. Si la app definió
+//! subagentes en `session/new` (HU-031: `_meta.claudeCode.options.agents`, que se valida y se
+//! anota en `--log` como `subagentes: nombre=descripción | …`), `subagents` los usa como tipos.
 
 use std::io::{BufRead, Write};
 use std::time::Duration;
@@ -120,6 +122,7 @@ pub fn run(args: &[String]) -> i32 {
         log: option("--log"),
         prompt_file: option("--prompt-file"),
         codex,
+        subagents: Vec::new(),
     };
     fake.note("arranque");
     if let Err(problem) = fake.check_flavor_env() {
@@ -137,6 +140,8 @@ struct Fake {
     prompt_file: Option<String>,
     /// Variante tipo Codex (ver la documentación del módulo).
     codex: bool,
+    /// Subagentes que la app definió en `session/new` (HU-031), por nombre.
+    subagents: Vec<String>,
 }
 
 impl Fake {
@@ -374,7 +379,37 @@ impl Fake {
         let meta_ok = if self.codex {
             params.get("_meta").is_none()
         } else {
-            params["_meta"] == kanbania_runner::acp::claude_code_isolation_meta()
+            // HU-031: además del aislamiento exacto, solo puede venir `options.agents`, con
+            // nombres cortos y exactamente `description` y `prompt` en cada definición.
+            let mut meta = params["_meta"].clone();
+            let agents = meta["claudeCode"]["options"]
+                .as_object_mut()
+                .and_then(|options| options.remove("agents"));
+            let agents_ok = match &agents {
+                None => true,
+                Some(Value::Object(agents)) => {
+                    !agents.is_empty()
+                        && agents.len() <= kanbania_runner::acp::MAX_SESSION_SUBAGENTS
+                        && agents.iter().all(|(name, definition)| {
+                            kanbania_runner::acp::is_subagent_handle(name)
+                                && definition.as_object().is_some_and(|d| {
+                                    d.len() == 2
+                                        && d.get("description").is_some_and(Value::is_string)
+                                        && d.get("prompt").is_some_and(Value::is_string)
+                                })
+                        })
+                }
+                Some(_) => false,
+            };
+            if let Some(Value::Object(agents)) = &agents {
+                self.subagents = agents.keys().cloned().collect();
+                let described: Vec<String> = agents
+                    .iter()
+                    .map(|(name, d)| format!("{name}={}", d["description"].as_str().unwrap_or("")))
+                    .collect();
+                self.note(&format!("subagentes: {}", described.join(" | ")));
+            }
+            agents_ok && meta == kanbania_runner::acp::claude_code_isolation_meta()
         };
         if !cwd_ok || params["mcpServers"] != json!([]) || !meta_ok {
             eprintln!("FAKE: session/new inesperado");
@@ -761,6 +796,15 @@ impl Fake {
     /// Dos subagentes en paralelo (ver la documentación del módulo).
     fn subagents(&mut self, id: &Value) -> Option<i32> {
         let launch = json!({"claudeCode":{"toolName":"Agent","extra":"META-SECRETO"}});
+        // Con subagentes definidos por la app (HU-031) se usan sus nombres; si no, dos tipos
+        // que la app no conoce.
+        let kind = |position: usize, fallback: &str| {
+            self.subagents
+                .get(position)
+                .cloned()
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        let (reader, writer) = (kind(0, "lector"), kind(1, "escritor"));
         let child = |parent: &str| json!({"claudeCode":{"parentToolUseId":parent}});
         message_chunk("m1", "Reparto el trabajo.");
         update(
@@ -772,11 +816,11 @@ impl Fake {
         // Tipo y descripción llegan después, como con el adaptador real.
         update(
             json!({"sessionUpdate":"tool_call_update","toolCallId":"ag-a","status":"in_progress","_meta":launch,
-            "rawInput":{"subagent_type":"lector","description":"Leer a.txt","prompt":"ENTRADA-SECRETA"}}),
+            "rawInput":{"subagent_type":reader,"description":"Leer a.txt","prompt":"ENTRADA-SECRETA"}}),
         );
         update(
             json!({"sessionUpdate":"tool_call_update","toolCallId":"ag-b","status":"in_progress","_meta":launch,
-            "rawInput":{"subagent_type":"escritor","description":"Crear nota.txt","prompt":"ENTRADA-SECRETA"}}),
+            "rawInput":{"subagent_type":writer,"description":"Crear nota.txt","prompt":"ENTRADA-SECRETA"}}),
         );
         // Actividad intercalada de los dos subagentes y del coordinador.
         update(

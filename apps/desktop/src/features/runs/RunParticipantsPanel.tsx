@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useId } from "react";
+import type { Agent } from "../../contracts/generated/Agent";
 import type { RunParticipant } from "../../contracts/generated/RunParticipant";
 import { getRunParticipants } from "../../shared/ipc/commands";
 import { useRefreshSignal } from "../../shared/ipc/useAgentChanges";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
+import { PixelAvatar } from "../team/PixelAvatar";
 import { OUTPUT_POLL_MS } from "./RunOutputPanel";
 import {
   ACTIVITY_KIND_LABEL,
@@ -18,18 +20,27 @@ interface Props {
   live: boolean;
   /** Cambia con cada aviso `run-change` del intento o recarga del detalle. */
   refreshSignal: number;
+  /**
+   * Agentes del Equipo (HU-031), para el avatar y el nombre de un subagente que el núcleo
+   * asoció a uno; `null` mientras cargan o si fallaron (se muestran como genéricos).
+   */
+  agents: Agent[] | null;
 }
 
 /**
  * Participantes de un intento (HU-030): el coordinador y los subagentes que lanzó, con su
  * estado y lo que hace cada uno ahora. Es lo que el agente reporta, sin comprobar: el tipo, el
  * encargo y la actividad son datos no confiables y se muestran como texto plano.
+ *
+ * La identidad de un subagente (HU-031) solo sale de `participant.agentId`, que decide el
+ * núcleo: nunca se deduce aquí comparando el tipo declarado con nombres del Equipo.
  */
 export function RunParticipantsPanel({
   projectId,
   runId,
   live,
   refreshSignal,
+  agents,
 }: Props) {
   const id = useId();
   const load = useCallback(
@@ -85,6 +96,12 @@ export function RunParticipantsPanel({
                 <ParticipantItem
                   key={participant.index}
                   participant={participant}
+                  agent={
+                    participant.index === 0 || participant.agentId === null
+                      ? null
+                      : (agents?.find((a) => a.id === participant.agentId) ??
+                        null)
+                  }
                 />
               ))}
             </ul>
@@ -100,13 +117,35 @@ export function RunParticipantsPanel({
   );
 }
 
-function ParticipantItem({ participant }: { participant: RunParticipant }) {
+function ParticipantItem({
+  participant,
+  agent,
+}: {
+  participant: RunParticipant;
+  /** Agente del Equipo asociado por el núcleo; `null` = coordinador o subagente genérico. */
+  agent: Agent | null;
+}) {
   return (
     <li className="run-participants__item">
       <div className="run-participants__head">
+        {agent !== null && (
+          <PixelAvatar
+            spec={agent.avatar}
+            name={agent.name}
+            size={32}
+            decorative
+          />
+        )}
         <strong>
-          {participantName(participant.index, participant.declaredType)}
+          {agent === null
+            ? participantName(participant.index, participant.declaredType)
+            : `Subagente ${String(participant.index)} · ${agent.name} (A-${String(agent.number)})`}
         </strong>
+        {agent === null &&
+          participant.index !== 0 &&
+          participant.declaredType !== null && (
+            <span className="field__hint">no es un agente del Equipo</span>
+          )}
         <span
           className={`badge ${
             participant.state === "waiting_permission"

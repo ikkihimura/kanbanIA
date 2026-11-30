@@ -22,7 +22,7 @@ use super::permission::{
 };
 use super::{
     AcpFailure, AcpLimits, AcpProfile, AcpStop, ISOLATION_NOTE, PROTOCOL_VERSION, SessionIsolation,
-    claude_code_isolation_meta,
+    SubagentDefinition, claude_code_session_meta,
 };
 use crate::output::AgentKind;
 use crate::process::{CancelToken, OutputSink, ProtocolIo};
@@ -60,6 +60,8 @@ pub struct OpenedSession {
     /// Modelo actual que declaró el agente en `session/new` (`models.currentModelId`), sin
     /// validar (el núcleo lo valida al registrarlo). Dato reportado.
     pub model: Option<String>,
+    /// Nombres de los subagentes del Equipo que la app envió en `session/new` (HU-031).
+    pub subagents: Vec<String>,
 }
 
 /// Cómo terminó un turno que no falló.
@@ -134,6 +136,8 @@ pub struct AcpClient {
     turn_ending_reply: bool,
     /// Hay una foto de participantes aplazada (HU-030): publicarla a partir de este momento.
     roster_due: Option<Instant>,
+    /// Subagentes que la app define para la sesión (HU-031; solo con el perfil de Claude Code).
+    subagents: Vec<SubagentDefinition>,
 }
 
 impl std::fmt::Debug for AcpClient {
@@ -163,6 +167,7 @@ impl AcpClient {
             profile: None,
             turn_ending_reply: false,
             roster_due: None,
+            subagents: Vec::new(),
         }
     }
 
@@ -173,6 +178,14 @@ impl AcpClient {
             PermissionPolicy::RejectAll => None,
             PermissionPolicy::Ask(bridge) => Some(bridge),
         };
+        self
+    }
+
+    /// Subagentes que la app define para la sesión (HU-031). Solo se envían con un perfil que
+    /// aísla la configuración de Claude Code; con otro agente se ignoran (y se anota).
+    #[must_use]
+    pub fn with_subagents(mut self, subagents: Vec<SubagentDefinition>) -> Self {
+        self.subagents = subagents;
         self
     }
 
@@ -264,10 +277,38 @@ impl AcpClient {
         };
         let mut params = json!({ "cwd": cwd, "mcpServers": [] });
         match profile.isolation {
-            SessionIsolation::None => {}
+            SessionIsolation::None => {
+                if !self.subagents.is_empty() {
+                    self.system(
+                        "Este agente no admite subagentes definidos por la app: los elegidos \
+                         para el intento no se envían.",
+                    )
+                    .await;
+                    self.subagents.clear();
+                }
+            }
             SessionIsolation::ClaudeCodeSettings => {
-                params["_meta"] = claude_code_isolation_meta();
+                let Some(meta) = claude_code_session_meta(&self.subagents) else {
+                    self.system(
+                        "Las definiciones de subagentes del intento no son válidas: no se abre \
+                         la sesión.",
+                    )
+                    .await;
+                    return Err(AcpStop::Failed(AcpFailure::RequestFailed));
+                };
+                params["_meta"] = meta;
                 self.system(ISOLATION_NOTE).await;
+                if !self.subagents.is_empty() {
+                    // Los nombres los genera el núcleo (ASCII corto); nada del texto del Equipo.
+                    let handles: Vec<&str> =
+                        self.subagents.iter().map(|s| s.handle.as_str()).collect();
+                    self.system(&format!(
+                        "La app definió {} subagentes del Equipo para esta sesión: {}.",
+                        handles.len(),
+                        handles.join(", ")
+                    ))
+                    .await;
+                }
             }
         }
         self.profile = Some(*profile);
@@ -370,6 +411,7 @@ impl AcpClient {
             mode: required.to_owned(),
             capabilities,
             model,
+            subagents: self.subagents.iter().map(|s| s.handle.clone()).collect(),
         })
     }
 

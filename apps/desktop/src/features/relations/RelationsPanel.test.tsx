@@ -105,6 +105,8 @@ beforeEach(() => {
         accessory: 5,
         background: 3,
       },
+      specialty: "",
+      instructions: "",
       assignedStories: 0,
       revision: 1,
     },

@@ -16,6 +16,15 @@ number: number, name: string, role: string,
  */
 provider: string, model: string, capabilities: Array<Capability>, avatar: AvatarSpec, 
 /**
+ * Especialidad en una línea (p. ej. «frontend»); vacía = sin especialidad (HU-031).
+ */
+specialty: string, 
+/**
+ * Instrucciones propias cuando actúa como subagente de un intento (HU-031); vacías = las
+ * genera el núcleo. Nunca se sirven a agentes (servicio local o MCP).
+ */
+instructions: string, 
+/**
  * Historias no archivadas asignadas. Asignar no implica actividad.
  */
 assignedStories: number, revision: number, };

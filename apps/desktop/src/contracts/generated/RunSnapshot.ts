@@ -5,6 +5,7 @@ import type { SnapshotEpic } from "./SnapshotEpic";
 import type { SnapshotRepository } from "./SnapshotRepository";
 import type { SnapshotStory } from "./SnapshotStory";
 import type { SnapshotStoryRef } from "./SnapshotStoryRef";
+import type { SnapshotSubagent } from "./SnapshotSubagent";
 
 /**
  * Lo que recibiría el agente en un intento, congelado al crearlo. Sin secretos: ni
@@ -27,4 +28,9 @@ instructions: string,
 /**
  * Nota opcional de la persona, también incluida en `instructions`.
  */
-note: string | null, };
+note: string | null, 
+/**
+ * Definiciones de subagentes del Equipo elegidas para el intento (HU-031, versión 2), tal
+ * como se preparan para el coordinador. Vacía en las instantáneas de la versión 1.
+ */
+subagents: Array<SnapshotSubagent>, };

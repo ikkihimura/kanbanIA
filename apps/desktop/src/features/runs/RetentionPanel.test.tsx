@@ -790,6 +790,7 @@ describe("Detalle del intento tras limpiar", () => {
         repositories: [],
         instructions: "# Instrucciones",
         note: null,
+        subagents: [],
       },
       snapshotIntact: true,
       events: [],
@@ -806,6 +807,7 @@ describe("Detalle del intento tras limpiar", () => {
   function renderDetail() {
     render(
       <RunDetailView
+        agents={null}
         projectId="p1"
         runId="r1"
         refreshSignal={0}

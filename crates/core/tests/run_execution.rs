@@ -186,6 +186,7 @@ impl Board {
                 story_id: s.id.clone(),
                 agent_id: None,
                 note: None,
+                subagent_ids: Vec::new(),
             },
         )
         .await
@@ -269,6 +270,8 @@ async fn agent(store: &Store, name: &str) -> Agent {
                 model: "modelo-1".into(),
                 capabilities: vec![Capability::Implement],
                 avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: String::new(),
+                instructions: String::new(),
             },
         },
     )

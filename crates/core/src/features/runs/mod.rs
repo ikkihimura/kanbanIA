@@ -91,18 +91,20 @@ pub use settings::{
     check_adapter_path, check_node_path, get_run_settings, update_run_settings,
 };
 pub use snapshot::{
-    RunSnapshot, SNAPSHOT_SCHEMA_VERSION, SnapshotAgent, SnapshotColumn, SnapshotCriterion,
-    SnapshotEpic, SnapshotRepository, SnapshotStory, SnapshotStoryRef,
+    MAX_RUN_SUBAGENTS, MAX_SUBAGENT_HANDLE_CHARS, RunSnapshot, SNAPSHOT_SCHEMA_VERSION,
+    SnapshotAgent, SnapshotColumn, SnapshotCriterion, SnapshotEpic, SnapshotRepository,
+    SnapshotStory, SnapshotStoryRef, SnapshotSubagent, is_subagent_handle, subagent_agent_id,
+    subagent_handle,
 };
 pub use start::{
     AcpAgent, CODEX_HOME_DIR, CodexHomeStatus, RunExecutor, StartRunInput, TestScenario,
     codex_home, codex_home_status, start_run,
 };
 pub use supervisor::{
-    Dispatch, DispatchExecutor, DispatchOutcome, InterruptCause, PendingCancellation, PendingStart,
-    RunFailure, RunOutcome, SupervisorToken, begin_dispatch, discard_unused_worktree, finish_run,
-    interrupt_unverifiable_runs, mark_running, next_dispatchable, pending_cancellations,
-    record_worktree, void_start_requests,
+    Dispatch, DispatchExecutor, DispatchOutcome, DispatchSubagent, InterruptCause,
+    PendingCancellation, PendingStart, RunFailure, RunOutcome, SupervisorToken, begin_dispatch,
+    discard_unused_worktree, finish_run, interrupt_unverifiable_runs, mark_running,
+    next_dispatchable, pending_cancellations, record_worktree, void_start_requests,
 };
 pub use worktree::{
     RecordWorktreeRemovalInput, RunWorktree, WORKTREES_DIR, WorktreeRemoval, WorktreeTarget,

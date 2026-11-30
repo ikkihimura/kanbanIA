@@ -13,4 +13,10 @@ agentId?: string,
  * Nota opcional para el agente (Markdown, hasta 4 000 caracteres), añadida a las
  * instrucciones generadas.
  */
-note?: string, };
+note?: string, 
+/**
+ * Agentes del Equipo que el coordinador podrá usar como subagentes (HU-031): como mucho
+ * `MAX_RUN_SUBAGENTS`, sin repetir y distintos del agente del intento. Cada uno necesita
+ * rol o especialidad. Ausente = ninguno.
+ */
+subagentIds?: Array<string>, };

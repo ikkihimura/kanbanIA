@@ -162,16 +162,25 @@ pub async fn get_run_participants(
 ) -> Result<RunParticipantsView, ErrorPayload> {
     let store = slot.store().await?;
     // Comprueba que el intento existe y es de este proyecto (y valida el id).
-    let run = runs::get_run(&store, &project_id, &run_id)
+    let detail = runs::get_run(&store, &project_id, &run_id)
         .await
-        .map_err(|e| e.to_payload(None))?
-        .run;
+        .map_err(|e| e.to_payload(None))?;
+    let run = detail.run;
     let active = matches!(run.state, RunState::Running | RunState::WaitingApproval);
     let data_dir = slot.data_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || read_run_participants(&data_dir, &run.id, active))
-        .await
-        .map_err(|_| io_unavailable())?
-        .map_err(|_| io_unavailable())
+    let mut view = tauri::async_runtime::spawn_blocking(move || {
+        read_run_participants(&data_dir, &run.id, active)
+    })
+    .await
+    .map_err(|_| io_unavailable())?
+    .map_err(|_| io_unavailable())?;
+    // HU-031: un subagente es un agente del Equipo solo si el tipo que declara coincide
+    // exactamente con una definición de la instantánea de este intento; si no, es genérico.
+    for participant in view.participants.iter_mut().filter(|p| p.index > 0) {
+        participant.agent_id =
+            runs::subagent_agent_id(&detail.snapshot, participant.declared_type.as_deref());
+    }
+    Ok(view)
 }
 
 /// Cambios del worktree de un intento terminado (`git status`), para decidir cómo eliminarlo.

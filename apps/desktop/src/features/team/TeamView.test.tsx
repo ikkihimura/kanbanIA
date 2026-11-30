@@ -40,6 +40,8 @@ function agent(overrides: Partial<Agent> = {}): Agent {
     model: "claude-opus-5-5",
     capabilities: ["implement"],
     avatar: { ...AVATAR, head: 2 },
+    specialty: "",
+    instructions: "",
     assignedStories: 2,
     revision: 1,
     ...overrides,
@@ -164,6 +166,8 @@ describe("TeamView", () => {
       model: "gpt-5-codex",
       capabilities: ["implement"],
       avatar: agent().avatar,
+      specialty: "",
+      instructions: "",
     });
     expect(
       await screen.findByText("✓ Agente A-1 Robota guardado."),
@@ -293,5 +297,177 @@ describe("TeamView", () => {
     });
     expect(mocked.updateAgent.mock.calls[0]?.[0].expectedRevision).toBe(1);
     expect(mocked.updateAgent.mock.calls[1]?.[0].expectedRevision).toBe(4);
+  });
+
+  it("HU-031: crear envía especialidad e instrucciones", async () => {
+    const user = userEvent.setup();
+    mocked.createAgent.mockImplementation((input) =>
+      Promise.resolve(
+        agent({
+          id: "a2",
+          number: 2,
+          name: input.name,
+          specialty: input.specialty ?? "",
+          instructions: input.instructions ?? "",
+        }),
+      ),
+    );
+    render(<TeamView />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Nuevo agente" }),
+    );
+    await user.type(
+      screen.getByLabelText("Nombre (identidad estable)"),
+      "Lectora",
+    );
+    const specialty = screen.getByLabelText("Especialidad");
+    expect(specialty).toHaveAttribute("maxlength", "40");
+    expect(specialty).toHaveAccessibleDescription(
+      /frontend, backend, seguridad, pruebas/,
+    );
+    await user.type(specialty, "frontend");
+    const instructions = screen.getByLabelText("Instrucciones como subagente");
+    expect(instructions).toHaveAttribute("maxlength", "4000");
+    expect(instructions).toHaveAccessibleDescription(
+      /subagente de un intento.*No pongas secretos/,
+    );
+    await user.type(instructions, "Revisa la accesibilidad.{Enter}Sé breve.");
+    await user.click(screen.getByRole("button", { name: "Crear agente" }));
+
+    await waitFor(() => {
+      expect(mocked.createAgent).toHaveBeenCalledTimes(1);
+    });
+    const input = mocked.createAgent.mock.calls[0]?.[0];
+    expect(input?.name).toBe("Lectora");
+    expect(input?.specialty).toBe("frontend");
+    expect(input?.instructions).toBe("Revisa la accesibilidad.\nSé breve.");
+  });
+
+  it("HU-031: crear sin especialidad ni instrucciones las envía vacías (no se omiten)", async () => {
+    const user = userEvent.setup();
+    mocked.createAgent.mockResolvedValue(agent({ id: "a2", number: 2 }));
+    render(<TeamView />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Nuevo agente" }),
+    );
+    await user.type(
+      screen.getByLabelText("Nombre (identidad estable)"),
+      "Otra",
+    );
+    await user.click(screen.getByRole("button", { name: "Crear agente" }));
+
+    await waitFor(() => {
+      expect(mocked.createAgent).toHaveBeenCalledTimes(1);
+    });
+    const input = mocked.createAgent.mock.calls[0]?.[0];
+    expect(input).toHaveProperty("specialty", "");
+    expect(input).toHaveProperty("instructions", "");
+  });
+
+  it("HU-031: la ficha muestra la especialidad y editar conserva y envía ambos campos", async () => {
+    const user = userEvent.setup();
+    mocked.listAgents.mockResolvedValue([
+      agent({ specialty: "seguridad", instructions: "Busca fugas." }),
+    ]);
+    mocked.updateAgent.mockImplementation((input) =>
+      Promise.resolve(
+        agent({
+          specialty: input.specialty ?? "",
+          instructions: input.instructions ?? "",
+          revision: 2,
+        }),
+      ),
+    );
+    render(<TeamView />);
+
+    const card = (await screen.findByText("Robota")).closest("li");
+    expect(card).toHaveTextContent("Especialidad");
+    expect(card).toHaveTextContent("seguridad");
+    // Las instrucciones no se vuelcan en la ficha: solo se dice que son propias.
+    expect(card).not.toHaveTextContent("Busca fugas.");
+
+    await user.click(screen.getByRole("button", { name: "Editar A-1 Robota" }));
+    expect(screen.getByLabelText("Especialidad")).toHaveValue("seguridad");
+    const instructions = screen.getByLabelText("Instrucciones como subagente");
+    expect(instructions).toHaveValue("Busca fugas.");
+    // Solo cambia el modelo: los campos nuevos viajan igual (edición de documento completo).
+    const model = screen.getByLabelText("Modelo (informativo)");
+    await user.clear(model);
+    await user.type(model, "otro");
+    await user.click(screen.getByRole("button", { name: "Guardar agente" }));
+    await waitFor(() => {
+      expect(mocked.updateAgent).toHaveBeenCalledTimes(1);
+    });
+    expect(mocked.updateAgent.mock.calls[0]?.[0]).toMatchObject({
+      id: "a1",
+      model: "otro",
+      specialty: "seguridad",
+      instructions: "Busca fugas.",
+    });
+  });
+
+  it("HU-031: sin especialidad la ficha lo dice con texto", async () => {
+    render(<TeamView />);
+    const card = (await screen.findByText("Robota")).closest("li");
+    expect(card).toHaveTextContent("Sin especialidad");
+    expect(card).toHaveTextContent("Las genera la app");
+  });
+
+  it("HU-031: el error de las instrucciones aparece junto al campo", async () => {
+    const user = userEvent.setup();
+    mocked.updateAgent.mockRejectedValue({
+      code: "validation",
+      message: "Las instrucciones parecen contener un secreto.",
+      recoverable: true,
+      field: "instructions",
+    });
+    render(<TeamView />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Editar A-1 Robota" }),
+    );
+    const instructions = screen.getByLabelText("Instrucciones como subagente");
+    await user.type(instructions, "token");
+    await user.click(screen.getByRole("button", { name: "Guardar agente" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Las instrucciones parecen contener un secreto.",
+    );
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(instructions).toHaveAttribute("aria-invalid", "true");
+    expect(instructions.getAttribute("aria-describedby")).toContain(alert.id);
+    // El borrador se conserva.
+    expect(instructions).toHaveValue("token");
+    expect(screen.getByLabelText("Especialidad")).not.toHaveAttribute(
+      "aria-invalid",
+    );
+  });
+
+  it("HU-031: el error de la especialidad aparece junto al campo", async () => {
+    const user = userEvent.setup();
+    mocked.updateAgent.mockRejectedValue({
+      code: "validation",
+      message: "La especialidad debe ocupar una sola línea.",
+      recoverable: true,
+      field: "specialty",
+    });
+    render(<TeamView />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Editar A-1 Robota" }),
+    );
+    const specialty = screen.getByLabelText("Especialidad");
+    await user.type(specialty, "x");
+    await user.click(screen.getByRole("button", { name: "Guardar agente" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "La especialidad debe ocupar una sola línea.",
+    );
+    expect(specialty).toHaveAttribute("aria-invalid", "true");
+    expect(specialty.getAttribute("aria-describedby")).toContain(alert.id);
   });
 });

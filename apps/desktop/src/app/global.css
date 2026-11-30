@@ -1252,6 +1252,66 @@ textarea {
   font-weight: 600;
 }
 
+.run-participants__head > .pixel-avatar {
+  flex: none;
+}
+
+/* ---------- subagentes del Equipo (HU-031) ---------- */
+
+.subagent-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.subagent-picker__list,
+.run-subagents {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.subagent-picker__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.subagent-picker__item > .pixel-avatar {
+  flex: none;
+}
+
+.subagent-picker__body,
+.run-subagents__item {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.subagent-picker__option {
+  margin: 0;
+  color: inherit;
+}
+
+.run-subagents__item {
+  padding: 8px 12px;
+  border: 2px solid var(--color-border);
+}
+
+.run-subagents__prompt {
+  margin: 4px 0 0;
+  padding: 8px;
+  max-height: 240px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 2px solid var(--color-border);
+}
+
 .run-start {
   margin-top: 4px;
   padding: 12px;

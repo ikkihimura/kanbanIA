@@ -255,6 +255,8 @@ async fn sample(env: &Env, repo_parent: &Path) -> (Project, Vec<StoryDetail>) {
                 model: String::new(),
                 capabilities: Vec::new(),
                 avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: String::new(),
+                instructions: String::new(),
             },
         },
     )

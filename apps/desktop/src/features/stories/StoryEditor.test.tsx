@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Agent } from "../../contracts/generated/Agent";
 import type { ErrorPayload } from "../../contracts/generated/ErrorPayload";
 import type { StoryReview } from "../../contracts/generated/StoryReview";
 import type { Column } from "../../contracts/generated/Column";
@@ -133,6 +134,31 @@ const roboClaim: StoryClaim = {
   renewedAt: null,
 };
 
+// Agente completo: el formulario de intentos (HU-031) lee su rol, especialidad y avatar.
+const robo: Agent = {
+  id: "a1",
+  number: 2,
+  name: "Robo",
+  role: "Implementa",
+  provider: "",
+  model: "",
+  capabilities: [],
+  avatar: {
+    head: 2,
+    skin: 6,
+    eyes: 4,
+    mouth: 3,
+    hair: 6,
+    hairColor: 7,
+    accessory: 5,
+    background: 3,
+  },
+  specialty: "",
+  instructions: "",
+  assignedStories: 1,
+  revision: 1,
+};
+
 function renderEditor(onBack = vi.fn()) {
   const view = render(
     <StoryEditor
@@ -224,12 +250,6 @@ describe("StoryEditor", () => {
 
   it("liberar el reclamo recarga la asignación en «Relaciones»", async () => {
     const user = userEvent.setup();
-    const robo = {
-      id: "a1",
-      number: 2,
-      name: "Robo",
-      avatar: { base: 0, hair: 0, eyes: 0, accessory: 0, palette: 0 },
-    } as never;
     mocked.listAgents.mockResolvedValue([robo]);
     mocked.getStoryRelations
       .mockResolvedValueOnce({ ...noRelations, agent: robo })
@@ -263,12 +283,6 @@ describe("StoryEditor", () => {
 
   it("quitar el agente en «Relaciones» vuelve a consultar el reclamo", async () => {
     const user = userEvent.setup();
-    const robo = {
-      id: "a1",
-      number: 2,
-      name: "Robo",
-      avatar: { base: 0, hair: 0, eyes: 0, accessory: 0, palette: 0 },
-    } as never;
     mocked.listAgents.mockResolvedValue([robo]);
     mocked.getStoryRelations.mockResolvedValue({ ...noRelations, agent: robo });
     mocked.setStoryAgent.mockResolvedValue(noRelations);
@@ -831,6 +845,7 @@ describe("StoryEditor · intentos (HU-017)", () => {
       repositories: [],
       instructions: "# Instrucciones",
       note: null,
+      subagents: [],
     },
     snapshotIntact: true,
     events: [],

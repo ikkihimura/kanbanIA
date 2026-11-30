@@ -12,7 +12,8 @@ use kanbania_core::features::stories::{
     ArchiveStoryInput, CreateStoryInput, StorySummary, archive_story, create_story, list_stories,
 };
 use kanbania_core::features::team::{
-    AVATAR_LIMITS, Agent, AgentFields, AvatarSpec, Capability, CreateAgentInput, UpdateAgentInput,
+    AVATAR_LIMITS, Agent, AgentFields, AvatarSpec, Capability, CreateAgentInput,
+    MAX_AGENT_INSTRUCTIONS_CHARS, MAX_AGENT_SPECIALTY_CHARS, UpdateAgentInput,
     UpdateUserProfileInput, create_agent, get_user_profile, list_agents, update_agent,
     update_user_profile,
 };
@@ -32,6 +33,8 @@ fn fields(name: &str) -> AgentFields {
         model: "claude-opus-5-5".into(),
         capabilities: vec![Capability::Implement, Capability::Test],
         avatar: AvatarSpec::DEFAULT_AGENT,
+        specialty: String::new(),
+        instructions: String::new(),
     }
 }
 
@@ -292,6 +295,210 @@ async fn agent_names_are_unique_case_insensitively_and_fields_validated() {
     .await
     .unwrap();
     assert_eq!(created.capabilities, [Capability::Plan, Capability::Review]);
+}
+
+// ---------- HU-031 CA-1: especialidad e instrucciones ----------
+
+#[tokio::test]
+async fn specialty_and_instructions_persist_and_old_clients_still_work() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).await.unwrap();
+
+    // Un cliente anterior a HU-031 no envía los campos: quedan vacíos.
+    let old: CreateAgentInput = serde_json::from_value(serde_json::json!({
+        "requestId": rid(),
+        "name": "Antiguo",
+        "role": "Implementa",
+        "provider": "",
+        "model": "",
+        "capabilities": ["implement"],
+        "avatar": AvatarSpec::DEFAULT_AGENT,
+    }))
+    .unwrap();
+    let created = create_agent(&store, ACTOR, &old).await.unwrap();
+    assert_eq!(
+        (created.specialty.as_str(), created.instructions.as_str()),
+        ("", "")
+    );
+    // Reintento idempotente del mismo envío.
+    assert_eq!(create_agent(&store, ACTOR, &old).await.unwrap(), created);
+
+    let updated = update_agent(
+        &store,
+        &UpdateAgentInput {
+            id: created.id.clone(),
+            expected_revision: created.revision,
+            fields: AgentFields {
+                specialty: "  frontend ".into(),
+                instructions: "  Revisa la accesibilidad.\r\n\tUsa pruebas.\n\n".into(),
+                ..fields("Antiguo")
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.specialty, "frontend");
+    assert_eq!(
+        updated.instructions,
+        "Revisa la accesibilidad.\n\tUsa pruebas."
+    );
+    assert_eq!(updated.revision, created.revision + 1);
+    assert_eq!((updated.id, updated.number), (created.id, created.number));
+
+    // Límites exactos y persistencia tras reabrir.
+    let full = create_agent(
+        &store,
+        ACTOR,
+        &CreateAgentInput {
+            request_id: rid(),
+            fields: AgentFields {
+                specialty: "é".repeat(MAX_AGENT_SPECIALTY_CHARS),
+                instructions: "ñ".repeat(MAX_AGENT_INSTRUCTIONS_CHARS),
+                ..fields("Lleno")
+            },
+        },
+    )
+    .await
+    .unwrap();
+    store.close().await;
+    drop(store);
+    let store = Store::open(data.path()).await.unwrap();
+    let agents = list_agents(&store).await.unwrap();
+    assert_eq!(agents[0].specialty, "frontend");
+    assert_eq!(
+        agents[0].instructions,
+        "Revisa la accesibilidad.\n\tUsa pruebas."
+    );
+    assert_eq!(agents[1], full);
+    assert_eq!(
+        agents[1].instructions.chars().count(),
+        MAX_AGENT_INSTRUCTIONS_CHARS
+    );
+
+    // Lo que se serializa hacia la UI lleva siempre los dos campos.
+    let json = serde_json::to_value(&agents[0]).unwrap();
+    assert_eq!(json["specialty"], "frontend");
+    assert!(json["instructions"].is_string());
+}
+
+#[tokio::test]
+async fn specialty_and_instructions_are_validated() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).await.unwrap();
+    let existing = agent(&store, "Base").await;
+
+    let cases: Vec<(&str, AgentFields, &str)> = vec![
+        (
+            "especialidad larga",
+            AgentFields {
+                specialty: "x".repeat(MAX_AGENT_SPECIALTY_CHARS + 1),
+                ..fields("x")
+            },
+            "specialty",
+        ),
+        (
+            "especialidad de varias líneas",
+            AgentFields {
+                specialty: "front\nend".into(),
+                ..fields("x")
+            },
+            "specialty",
+        ),
+        (
+            "especialidad con formato invisible",
+            AgentFields {
+                specialty: "front\u{200b}end".into(),
+                ..fields("x")
+            },
+            "specialty",
+        ),
+        (
+            "especialidad con secreto",
+            AgentFields {
+                specialty: "kbia_0123456789abcdef0123".into(),
+                ..fields("x")
+            },
+            "specialty",
+        ),
+        (
+            "instrucciones largas",
+            AgentFields {
+                instructions: "x".repeat(MAX_AGENT_INSTRUCTIONS_CHARS + 1),
+                ..fields("x")
+            },
+            "instructions",
+        ),
+        (
+            "instrucciones con bidi",
+            AgentFields {
+                instructions: "Haz esto\u{202e}otse on".into(),
+                ..fields("x")
+            },
+            "instructions",
+        ),
+        (
+            "instrucciones con control",
+            AgentFields {
+                instructions: "Haz esto\u{1b}[31m".into(),
+                ..fields("x")
+            },
+            "instructions",
+        ),
+        (
+            "instrucciones con retorno suelto",
+            AgentFields {
+                instructions: "uno\rdos".into(),
+                ..fields("x")
+            },
+            "instructions",
+        ),
+        (
+            "instrucciones con secreto",
+            AgentFields {
+                instructions: "Usa el token ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789".into(),
+                ..fields("x")
+            },
+            "instructions",
+        ),
+    ];
+    for (what, bad, field) in cases {
+        let created = create_agent(
+            &store,
+            ACTOR,
+            &CreateAgentInput {
+                request_id: rid(),
+                fields: bad.clone(),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_payload(None);
+        assert_eq!(
+            (created.code, created.field.as_deref()),
+            (ErrorCode::Validation, Some(field)),
+            "{what}"
+        );
+        // El mensaje no repite el secreto.
+        assert!(!created.message.contains("kbia_"), "{what}");
+        assert!(!created.message.contains("ghp_"), "{what}");
+        let updated = update_agent(
+            &store,
+            &UpdateAgentInput {
+                id: existing.id.clone(),
+                expected_revision: existing.revision,
+                fields: AgentFields {
+                    name: "Base".into(),
+                    ..bad
+                },
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_payload(None);
+        assert_eq!(updated.field.as_deref(), Some(field), "{what} (editar)");
+    }
+    // Nada cambió.
+    assert_eq!(list_agents(&store).await.unwrap(), vec![existing]);
 }
 
 // ---------- CA-3: asignar sin simular actividad ----------

@@ -37,6 +37,8 @@ function agent(overrides: Partial<Agent> = {}): Agent {
       accessory: 0,
       background: 0,
     },
+    specialty: "",
+    instructions: "",
     assignedStories: 0,
     revision: 1,
     ...overrides,

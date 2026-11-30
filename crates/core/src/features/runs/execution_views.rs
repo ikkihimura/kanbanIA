@@ -109,6 +109,11 @@ pub struct RunParticipant {
     pub started_at_ms: i64,
     #[ts(type = "number | null")]
     pub ended_at_ms: Option<i64>,
+    /// Agente del Equipo al que corresponde (HU-031): solo si `declaredType` coincide
+    /// exactamente con el `handle` de un subagente de la instantánea del intento
+    /// (`runs::subagent_agent_id`). `null` = genérico (y toda foto anterior a HU-031).
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 /// Participantes de un intento. Vacío si el intento no abrió una sesión de agente (proceso de

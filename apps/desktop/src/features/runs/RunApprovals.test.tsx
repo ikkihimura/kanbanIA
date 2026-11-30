@@ -110,6 +110,7 @@ function detail(
       repositories: [],
       instructions: "# Instrucciones",
       note: null,
+      subagents: [],
     },
     snapshotIntact: true,
     events: [],
@@ -126,6 +127,7 @@ function detail(
 function renderDetail(onChanged = vi.fn()) {
   render(
     <RunDetailView
+      agents={null}
       projectId="p1"
       runId="r1"
       refreshSignal={0}

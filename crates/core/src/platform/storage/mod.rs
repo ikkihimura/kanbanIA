@@ -409,15 +409,25 @@ mod tests {
         assert!(!data.path().join(BACKUP_DIR).exists());
     }
 
+    /// Agente tal como lo guardaba una versión anterior a la 0018 (las funciones actuales de
+    /// `team` ya leen `specialty` e `instructions`, que una base antigua no tiene).
+    async fn insert_old_agent(store: &Store) -> String {
+        sqlx::query(
+            "INSERT INTO agents (id, number, name, name_key, avatar) \
+             VALUES ('agent-old', 1, 'Bot', 'bot', '{}')",
+        )
+        .execute(store.reader())
+        .await
+        .unwrap();
+        "agent-old".to_owned()
+    }
+
     /// HU-015: la 0010 reconstruye `story_claims`. Una base en la 0009 con reclamos abiertos y
     /// cerrados conserva sus filas y el índice de un solo reclamo abierto por historia.
     #[tokio::test]
     async fn migration_0010_keeps_claims_and_their_unique_index() {
-        use crate::features::access::{CreateAgentCredentialInput, create_agent_credential};
         use crate::features::projects::{CreateProjectInput, create_project};
         use crate::features::stories::{CreateStoryInput, create_story};
-        use crate::features::team::{AgentFields, AvatarSpec, CreateAgentInput, create_agent};
-        use crate::platform::actor::Actor;
 
         let migrations = tempfile::tempdir().unwrap();
         let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
@@ -442,34 +452,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let agent = create_agent(
-            &store,
-            "ui",
-            &CreateAgentInput {
-                request_id: "a".into(),
-                fields: AgentFields {
-                    name: "Bot".into(),
-                    role: String::new(),
-                    provider: String::new(),
-                    model: String::new(),
-                    capabilities: vec![],
-                    avatar: AvatarSpec::DEFAULT_AGENT,
-                },
-            },
+        let agent_id = insert_old_agent(&store).await;
+        let credential_id = "cred-9";
+        sqlx::query(
+            "INSERT INTO agent_credentials (id, project_id, agent_id, token_hash, token_hint) \
+             VALUES (?, ?, ?, ?, 'abcd')",
         )
+        .bind(credential_id)
+        .bind(&project.id)
+        .bind(&agent_id)
+        .bind("0".repeat(64))
+        .execute(store.reader())
         .await
         .unwrap();
-        let credential = create_agent_credential(
-            &store,
-            &Actor::Human,
-            &CreateAgentCredentialInput {
-                project_id: project.id.clone(),
-                agent_id: agent.id.clone(),
-            },
-        )
-        .await
-        .unwrap()
-        .credential;
         let story = create_story(
             &store,
             "ui",
@@ -492,8 +487,8 @@ mod tests {
             .bind(id)
             .bind(&project.id)
             .bind(&story.id)
-            .bind(&agent.id)
-            .bind(&credential.id)
+            .bind(&agent_id)
+            .bind(credential_id)
             .bind(ended)
             .bind(ended.map(|_| "released"))
             .execute(store.reader())
@@ -524,8 +519,8 @@ mod tests {
         )
         .bind(&project.id)
         .bind(&story.id)
-        .bind(&agent.id)
-        .bind(&credential.id)
+        .bind(&agent_id)
+        .bind(credential_id)
         .execute(store.reader())
         .await;
         assert!(duplicate.is_err());
@@ -546,7 +541,6 @@ mod tests {
     async fn restoring_a_schema_11_copy_interrupts_its_runs_before_migrating() {
         use crate::features::projects::{CreateProjectInput, create_project};
         use crate::features::stories::{CreateStoryInput, create_story};
-        use crate::features::team::{AgentFields, AvatarSpec, CreateAgentInput, create_agent};
 
         let migrations = tempfile::tempdir().unwrap();
         let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
@@ -571,23 +565,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let agent = create_agent(
-            &store,
-            "ui",
-            &CreateAgentInput {
-                request_id: "a".into(),
-                fields: AgentFields {
-                    name: "Bot".into(),
-                    role: String::new(),
-                    provider: String::new(),
-                    model: String::new(),
-                    capabilities: vec![],
-                    avatar: AvatarSpec::DEFAULT_AGENT,
-                },
-            },
-        )
-        .await
-        .unwrap();
+        let agent_id = insert_old_agent(&store).await;
         let story = create_story(
             &store,
             "ui",
@@ -603,7 +581,7 @@ mod tests {
         .unwrap();
         // Intento en cola tal como lo dejaba la versión de la 0011 (sin sus funciones actuales,
         // que ya leen columnas de la 0012).
-        let (project_id, story_id, agent_id) = (project.id.clone(), story.id.clone(), agent.id);
+        let (project_id, story_id) = (project.id.clone(), story.id.clone());
         store
             .write(move |conn| {
                 Box::pin(async move {

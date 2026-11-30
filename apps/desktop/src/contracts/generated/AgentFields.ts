@@ -2,4 +2,13 @@
 import type { AvatarSpec } from "./AvatarSpec";
 import type { Capability } from "./Capability";
 
-export type AgentFields = { name: string, role: string, provider: string, model: string, capabilities: Array<Capability>, avatar: AvatarSpec, };
+export type AgentFields = { name: string, role: string, provider: string, model: string, capabilities: Array<Capability>, avatar: AvatarSpec, 
+/**
+ * Especialidad en una línea, hasta 40 caracteres. Ausente o vacía = sin especialidad.
+ */
+specialty?: string, 
+/**
+ * Instrucciones propias (varias líneas, hasta 4 000 caracteres). Ausentes o vacías = las
+ * genera el núcleo.
+ */
+instructions?: string, };

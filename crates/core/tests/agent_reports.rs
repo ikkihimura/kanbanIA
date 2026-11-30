@@ -1072,6 +1072,8 @@ async fn agent(store: &Store, name: &str) -> Agent {
                 model: String::new(),
                 capabilities: vec![],
                 avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: String::new(),
+                instructions: String::new(),
             },
         },
     )

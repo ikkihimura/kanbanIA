@@ -12,6 +12,7 @@ use ts_rs::TS;
 
 use super::event::RunEvent;
 use super::run::{RunState, RunSummary, append_event, require_run_any, validate_id};
+use super::snapshot::{MAX_RUN_SUBAGENTS, is_subagent_handle};
 use super::supervisor::{SupervisorToken, ensure_token};
 use crate::error::CoreError;
 use crate::platform::storage::Store;
@@ -66,6 +67,11 @@ pub struct AcpSessionInfo {
     /// lo informó o no cumplía los límites.
     #[serde(default)]
     pub model: Option<String>,
+    /// `handle` de los subagentes del Equipo cuyas definiciones el runner **declara** haber
+    /// enviado en la sesión (HU-031; como mucho `MAX_RUN_SUBAGENTS`). Vacía si no envió ninguna
+    /// y en los eventos anteriores. Las definiciones están en la instantánea.
+    #[serde(default)]
+    pub subagents: Vec<String>,
 }
 
 /// Resultado de [`AcpSessionInfo::from_reported`]: la sesión normalizada y lo que se omitió.
@@ -220,6 +226,7 @@ impl AcpSessionInfo {
                 prompt_sha256: None,
                 prompt_chars: None,
                 model: None,
+                subagents: Vec::new(),
             },
             identity_dropped,
             mode_dropped,
@@ -239,6 +246,23 @@ impl AcpSessionInfo {
     #[must_use]
     pub fn with_model(mut self, model: Option<&str>) -> Self {
         self.model = ascii_token("El modelo", model).ok().flatten();
+        self
+    }
+
+    /// Añade los `handle` de los subagentes enviados: descarta los que no tienen forma de
+    /// `handle` y los repetidos, y recorta a `MAX_RUN_SUBAGENTS`.
+    #[must_use]
+    pub fn with_subagents(mut self, handles: &[String]) -> Self {
+        let mut kept: Vec<String> = Vec::new();
+        for handle in handles {
+            if kept.len() == MAX_RUN_SUBAGENTS {
+                break;
+            }
+            if is_subagent_handle(handle) && !kept.contains(handle) {
+                kept.push(handle.clone());
+            }
+        }
+        self.subagents = kept;
         self
     }
 
@@ -270,6 +294,20 @@ impl AcpSessionInfo {
         )?;
         let (prompt_sha256, prompt_chars) =
             prompt_fields(self.prompt_sha256.as_deref(), self.prompt_chars)?;
+        if self.subagents.len() > MAX_RUN_SUBAGENTS
+            || self.subagents.iter().any(|h| !is_subagent_handle(h))
+        {
+            return Err(invalid(format!(
+                "Se admiten como mucho {MAX_RUN_SUBAGENTS} subagentes, con nombres en \
+                 minúsculas ASCII, dígitos y guiones."
+            )));
+        }
+        let mut subagents: Vec<String> = Vec::with_capacity(self.subagents.len());
+        for handle in &self.subagents {
+            if !subagents.contains(handle) {
+                subagents.push(handle.clone());
+            }
+        }
         Ok(Self {
             protocol_version: self.protocol_version,
             agent_name,
@@ -280,6 +318,7 @@ impl AcpSessionInfo {
             prompt_sha256,
             prompt_chars,
             model: ascii_token("El modelo", self.model.as_deref())?,
+            subagents,
         })
     }
 }

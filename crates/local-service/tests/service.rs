@@ -126,6 +126,8 @@ async fn world() -> World {
                 model: String::new(),
                 capabilities: vec![],
                 avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: String::new(),
+                instructions: String::new(),
             },
         },
     )
@@ -618,6 +620,8 @@ async fn second_agent_client(w: &World) -> ServiceClient {
                 model: String::new(),
                 capabilities: vec![],
                 avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: String::new(),
+                instructions: String::new(),
             },
         },
     )

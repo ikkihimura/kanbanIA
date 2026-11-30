@@ -93,6 +93,8 @@ impl Fixture {
                     model: "modelo-1".into(),
                     capabilities: vec![Capability::Implement],
                     avatar: AvatarSpec::DEFAULT_AGENT,
+                    specialty: String::new(),
+                    instructions: String::new(),
                 },
             },
         )
@@ -163,6 +165,7 @@ impl Fixture {
                 story_id: story.id.clone(),
                 agent_id: None,
                 note: None,
+                subagent_ids: Vec::new(),
             },
         )
         .await

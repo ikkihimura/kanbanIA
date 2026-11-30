@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, type RefObject } from "react";
+import type { Agent } from "../../contracts/generated/Agent";
 import type { AcpSessionInfo } from "../../contracts/generated/AcpSessionInfo";
 import type { RunDetail } from "../../contracts/generated/RunDetail";
 import type { RunExecutor } from "../../contracts/generated/RunExecutor";
@@ -55,6 +56,11 @@ interface Props {
   onStarted: (run: RunSummary, executor: RunExecutor) => void;
   /** El intento cambió desde aquí (o el núcleo dijo que ya había cambiado). */
   onChanged: () => void;
+  /**
+   * Agentes del Equipo, para identificar a los subagentes (HU-031); `null` mientras cargan o
+   * si fallaron. Los carga quien monta el detalle: así abrirlo no añade otra lectura.
+   */
+  agents: Agent[] | null;
 }
 
 /**
@@ -69,6 +75,7 @@ export function RunDetailView({
   onClose,
   onStarted,
   onChanged,
+  agents,
 }: Props) {
   const id = useId();
   const load = useCallback(() => getRun(projectId, runId), [projectId, runId]);
@@ -146,6 +153,7 @@ export function RunDetailView({
           detail={state.data}
           projectId={projectId}
           refreshSignal={refreshSignal}
+          agents={agents}
           startFocusRef={startFocusRef}
           onStarted={(started, executor) => {
             // El formulario desaparece: el foco va al encabezado del detalle.
@@ -171,6 +179,7 @@ interface BodyProps {
   detail: RunDetail;
   projectId: string;
   refreshSignal: number;
+  agents: Agent[] | null;
   startFocusRef: RefObject<HTMLInputElement | null>;
   onStarted: (run: RunSummary, executor: RunExecutor) => void;
   onChanged: () => void;
@@ -180,6 +189,7 @@ function DetailBody({
   detail,
   projectId,
   refreshSignal,
+  agents,
   startFocusRef,
   onStarted,
   onChanged,
@@ -365,6 +375,7 @@ function DetailBody({
                 runId={run.id}
                 live={live}
                 refreshSignal={refreshSignal}
+                agents={agents}
               />
             )}
             <RunOutputPanel
@@ -451,6 +462,50 @@ function DetailBody({
               : agent.capabilities.map((c) => CAPABILITY_LABEL[c]).join(", ")}
           </dd>
         </dl>
+
+        {snapshot.subagents.length > 0 && (
+          <section aria-labelledby={`${id}-subagents-title`}>
+            <h5 id={`${id}-subagents-title`} className="run-detail__subtitle">
+              Subagentes definidos
+            </h5>
+            <p className="field__hint">
+              Agentes del Equipo elegidos al preparar el intento, tal como se
+              congelaron. Solo se envían al coordinador con Claude Code.
+            </p>
+            <p>
+              {session === null
+                ? "Aún no hay sesión del agente: no consta ninguna definición enviada."
+                : `Enviados en la sesión: ${String(session.subagents.length)} de ${String(snapshot.subagents.length)}.`}
+              {session !== null &&
+                session.subagents.length === 0 &&
+                " Este ejecutor no recibió ninguna definición."}
+            </p>
+            <ul className="run-subagents">
+              {snapshot.subagents.map((sub) => (
+                <li key={sub.agentId} className="run-subagents__item">
+                  <span className="item-list__name">
+                    <span className="story-number">A-{sub.number}</span>{" "}
+                    {sub.name}
+                  </span>
+                  <span className="field__hint">
+                    Especialidad: {sub.specialty || "sin especialidad"} · se
+                    invoca como{" "}
+                    <span className="input--mono">{sub.handle}</span>
+                    {session !== null &&
+                      (session.subagents.includes(sub.handle)
+                        ? " · enviado en la sesión"
+                        : " · no enviado en la sesión")}
+                  </span>
+                  <span>{sub.description}</span>
+                  <details>
+                    <summary>Instrucciones enviadas</summary>
+                    <pre className="run-subagents__prompt">{sub.prompt}</pre>
+                  </details>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         <h5 className="run-detail__subtitle">Repositorios</h5>
         {snapshot.repositories.length === 0 ? (

@@ -667,6 +667,8 @@ async fn real_codex_refuses_repository_config() {
                 model: "codex".into(),
                 capabilities: vec![Capability::Implement],
                 avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: String::new(),
+                instructions: String::new(),
             },
         },
     )
@@ -728,6 +730,7 @@ async fn real_codex_refuses_repository_config() {
             story_id: story.id.clone(),
             agent_id: None,
             note: None,
+            subagent_ids: Vec::new(),
         },
     )
     .await

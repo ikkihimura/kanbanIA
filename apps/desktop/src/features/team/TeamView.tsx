@@ -15,6 +15,7 @@ import {
 } from "../../shared/ipc/commands";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { useMutation } from "../../shared/ipc/useMutation";
+import { FieldError } from "../../shared/ui/FieldError";
 import { AvatarEditor } from "./AvatarEditor";
 import { PixelAvatar } from "./PixelAvatar";
 
@@ -38,7 +39,17 @@ const NEW_AGENT_AVATAR: AvatarSpec = {
   background: 3,
 };
 
-function emptyAgent(): AgentFields {
+/** Igual que los límites del núcleo (HU-031). */
+export const MAX_SPECIALTY_CHARS = 40;
+export const MAX_AGENT_INSTRUCTIONS_CHARS = 4000;
+
+/**
+ * Borrador del formulario. La edición es de documento completo: especialidad e instrucciones se
+ * envían siempre (omitirlas las borraría), así que aquí son obligatorias.
+ */
+type AgentDraft = AgentFields & { specialty: string; instructions: string };
+
+function emptyAgent(): AgentDraft {
   return {
     name: "",
     role: "",
@@ -46,6 +57,8 @@ function emptyAgent(): AgentFields {
     model: "",
     capabilities: [],
     avatar: NEW_AGENT_AVATAR,
+    specialty: "",
+    instructions: "",
   };
 }
 
@@ -280,6 +293,8 @@ function AgentItem({
             model: agent.model,
             capabilities: agent.capabilities,
             avatar: agent.avatar,
+            specialty: agent.specialty,
+            instructions: agent.instructions,
           }}
           submitLabel="Guardar agente"
           submit={async (fields) =>
@@ -308,6 +323,14 @@ function AgentItem({
         </span>
         <span className="item-list__meta">{agent.role || "Sin rol"}</span>
         <dl className="facts facts--compact">
+          <dt>Especialidad</dt>
+          <dd>{agent.specialty || "Sin especialidad"}</dd>
+          <dt>Instrucciones como subagente</dt>
+          <dd>
+            {agent.instructions === ""
+              ? "Las genera la app"
+              : "Propias (se ven al editar)"}
+          </dd>
           <dt>Proveedor</dt>
           <dd>{agent.provider || "—"}</dd>
           <dt>Modelo</dt>
@@ -351,9 +374,9 @@ function AgentForm({
   onConflict,
 }: {
   title: string;
-  initial: AgentFields;
+  initial: AgentDraft;
   submitLabel: string;
-  submit: (fields: AgentFields, requestId: string) => Promise<Agent>;
+  submit: (fields: AgentDraft, requestId: string) => Promise<Agent>;
   onDone: (agent: Agent | null) => void;
   /** Conflicto de revisión: recibe la revisión vigente; el borrador se conserva. */
   onConflict?: (revision: number) => void;
@@ -362,15 +385,17 @@ function AgentForm({
   const [fields, setFields] = useState(initial);
   const requestId = useRef(newRequestId());
   const save = useMutation(
-    ({ value, rid }: { value: AgentFields; rid: string }) => submit(value, rid),
+    ({ value, rid }: { value: AgentDraft; rid: string }) => submit(value, rid),
   );
-  const update = (next: Partial<AgentFields>) => {
+  const update = (next: Partial<AgentDraft>) => {
     setFields((current) => ({ ...current, ...next }));
     requestId.current = newRequestId();
     save.reset();
   };
   const fieldError = (field: string) =>
     save.error?.field === field ? save.error : null;
+  const specialtyError = fieldError("specialty");
+  const instructionsError = fieldError("instructions");
 
   async function handleSubmit() {
     const result = await save.mutate({ value: fields, rid: requestId.current });
@@ -421,6 +446,57 @@ function AgentForm({
         {text("provider", "Proveedor (informativo)", 60)}
         {text("model", "Modelo (informativo)", 80)}
       </div>
+      <div className="field">
+        <label htmlFor={`${formId}-specialty`}>Especialidad</label>
+        <input
+          id={`${formId}-specialty`}
+          value={fields.specialty}
+          maxLength={MAX_SPECIALTY_CHARS}
+          autoComplete="off"
+          aria-invalid={specialtyError ? true : undefined}
+          aria-describedby={
+            specialtyError
+              ? `${formId}-specialty-hint ${formId}-specialty-error`
+              : `${formId}-specialty-hint`
+          }
+          onChange={(event) => {
+            update({ specialty: event.target.value });
+          }}
+        />
+        <span id={`${formId}-specialty-hint`} className="field__hint">
+          Opcional, una línea: p. ej. frontend, backend, seguridad, pruebas.
+        </span>
+        <FieldError id={`${formId}-specialty-error`} error={specialtyError} />
+      </div>
+      <div className="field">
+        <label htmlFor={`${formId}-instructions`}>
+          Instrucciones como subagente
+        </label>
+        <textarea
+          id={`${formId}-instructions`}
+          rows={5}
+          value={fields.instructions}
+          maxLength={MAX_AGENT_INSTRUCTIONS_CHARS}
+          aria-invalid={instructionsError ? true : undefined}
+          aria-describedby={
+            instructionsError
+              ? `${formId}-instructions-hint ${formId}-instructions-error`
+              : `${formId}-instructions-hint`
+          }
+          onChange={(event) => {
+            update({ instructions: event.target.value });
+          }}
+        />
+        <span id={`${formId}-instructions-hint`} className="field__hint">
+          Opcional, hasta 4.000 caracteres. Se envían al agente cuando participa
+          como subagente de un intento; si las dejas vacías, las genera la app a
+          partir del rol y la especialidad. No pongas secretos ni credenciales.
+        </span>
+        <FieldError
+          id={`${formId}-instructions-error`}
+          error={instructionsError}
+        />
+      </div>
       <fieldset className="field">
         <legend>Capacidades</legend>
         <div className="checkbox-row">
@@ -455,9 +531,14 @@ function AgentForm({
       <ErrorLine
         error={
           save.error &&
-          !["name", "role", "provider", "model"].includes(
-            save.error.field ?? "",
-          )
+          ![
+            "name",
+            "role",
+            "provider",
+            "model",
+            "specialty",
+            "instructions",
+          ].includes(save.error.field ?? "")
             ? save.error
             : null
         }

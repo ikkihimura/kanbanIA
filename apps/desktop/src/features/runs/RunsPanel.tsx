@@ -506,6 +506,7 @@ export function RunsPanel({
               reloadRuns();
             }}
             onChanged={reloadRuns}
+            agents={agents.state.status === "ready" ? agents.state.data : null}
           />
         </div>
       )}

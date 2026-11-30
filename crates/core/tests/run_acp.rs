@@ -15,10 +15,11 @@ use kanbania_core::features::relations::{SetStoryAgentInput, set_story_agent};
 use kanbania_core::features::repositories::{LinkRepositoryInput, link_repository};
 use kanbania_core::features::runs::{
     AcpAdapterCheck, AcpAgent, AcpSessionInfo, CreateRunInput, DispatchExecutor, DispatchOutcome,
-    RecordRunEventInput, RunEvent, RunExecutor, RunFailure, RunOutcome, RunSettings, RunState,
-    RunSummary, StartRunInput, SupervisorToken, TestScenario, UpdateRunSettingsInput,
-    begin_dispatch, create_run, finish_run, get_run, get_run_settings, mark_running, prompt_digest,
-    record_acp_session, record_run_event, record_worktree, start_run, update_run_settings,
+    DispatchSubagent, MAX_RUN_SUBAGENTS, RecordRunEventInput, RunEvent, RunExecutor, RunFailure,
+    RunOutcome, RunSettings, RunState, RunSummary, StartRunInput, SupervisorToken, TestScenario,
+    UpdateRunSettingsInput, begin_dispatch, create_run, finish_run, get_run, get_run_settings,
+    mark_running, prompt_digest, record_acp_session, record_run_event, record_worktree, start_run,
+    subagent_agent_id, update_run_settings,
 };
 #[cfg(unix)]
 use kanbania_core::features::runs::{NodeSearchRoots, check_node_path, find_node_candidates};
@@ -158,6 +159,7 @@ impl Board {
                 story_id: s.id.clone(),
                 agent_id: None,
                 note: None,
+                subagent_ids: Vec::new(),
             },
         )
         .await
@@ -271,6 +273,8 @@ async fn agent(store: &Store) -> Agent {
                 model: "modelo-1".into(),
                 capabilities: vec![Capability::Implement],
                 avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: String::new(),
+                instructions: String::new(),
             },
         },
     )
@@ -305,6 +309,7 @@ fn session() -> AcpSessionInfo {
         prompt_sha256: None,
         prompt_chars: None,
         model: None,
+        subagents: Vec::new(),
     }
 }
 
@@ -351,6 +356,8 @@ fn executor_and_session_have_a_stable_json_shape() {
             "promptSha256": null,
             "promptChars": null,
             "model": null,
+            // HU-031: siempre presente en los eventos nuevos (vacía = no se envió ninguno).
+            "subagents": [],
         })
     );
     // HU-021: Codex y el modelo declarado; los eventos anteriores (sin `model`) se siguen leyendo.
@@ -684,11 +691,13 @@ async fn acp_executor_needs_a_configured_adapter() {
         adapter_path,
         node_path: None,
         instructions,
+        subagents,
     } = dispatch.executor
     else {
         panic!("debía ser ACP");
     };
     assert_eq!(adapter_path, adapter);
+    assert!(subagents.is_empty(), "sin subagentes elegidos");
     let frozen = &detail.snapshot.instructions;
     assert!(
         frozen.contains(&repository_path),
@@ -887,6 +896,7 @@ async fn acp_session_is_recorded_as_a_reported_event() {
         prompt_sha256: None,
         prompt_chars: None,
         model: None,
+        subagents: Vec::new(),
     };
     record_acp_session(&b.store, &b.token, &run.id, &minimal)
         .await
@@ -1317,6 +1327,7 @@ async fn copied_text_cannot_forge_the_content_marks() {
                  HISTORIA ---"
                     .into(),
             ),
+            subagent_ids: Vec::new(),
         },
     )
     .await
@@ -1507,11 +1518,13 @@ async fn codex_executor_uses_its_own_adapter_path() {
         adapter_path,
         node_path: None,
         instructions,
+        subagents,
     } = dispatch.executor
     else {
         panic!("debía ser ACP");
     };
     assert_eq!((agent, adapter_path), (AcpAgent::Codex, codex));
+    assert!(subagents.is_empty());
     // Las mismas instrucciones que recibiría Claude Code (sin rutas absolutas).
     assert!(instructions.contains("Trabajas en tu carpeta actual"));
 
@@ -1658,6 +1671,7 @@ async fn the_same_team_agent_runs_with_either_adapter() {
                 story_id: story.id.clone(),
                 agent_id: None,
                 note: None,
+                subagent_ids: Vec::new(),
             },
         )
         .await
@@ -1684,6 +1698,8 @@ async fn the_same_team_agent_runs_with_either_adapter() {
         model: "gpt-6.1-sol".into(),
         capabilities: b.agent.capabilities.clone(),
         avatar: b.agent.avatar,
+        specialty: String::new(),
+        instructions: String::new(),
     };
     let updated = update_agent(
         &b.store,
@@ -1962,4 +1978,570 @@ async fn node_candidates_are_found_without_running_them() {
             .await
             .is_empty()
     );
+}
+
+// ---------- HU-031: subagentes desde el Equipo ----------
+
+async fn team_agent(store: &Store, name: &str, role: &str, specialty: &str, text: &str) -> Agent {
+    create_agent(
+        store,
+        UI,
+        &CreateAgentInput {
+            request_id: rid(),
+            fields: AgentFields {
+                name: name.into(),
+                role: role.into(),
+                provider: String::new(),
+                model: String::new(),
+                capabilities: vec![Capability::Implement],
+                avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: specialty.into(),
+                instructions: text.into(),
+            },
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn sha256_hex(text: &str) -> String {
+    prompt_digest(text).0
+}
+
+impl Board {
+    fn run_input(&self, s: &StorySummary, subagents: &[&Agent]) -> CreateRunInput {
+        CreateRunInput {
+            request_id: rid(),
+            project_id: self.project.id.clone(),
+            story_id: s.id.clone(),
+            agent_id: None,
+            note: None,
+            subagent_ids: subagents.iter().map(|a| a.id.clone()).collect(),
+        }
+    }
+
+    async fn run_count(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM runs")
+            .fetch_one(self.store.reader())
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn chosen_team_agents_are_frozen_as_subagents_and_dispatched_to_claude_code() {
+    let b = Board::new().await;
+    let pixel = team_agent(&b.store, "Píxel Ñu", "Implementa", "frontend", "").await;
+    let revisor = team_agent(
+        &b.store,
+        "Revisor",
+        "",
+        "seguridad",
+        "Revisa permisos.\nNo cambies código.",
+    )
+    .await;
+    let s = b.assigned("Con subagentes").await;
+    let input = b.run_input(&s, &[&revisor, &pixel]);
+    let run = create_run(&b.store, &Actor::Human, &input).await.unwrap();
+    // Idempotente: el mismo envío devuelve el mismo intento; otra selección con el mismo
+    // `requestId` es un conflicto (la lista forma parte de la operación).
+    assert_eq!(
+        create_run(&b.store, &Actor::Human, &input).await.unwrap(),
+        run
+    );
+    for other in [vec![&revisor], vec![&pixel, &revisor], vec![]] {
+        let changed = CreateRunInput {
+            request_id: input.request_id.clone(),
+            ..b.run_input(&s, &other)
+        };
+        assert_eq!(
+            error(create_run(&b.store, &Actor::Human, &changed).await).0,
+            ErrorCode::IdempotencyConflict
+        );
+    }
+    assert_eq!(b.run_count().await, 1);
+
+    let detail = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
+    assert!(detail.snapshot_intact);
+    let snap = &detail.snapshot;
+    assert_eq!(snap.schema_version, 2);
+    // En el orden elegido.
+    let subs = &snap.subagents;
+    assert_eq!(subs.len(), 2);
+    assert_eq!(
+        (
+            subs[0].agent_id.as_str(),
+            subs[0].number,
+            subs[0].name.as_str()
+        ),
+        (revisor.id.as_str(), revisor.number, "Revisor")
+    );
+    assert_eq!(subs[0].handle, format!("revisor-a{}", revisor.number));
+    assert_eq!(subs[0].specialty, "seguridad");
+    assert_eq!(subs[0].description, "Especialidad: seguridad");
+    assert_eq!(subs[0].prompt, "Revisa permisos.\nNo cambies código.");
+    assert_eq!(subs[1].handle, format!("pixel-nu-a{}", pixel.number));
+    assert_eq!(subs[1].description, "Implementa. Especialidad: frontend");
+    assert!(
+        subs[1]
+            .prompt
+            .starts_with("Eres Píxel Ñu, un subagente del equipo. Implementa."),
+        "{}",
+        subs[1].prompt
+    );
+    assert!(
+        subs[1]
+            .prompt
+            .contains("Haz solo lo que te encargue el coordinador")
+    );
+    assert!(snap.instructions.contains("## Subagentes disponibles"));
+    assert!(snap.instructions.contains(&format!(
+        "- `{}`: `Especialidad: seguridad`",
+        subs[0].handle
+    )));
+    // El JSON guardado lleva la versión 2 y las definiciones.
+    let stored: String = sqlx::query_scalar("SELECT snapshot FROM runs WHERE id = ?")
+        .bind(&run.id)
+        .fetch_one(b.store.reader())
+        .await
+        .unwrap();
+    assert!(stored.starts_with("{\"schemaVersion\":2,"));
+    assert_eq!(sha256_hex(&stored), run.snapshot_sha256);
+
+    // Asociación de un subagente observado (CA-3): solo el handle exacto.
+    assert_eq!(
+        subagent_agent_id(snap, Some(&subs[1].handle)).as_deref(),
+        Some(pixel.id.as_str())
+    );
+    assert_eq!(subagent_agent_id(snap, Some("Explore")), None);
+    assert_eq!(subagent_agent_id(snap, Some("Revisor")), None);
+    assert_eq!(subagent_agent_id(snap, None), None);
+
+    // Editar al agente del Equipo después no cambia lo congelado.
+    update_agent(
+        &b.store,
+        &UpdateAgentInput {
+            id: revisor.id.clone(),
+            expected_revision: revisor.revision,
+            fields: AgentFields {
+                name: "Otro nombre".into(),
+                role: "Otro rol".into(),
+                provider: String::new(),
+                model: String::new(),
+                capabilities: vec![],
+                avatar: AvatarSpec::DEFAULT_AGENT,
+                specialty: "otra".into(),
+                instructions: "Otras instrucciones.".into(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let after = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
+    assert_eq!(after.snapshot, detail.snapshot);
+    assert!(after.snapshot_intact);
+
+    // Claude Code: el despacho lleva las definiciones de la instantánea y las anuncia.
+    let adapter = b.adapter("claude-agent-acp");
+    b.set_adapter(Some(adapter.to_str().unwrap()))
+        .await
+        .unwrap();
+    b.start(&run, RunExecutor::ClaudeAcp).await;
+    let DispatchOutcome::Ready(dispatch) = b.dispatch(&run).await else {
+        panic!("debía despacharse");
+    };
+    let DispatchExecutor::Acp {
+        agent: AcpAgent::ClaudeCode,
+        instructions,
+        subagents,
+        ..
+    } = dispatch.executor
+    else {
+        panic!("debía ser Claude Code por ACP");
+    };
+    assert_eq!(
+        subagents,
+        vec![
+            DispatchSubagent {
+                handle: subs[0].handle.clone(),
+                description: "Especialidad: seguridad".into(),
+                prompt: "Revisa permisos.\nNo cambies código.".into(),
+            },
+            DispatchSubagent {
+                handle: subs[1].handle.clone(),
+                description: subs[1].description.clone(),
+                prompt: subs[1].prompt.clone(),
+            },
+        ]
+    );
+    assert!(instructions.contains("## Subagentes disponibles"));
+    assert!(instructions.contains(&format!("`{}`", subs[1].handle)));
+    // Las instrucciones propias de los subagentes no van en el prompt del coordinador.
+    assert!(!instructions.contains("Revisa permisos."));
+}
+
+#[tokio::test]
+async fn codex_never_receives_subagent_definitions() {
+    let b = Board::new().await;
+    let pixel = team_agent(&b.store, "Pixel", "Implementa", "", "").await;
+    let s = b.assigned("Codex con subagentes elegidos").await;
+    let run = create_run(&b.store, &Actor::Human, &b.run_input(&s, &[&pixel]))
+        .await
+        .unwrap();
+    let codex = b.adapter("codex-acp");
+    let current = get_run_settings(&b.store).await.unwrap();
+    update_run_settings(
+        &b.store,
+        &Actor::Human,
+        &UpdateRunSettingsInput {
+            expected_revision: current.revision,
+            max_concurrency: current.max_concurrency,
+            timeout_minutes: current.timeout_minutes,
+            claude_acp_path: None,
+            codex_acp_path: Some(codex.to_str().unwrap().into()),
+            node_path: None,
+            retention_days: None,
+            approval_notifications: false,
+        },
+    )
+    .await
+    .unwrap();
+    b.start(&run, RunExecutor::CodexAcp).await;
+    let DispatchOutcome::Ready(dispatch) = b.dispatch(&run).await else {
+        panic!("debía despacharse");
+    };
+    let DispatchExecutor::Acp {
+        agent: AcpAgent::Codex,
+        instructions,
+        subagents,
+        ..
+    } = dispatch.executor
+    else {
+        panic!("debía ser Codex por ACP");
+    };
+    assert!(subagents.is_empty());
+    assert!(!instructions.contains("Subagentes"), "{instructions}");
+    // La instantánea sí registra lo que se eligió.
+    let detail = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
+    assert_eq!(detail.snapshot.subagents.len(), 1);
+}
+
+#[tokio::test]
+async fn subagent_selection_is_validated_in_the_core() {
+    let b = Board::new().await;
+    let pixel = team_agent(&b.store, "Pixel", "Implementa", "", "").await;
+    let bare = team_agent(&b.store, "Sin perfil", "", "", "Haz cosas.").await;
+    let dots = team_agent(&b.store, "Puntos", "...", "", "").await;
+    let s = b.assigned("Selección").await;
+
+    let mut many: Vec<Agent> = Vec::new();
+    for i in 0..=MAX_RUN_SUBAGENTS {
+        many.push(team_agent(&b.store, &format!("Extra {i}"), "Ayuda", "", "").await);
+    }
+    let many_refs: Vec<&Agent> = many.iter().collect();
+
+    let with_ids = |ids: Vec<String>| CreateRunInput {
+        subagent_ids: ids,
+        ..b.run_input(&s, &[])
+    };
+    let cases: Vec<(&str, CreateRunInput, &str)> = vec![
+        (
+            "más del tope",
+            b.run_input(&s, &many_refs),
+            "como mucho 8 subagentes",
+        ),
+        (
+            "repetido",
+            b.run_input(&s, &[&pixel, &many[0], &pixel]),
+            "repetido",
+        ),
+        (
+            "el coordinador (asignado a la historia)",
+            b.run_input(&s, &[&pixel, &b.agent]),
+            "coordinador",
+        ),
+        (
+            "el coordinador (elegido para el intento)",
+            CreateRunInput {
+                agent_id: Some(pixel.id.clone()),
+                ..b.run_input(&s, &[&pixel])
+            },
+            "coordinador",
+        ),
+        (
+            "inexistente",
+            with_ids(vec![uuid::Uuid::now_v7().to_string()]),
+            "ya no existe",
+        ),
+        ("id vacío", with_ids(vec![String::new()]), "no es válido"),
+        ("id enorme", with_ids(vec!["x".repeat(500)]), "no es válido"),
+        (
+            "rol solo de puntos",
+            b.run_input(&s, &[&dots]),
+            "«Puntos» necesita rol o especialidad para describirlo al coordinador",
+        ),
+        (
+            "sin rol ni especialidad",
+            b.run_input(&s, &[&pixel, &bare]),
+            "«Sin perfil» necesita rol o especialidad para describirlo al coordinador",
+        ),
+    ];
+    for (what, input, expected) in cases {
+        let (code, field, message) = error(create_run(&b.store, &Actor::Human, &input).await);
+        assert_eq!(
+            (code, field.as_str()),
+            (ErrorCode::Validation, "subagentIds"),
+            "{what}: {message}"
+        );
+        assert!(message.contains(expected), "{what}: {message}");
+    }
+    assert_eq!(b.run_count().await, 0, "nada se creó");
+
+    // Solo personas, también con subagentes.
+    let as_agent = Actor::Agent {
+        agent_id: b.agent.id.clone(),
+    };
+    assert_eq!(
+        error(create_run(&b.store, &as_agent, &b.run_input(&s, &[&pixel])).await).0,
+        ErrorCode::Forbidden
+    );
+
+    // Exactamente el tope vale; un cliente anterior (sin el campo) sigue funcionando.
+    let run = create_run(
+        &b.store,
+        &Actor::Human,
+        &b.run_input(&s, &many_refs[..MAX_RUN_SUBAGENTS]),
+    )
+    .await
+    .unwrap();
+    let detail = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
+    assert_eq!(detail.snapshot.subagents.len(), MAX_RUN_SUBAGENTS);
+    let mut handles: Vec<&str> = detail
+        .snapshot
+        .subagents
+        .iter()
+        .map(|s| s.handle.as_str())
+        .collect();
+    handles.sort_unstable();
+    handles.dedup();
+    assert_eq!(handles.len(), MAX_RUN_SUBAGENTS, "handles únicos");
+
+    let other = b.assigned("Cliente anterior").await;
+    let old: CreateRunInput = serde_json::from_value(json!({
+        "requestId": rid(),
+        "projectId": b.project.id,
+        "storyId": other.id,
+    }))
+    .unwrap();
+    let run = create_run(&b.store, &Actor::Human, &old).await.unwrap();
+    let detail = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
+    assert!(detail.snapshot.subagents.is_empty());
+    assert!(!detail.snapshot.instructions.contains("Subagentes"));
+}
+
+#[tokio::test]
+async fn a_secret_in_a_subagent_profile_never_reaches_the_snapshot() {
+    let b = Board::new().await;
+    // El rol no pasa por la comprobación de secretos al guardarse (HU-008): la instantánea
+    // es la última barrera.
+    let leaky = team_agent(&b.store, "Fuga", "usa kbia_0123456789abcdef0123", "", "").await;
+    let s = b.assigned("Con secreto").await;
+    let (code, field, message) =
+        error(create_run(&b.store, &Actor::Human, &b.run_input(&s, &[&leaky])).await);
+    assert_eq!(
+        (code, field.as_str()),
+        (ErrorCode::Validation, "subagentIds"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("del subagente A-{}", leaky.number)),
+        "{message}"
+    );
+    assert!(!message.contains("kbia_"), "{message}");
+    assert_eq!(b.run_count().await, 0);
+}
+
+/// Una instantánea de la versión 1 guardada antes de HU-031 (JSON literal, sin `subagents`):
+/// se sigue leyendo, no se reescribe, conserva su hash y se despacha sin subagentes.
+#[tokio::test]
+async fn version_1_snapshots_are_read_untouched_and_dispatch_without_subagents() {
+    let b = Board::new().await;
+    let s = b.assigned("Anterior a HU-031").await;
+    let (repository_id, repository_path): (String, String) =
+        sqlx::query_as("SELECT id, path FROM repository_links WHERE project_id = ?")
+            .bind(&b.project.id)
+            .fetch_one(b.store.reader())
+            .await
+            .unwrap();
+    // La ruta, como cadena JSON (con sus comillas).
+    let path_json = serde_json::to_string(&repository_path).unwrap();
+    let v1 = [
+        r##"{"schemaVersion":1,"createdAt":"2026-11-10T12:00:00.000Z","story":{"id":""##,
+        s.id.as_str(),
+        r##"","number":1,"title":"Anterior a HU-031","description":"","priority":"high","revision":1,"column":{"name":"Listo","category":"ready"}},"criteria":[],"epic":null,"parent":null,"prerequisites":[],"agent":{"id":""##,
+        b.agent.id.as_str(),
+        r##"","number":1,"name":"Constructor","role":"Implementa","provider":"Proveedor","model":"modelo-1","capabilities":["implement"]},"repositories":[{"id":""##,
+        repository_id.as_str(),
+        r##"","path":"##,
+        path_json.as_str(),
+        r##","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"main"}],"instructions":"# Intento para la historia #1\n","note":null}"##,
+    ]
+    .concat();
+    let sha = sha256_hex(&v1);
+    let run_id = uuid::Uuid::now_v7().to_string();
+    {
+        let (run_id, v1, sha) = (run_id.clone(), v1.clone(), sha.clone());
+        let (project_id, story_id, agent_id) =
+            (b.project.id.clone(), s.id.clone(), b.agent.id.clone());
+        b.store
+            .write(move |conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO runs (id, project_id, story_id, number, agent_id, state, \
+                         snapshot, snapshot_sha256, last_sequence, created_at_ms, updated_at_ms) \
+                         VALUES (?, ?, ?, 1, ?, 'queued', ?, ?, 1, ?, ?)",
+                    )
+                    .bind(&run_id)
+                    .bind(&project_id)
+                    .bind(&story_id)
+                    .bind(&agent_id)
+                    .bind(&v1)
+                    .bind(&sha)
+                    .bind(START_MS)
+                    .bind(START_MS)
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO run_events (run_id, sequence, kind, payload, at_ms) \
+                         VALUES (?, 1, 'state_changed', \
+                         '{\"kind\":\"state_changed\",\"to\":\"queued\",\"reason\":null}', ?)",
+                    )
+                    .bind(&run_id)
+                    .bind(START_MS)
+                    .execute(&mut *conn)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    let detail = get_run(&b.store, &b.project.id, &run_id).await.unwrap();
+    assert!(detail.snapshot_intact, "el hash de la versión 1 no cambia");
+    assert_eq!(detail.run.snapshot_sha256, sha);
+    assert_eq!(detail.snapshot.schema_version, 1);
+    assert!(detail.snapshot.subagents.is_empty());
+    assert_eq!(
+        subagent_agent_id(&detail.snapshot, Some("constructor-a1")),
+        None
+    );
+
+    // Iniciar y despachar leen la instantánea sin reescribirla.
+    let adapter = b.adapter("claude-agent-acp");
+    b.set_adapter(Some(adapter.to_str().unwrap()))
+        .await
+        .unwrap();
+    b.start(&detail.run, RunExecutor::ClaudeAcp).await;
+    let DispatchOutcome::Ready(dispatch) = b.dispatch(&detail.run).await else {
+        panic!("debía despacharse");
+    };
+    let DispatchExecutor::Acp {
+        instructions,
+        subagents,
+        ..
+    } = dispatch.executor
+    else {
+        panic!("debía ser ACP");
+    };
+    assert!(subagents.is_empty());
+    assert!(!instructions.contains("Subagentes"));
+    assert!(instructions.contains("Trabajas en tu carpeta actual"));
+    let stored: String = sqlx::query_scalar("SELECT snapshot FROM runs WHERE id = ?")
+        .bind(&run_id)
+        .fetch_one(b.store.reader())
+        .await
+        .unwrap();
+    assert_eq!(stored, v1, "byte a byte");
+    let after = get_run(&b.store, &b.project.id, &run_id).await.unwrap();
+    assert!(after.snapshot_intact);
+}
+
+#[test]
+fn session_records_only_well_formed_subagent_handles() {
+    let base = AcpSessionInfo::from_reported(1, None, None, None, vec![], None).info;
+    assert!(base.subagents.is_empty());
+    let handles: Vec<String> = [
+        "pixel-a2",
+        "Pixel-a2",
+        "pixel-a2",
+        "",
+        "con espacio",
+        "revisor-a3",
+        "kbia_0123456789abcdef0123",
+    ]
+    .iter()
+    .map(|h| (*h).to_owned())
+    .collect();
+    let info = base.clone().with_subagents(&handles);
+    assert_eq!(info.subagents, ["pixel-a2", "revisor-a3"]);
+
+    let many: Vec<String> = (0..20).map(|i| format!("sub-a{i}")).collect();
+    assert_eq!(
+        base.clone().with_subagents(&many).subagents,
+        many[..MAX_RUN_SUBAGENTS]
+    );
+
+    // Un evento anterior a HU-031 (sin `subagents`) se sigue leyendo.
+    let old: RunEvent = serde_json::from_value(json!({
+        "kind": "acp_session",
+        "protocolVersion": 1,
+        "agentName": null,
+        "agentTitle": null,
+        "agentVersion": null,
+        "capabilities": [],
+        "mode": "default",
+    }))
+    .unwrap();
+    let RunEvent::AcpSession(old) = old else {
+        panic!("debía ser una sesión");
+    };
+    assert!(old.subagents.is_empty());
+}
+
+#[tokio::test]
+async fn recorded_session_keeps_the_declared_subagents_and_rejects_malformed_ones() {
+    let b = Board::new().await;
+    let run = b.running("Sesión con subagentes").await;
+    let info = session().with_subagents(&["pixel-a2".into(), "revisor-a3".into()]);
+    record_acp_session(&b.store, &b.token, &run.id, &info)
+        .await
+        .unwrap();
+    let detail = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
+    let recorded = detail
+        .events
+        .iter()
+        .find_map(|e| match &e.event {
+            RunEvent::AcpSession(info) => Some(info.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(recorded.subagents, ["pixel-a2", "revisor-a3"]);
+
+    // Quien no use `with_subagents` no puede colar otra cosa.
+    for bad in [
+        vec!["Con Mayúsculas".to_owned()],
+        vec!["../ruta".to_owned()],
+        (0..=MAX_RUN_SUBAGENTS).map(|i| format!("s-a{i}")).collect(),
+    ] {
+        let info = AcpSessionInfo {
+            subagents: bad,
+            ..session()
+        };
+        let (code, field, _) = error(record_acp_session(&b.store, &b.token, &run.id, &info).await);
+        assert_eq!(
+            (code, field.as_str()),
+            (ErrorCode::Validation, "acpSession")
+        );
+    }
 }

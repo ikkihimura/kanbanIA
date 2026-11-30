@@ -162,6 +162,8 @@ impl Env {
                     model: String::new(),
                     capabilities: Vec::new(),
                     avatar: AvatarSpec::DEFAULT_AGENT,
+                    specialty: String::new(),
+                    instructions: String::new(),
                 },
             },
         )

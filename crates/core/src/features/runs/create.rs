@@ -1,17 +1,18 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use sqlx::SqliteConnection;
 use ts_rs::TS;
 
 use super::ensure_runnable;
 use super::event::RunEvent;
 use super::git_head::read_heads;
-use super::run::{RunState, RunSummary, active_run_number, insert_event, require_run};
-use super::snapshot::{SnapshotSources, build_snapshot};
+use super::run::{RunState, RunSummary, active_run_number, insert_event, require_run, validate_id};
+use super::snapshot::{MAX_RUN_SUBAGENTS, SnapshotSources, build_snapshot};
 use crate::error::CoreError;
 use crate::features::projects::ensure_project_exists;
 use crate::features::stories::{load_detail, load_story};
-use crate::features::team::load_agent;
+use crate::features::team::{Agent, load_agent};
 use crate::platform::actor::Actor;
 use crate::platform::idempotency::MutationKey;
 use crate::platform::storage::Store;
@@ -36,6 +37,12 @@ pub struct CreateRunInput {
     /// instrucciones generadas.
     #[ts(optional)]
     pub note: Option<String>,
+    /// Agentes del Equipo que el coordinador podrá usar como subagentes (HU-031): como mucho
+    /// `MAX_RUN_SUBAGENTS`, sin repetir y distintos del agente del intento. Cada uno necesita
+    /// rol o especialidad. Ausente = ninguno.
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub subagent_ids: Vec<String>,
 }
 
 /// Lo que identifica la operación para la idempotencia (sin el `requestId`).
@@ -46,6 +53,78 @@ struct Payload<'a> {
     story_id: &'a str,
     agent_id: Option<&'a str>,
     note: Option<&'a str>,
+    // Vacía no se serializa: el hash de las peticiones anteriores a HU-031 no cambia.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    subagent_ids: &'a [String],
+}
+
+fn invalid_subagents(reason: String) -> CoreError {
+    CoreError::Validation {
+        field: "subagentIds",
+        reason,
+    }
+}
+
+/// Forma de la selección (sin leer la base): tope, ids con forma válida y sin repetidos.
+fn validate_subagent_ids(ids: &[String]) -> Result<(), CoreError> {
+    if ids.len() > MAX_RUN_SUBAGENTS {
+        return Err(invalid_subagents(format!(
+            "Elige como mucho {MAX_RUN_SUBAGENTS} subagentes para un intento."
+        )));
+    }
+    for (i, id) in ids.iter().enumerate() {
+        if validate_id("subagentIds", id).is_err() {
+            return Err(invalid_subagents(
+                "Uno de los subagentes elegidos no es válido.".into(),
+            ));
+        }
+        if ids[..i].contains(id) {
+            return Err(invalid_subagents(
+                "Hay un subagente repetido: elige cada agente una sola vez.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Carga los agentes elegidos como subagentes, en la transacción del intento: existen, ninguno
+/// es el coordinador y cada uno tiene con qué describirlo.
+async fn load_subagents(
+    conn: &mut SqliteConnection,
+    ids: &[String],
+    coordinator: &Agent,
+) -> Result<Vec<Agent>, CoreError> {
+    let mut subagents = Vec::with_capacity(ids.len());
+    for id in ids {
+        if *id == coordinator.id {
+            return Err(invalid_subagents(format!(
+                "«{}» es el agente del intento (el coordinador): no puede ser también su \
+                 subagente.",
+                coordinator.name
+            )));
+        }
+        let agent = load_agent(conn, id).await?.ok_or_else(|| {
+            invalid_subagents("Uno de los subagentes elegidos ya no existe en el Equipo.".into())
+        })?;
+        // Sobre la descripción ya compuesta: un rol hecho solo de puntos también la deja vacía.
+        if super::snapshot::subagent_description(&agent.role, &agent.specialty).is_empty() {
+            return Err(invalid_subagents(format!(
+                "«{}» necesita rol o especialidad para describirlo al coordinador.",
+                agent.name
+            )));
+        }
+        // El nombre y el rol no pasan por esta comprobación al guardarlos (HU-008) y aquí se
+        // copian a la descripción que lee el coordinador.
+        if has_invisible_formatting(&agent.name) || has_invisible_formatting(&agent.role) {
+            return Err(invalid_subagents(format!(
+                "El nombre o el rol del agente A-{} contiene caracteres de formato invisibles. \
+                 Corrígelo en el Equipo.",
+                agent.number
+            )));
+        }
+        subagents.push(agent);
+    }
+    Ok(subagents)
 }
 
 /// Prepara un intento: crea el Run en `queued` con su instantánea inmutable y su primer
@@ -63,11 +142,13 @@ pub async fn create_run(
     actor.require_human("preparar un intento")?;
     let key = MutationKey::new(actor.receipt_key(), OPERATION, &input.request_id)?;
     let note = normalize_note(input.note.as_deref())?;
+    validate_subagent_ids(&input.subagent_ids)?;
     let payload = Payload {
         project_id: &input.project_id,
         story_id: &input.story_id,
         agent_id: input.agent_id.as_deref(),
         note: note.as_deref(),
+        subagent_ids: &input.subagent_ids,
     };
     // Un reintento devuelve el resultado original sin volver a leer el disco.
     if let Some(previous) = store.replay(&key, &payload).await? {
@@ -115,6 +196,7 @@ pub async fn create_run(
                     return Err(CoreError::RunActive { number });
                 }
 
+                let subagents = load_subagents(conn, &input.subagent_ids, &agent).await?;
                 let detail = load_detail(conn, &input.project_id, &story.id)
                     .await?
                     .ok_or(CoreError::NotFound { entity: "Historia" })?;
@@ -124,6 +206,7 @@ pub async fn create_run(
                         project_id: &input.project_id,
                         story: &detail,
                         agent: &agent,
+                        subagents: &subagents,
                         note: frozen_note.as_deref(),
                         heads: &heads,
                         now_ms: now,

@@ -223,6 +223,7 @@ impl Board {
             story_id: s.id.clone(),
             agent_id: None,
             note: None,
+            subagent_ids: Vec::new(),
         }
     }
 
@@ -380,6 +381,8 @@ fn agent_fields(name: &str, model: &str) -> AgentFields {
         model: model.into(),
         capabilities: vec![Capability::Implement, Capability::Test],
         avatar: AvatarSpec::DEFAULT_AGENT,
+        specialty: String::new(),
+        instructions: String::new(),
     }
 }
 
@@ -1288,6 +1291,7 @@ async fn restoring_a_backup_marks_its_active_attempts_interrupted() {
             story_id: queued.id.clone(),
             agent_id: None,
             note: None,
+            subagent_ids: Vec::new(),
         },
     )
     .await

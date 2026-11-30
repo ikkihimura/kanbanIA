@@ -89,17 +89,83 @@ pub const CODEX_PROFILE: AcpProfile = AcpProfile {
 /// proyecto ni local (la política gestionada sí se aplica);
 /// `allowDangerouslySkipPermissions: false` quita `bypassPermissions`;
 /// `forwardSubagentText: true` (HU-030) hace que los mensajes de los subagentes lleguen a la
-/// sesión (sin ella solo llegan sus herramientas; comprobado en real).
+/// sesión (sin ella solo llegan sus herramientas; comprobado en real);
+/// `strictMcpConfig: true` (HU-031) = solo los servidores MCP que pase la app (ninguno:
+/// `mcpServers: []`), ignorando cualquier otra configuración de MCP.
 pub fn claude_code_isolation_meta() -> serde_json::Value {
     serde_json::json!({
         "claudeCode": {
             "options": {
                 "settingSources": [],
                 "allowDangerouslySkipPermissions": false,
-                "forwardSubagentText": true
+                "forwardSubagentText": true,
+                "strictMcpConfig": true
             }
         }
     })
+}
+
+/// Subagentes que se definen como mucho en una sesión (igual que `MAX_RUN_SUBAGENTS` del
+/// núcleo).
+pub const MAX_SESSION_SUBAGENTS: usize = 8;
+
+/// Subagente que la app define para la sesión (HU-031): sale de un agente del Equipo, lo
+/// compone el núcleo y queda en la instantánea del intento. Nunca de archivos del repositorio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentDefinition {
+    /// Nombre con el que el coordinador lo invoca (`subagent_type`): `[a-z0-9-]`, ≤ 64.
+    pub handle: String,
+    /// Cuándo usarlo (lo lee el coordinador).
+    pub description: String,
+    /// Instrucciones del subagente.
+    pub prompt: String,
+}
+
+/// `true` si `handle` tiene la forma que genera el núcleo.
+pub fn is_subagent_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= 64
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// `_meta` de `session/new` de Claude Code: el aislamiento ([`claude_code_isolation_meta`]) más
+/// los subagentes de la app en `options.agents`. Cada definición lleva **solo** `description` y
+/// `prompt`: el adaptador pasa `options` entero al SDK y `AgentDefinition` admite campos que
+/// la app no debe enviar nunca (`permissionMode`, `mcpServers`, `hooks`, `skills`,
+/// `initialPrompt`, `background`, `memory`…); sin `tools` ni `model`, heredan los del
+/// coordinador (mismo modo y mismos permisos). `None` si alguna definición no es válida
+/// (falla cerrado: no se abre la sesión con definiciones a medias).
+pub fn claude_code_session_meta(subagents: &[SubagentDefinition]) -> Option<serde_json::Value> {
+    let mut meta = claude_code_isolation_meta();
+    if subagents.is_empty() {
+        return Some(meta);
+    }
+    if subagents.len() > MAX_SESSION_SUBAGENTS {
+        return None;
+    }
+    let mut agents = serde_json::Map::new();
+    for subagent in subagents {
+        let valid = is_subagent_handle(&subagent.handle)
+            && !subagent.description.trim().is_empty()
+            && !subagent.prompt.trim().is_empty();
+        if !valid
+            || agents
+                .insert(
+                    subagent.handle.clone(),
+                    serde_json::json!({
+                        "description": subagent.description,
+                        "prompt": subagent.prompt,
+                    }),
+                )
+                .is_some()
+        {
+            return None;
+        }
+    }
+    meta["claudeCode"]["options"]["agents"] = serde_json::Value::Object(agents);
+    Some(meta)
 }
 
 /// Línea `sys` fija cuando se pide el aislamiento de Claude Code.
@@ -333,9 +399,48 @@ mod tests {
             serde_json::json!({ "claudeCode": { "options": {
                 "settingSources": [],
                 "allowDangerouslySkipPermissions": false,
-                "forwardSubagentText": true
+                "forwardSubagentText": true,
+                "strictMcpConfig": true
             } } })
         );
+    }
+
+    #[test]
+    fn session_meta_carries_only_description_and_prompt_per_subagent() {
+        let definition = |handle: &str| SubagentDefinition {
+            handle: handle.into(),
+            description: "Implementa. Especialidad: frontend".into(),
+            prompt: "Eres Ana.".into(),
+        };
+        assert_eq!(
+            claude_code_session_meta(&[]),
+            Some(claude_code_isolation_meta())
+        );
+        let meta = claude_code_session_meta(&[definition("ana-a1"), definition("leo-a2")]).unwrap();
+        let options = meta["claudeCode"]["options"].as_object().unwrap();
+        assert_eq!(options.len(), 5);
+        assert_eq!(
+            options["agents"],
+            serde_json::json!({
+                "ana-a1": { "description": "Implementa. Especialidad: frontend", "prompt": "Eres Ana." },
+                "leo-a2": { "description": "Implementa. Especialidad: frontend", "prompt": "Eres Ana." },
+            })
+        );
+        // Falla cerrado: nombre no válido, repetido, textos vacíos o demasiados.
+        for bad in ["Ana", "ana a1", "", "ana_a1", "../x"] {
+            assert_eq!(claude_code_session_meta(&[definition(bad)]), None, "{bad}");
+        }
+        assert_eq!(
+            claude_code_session_meta(&[definition("ana-a1"), definition("ana-a1")]),
+            None
+        );
+        let mut empty = definition("ana-a1");
+        empty.prompt = "  ".into();
+        assert_eq!(claude_code_session_meta(&[empty]), None);
+        let many: Vec<_> = (0..=MAX_SESSION_SUBAGENTS)
+            .map(|n| definition(&format!("a-a{n}")))
+            .collect();
+        assert_eq!(claude_code_session_meta(&many), None);
     }
 
     #[test]

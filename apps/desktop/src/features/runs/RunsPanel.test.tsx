@@ -44,7 +44,12 @@ const jean: AgentRef = {
   avatar: AVATAR,
 };
 
-function agent(id: string, number: number, name: string): Agent {
+function agent(
+  id: string,
+  number: number,
+  name: string,
+  overrides: Partial<Agent> = {},
+): Agent {
   return {
     id,
     number,
@@ -54,8 +59,11 @@ function agent(id: string, number: number, name: string): Agent {
     model: "claude",
     capabilities: [],
     avatar: AVATAR,
+    specialty: "",
+    instructions: "",
     assignedStories: 0,
     revision: 1,
+    ...overrides,
   };
 }
 
@@ -140,6 +148,7 @@ function detail(overrides: Partial<RunDetail> = {}): RunDetail {
       instructions:
         '# Instrucciones\n\nTrabaja en la historia.\n\n<script>alert("x")</script>\n\n[enlace](javascript:alert(1))',
       note: "Revisa *primero* los tests.",
+      subagents: [],
     },
     snapshotIntact: true,
     events: [
@@ -788,5 +797,314 @@ describe("RunsPanel", () => {
     expect(
       await screen.findByText("Esta historia no tiene intentos todavía."),
     ).toBeInTheDocument();
+  });
+});
+
+describe("HU-031: subagentes del Equipo al preparar un intento", () => {
+  const group = () =>
+    screen.findByRole("group", { name: "Subagentes del Equipo (opcional)" });
+
+  it("elegir dos subagentes envía `subagentIds`; el del intento y uno sin rol ni especialidad no se pueden elegir", async () => {
+    const user = userEvent.setup();
+    mocked.listAgents.mockResolvedValue([
+      agent("a1", 3, "Jean Claude"),
+      agent("a2", 4, "Robo", { specialty: "frontend" }),
+      agent("a3", 5, "Vacía", { role: "" }),
+      agent("a4", 6, "Tester", { role: "", specialty: "pruebas" }),
+    ]);
+    mocked.createRun.mockResolvedValue(summary());
+    const { onDirtyChange } = renderPanel();
+
+    const fieldset = await group();
+    expect(fieldset).toHaveAccessibleDescription(
+      /Solo se usan con Claude Code; con Codex o el proceso de prueba se ignoran/,
+    );
+    // El agente del intento (el asignado) figura deshabilitado, con el motivo en texto.
+    const own = await within(fieldset).findByRole("checkbox", {
+      name: "A-3 Jean Claude",
+    });
+    await waitFor(() => {
+      expect(own).toBeDisabled();
+    });
+    expect(own).toHaveAccessibleDescription(/Es el agente del intento/);
+    const empty = within(fieldset).getByRole("checkbox", { name: "A-5 Vacía" });
+    expect(empty).toBeDisabled();
+    expect(empty).toHaveAccessibleDescription(/necesita rol o especialidad/);
+
+    const robo = within(fieldset).getByRole("checkbox", { name: "A-4 Robo" });
+    expect(robo).toHaveAccessibleDescription(/Especialidad: frontend/);
+    // Con teclado: foco y barra espaciadora.
+    robo.focus();
+    await user.keyboard(" ");
+    expect(robo).toBeChecked();
+    await user.click(
+      within(fieldset).getByRole("checkbox", { name: "A-6 Tester" }),
+    );
+    expect(fieldset).toHaveTextContent("2 de 8 subagentes elegidos.");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    await user.click(screen.getByRole("button", { name: "Preparar intento" }));
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(1);
+    });
+    expect(mocked.createRun.mock.calls[0]?.[0]).toEqual({
+      requestId: expect.any(String) as string,
+      projectId: "p1",
+      storyId: "s1",
+      subagentIds: ["a2", "a4"],
+    });
+    // Tras preparar, el formulario queda limpio.
+    await waitFor(() => {
+      expect(
+        within(fieldset).getByRole("checkbox", { name: "A-4 Robo" }),
+      ).not.toBeChecked();
+    });
+    expect(fieldset).toHaveTextContent("Ningún subagente elegido.");
+  });
+
+  it("sin subagentes elegidos no envía `subagentIds`", async () => {
+    const user = userEvent.setup();
+    mocked.createRun.mockResolvedValue(summary());
+    renderPanel();
+    await group();
+    await user.click(screen.getByRole("button", { name: "Preparar intento" }));
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(1);
+    });
+    expect(mocked.createRun.mock.calls[0]?.[0]).not.toHaveProperty(
+      "subagentIds",
+    );
+  });
+
+  it("al elegir como agente del intento a un subagente marcado, deja de enviarse", async () => {
+    const user = userEvent.setup();
+    mocked.createRun.mockResolvedValue(summary());
+    renderPanel();
+
+    const fieldset = await group();
+    const robo = await within(fieldset).findByRole("checkbox", {
+      name: "A-4 Robo",
+    });
+    await user.click(robo);
+    expect(robo).toBeChecked();
+
+    await user.selectOptions(
+      screen.getByLabelText("Agente del intento"),
+      "A-4 Robo",
+    );
+    expect(robo).toBeDisabled();
+    expect(robo).not.toBeChecked();
+    expect(robo).toHaveAccessibleDescription(/Es el agente del intento/);
+    // El asignado ya no es el agente del intento: ahora sí se puede elegir.
+    expect(
+      within(fieldset).getByRole("checkbox", { name: "A-3 Jean Claude" }),
+    ).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Preparar intento" }));
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(1);
+    });
+    const input = mocked.createRun.mock.calls[0]?.[0];
+    expect(input?.agentId).toBe("a2");
+    expect(input).not.toHaveProperty("subagentIds");
+  });
+
+  it("al llegar a 8, las demás casillas se deshabilitan y se dice por qué", async () => {
+    const user = userEvent.setup();
+    mocked.listAgents.mockResolvedValue([
+      agent("a1", 3, "Jean Claude"),
+      ...Array.from({ length: 9 }, (_, i) =>
+        agent(`s${String(i)}`, 10 + i, `Sub ${String(i)}`),
+      ),
+    ]);
+    renderPanel();
+
+    const fieldset = await group();
+    for (let i = 0; i < 8; i += 1) {
+      await user.click(
+        await within(fieldset).findByRole("checkbox", {
+          name: `A-${String(10 + i)} Sub ${String(i)}`,
+        }),
+      );
+    }
+    expect(fieldset).toHaveTextContent("8 de 8 subagentes elegidos.");
+    const ninth = within(fieldset).getByRole("checkbox", {
+      name: "A-18 Sub 8",
+    });
+    expect(ninth).toBeDisabled();
+    expect(ninth).toHaveAccessibleDescription(/ya hay 8 subagentes, el máximo/);
+    // Los marcados se pueden desmarcar, y entonces vuelve a haber hueco.
+    const first = within(fieldset).getByRole("checkbox", {
+      name: "A-10 Sub 0",
+    });
+    expect(first).toBeEnabled();
+    await user.click(first);
+    expect(ninth).toBeEnabled();
+  });
+
+  it("el error de `subagentIds` aparece junto al grupo y no como alerta general", async () => {
+    const user = userEvent.setup();
+    mocked.createRun.mockRejectedValue(
+      validation(
+        "subagentIds",
+        "El agente A-4 Robo necesita rol o especialidad.",
+      ),
+    );
+    renderPanel();
+
+    const fieldset = await group();
+    await user.click(
+      await within(fieldset).findByRole("checkbox", { name: "A-4 Robo" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Preparar intento" }));
+
+    const error = await within(fieldset).findByRole("alert");
+    expect(error).toHaveTextContent(
+      "El agente A-4 Robo necesita rol o especialidad.",
+    );
+    expect(fieldset.getAttribute("aria-describedby")).toContain(error.id);
+    expect(
+      screen.queryByText(/No se pudo preparar el intento/),
+    ).not.toBeInTheDocument();
+    // Lo elegido se conserva para corregirlo.
+    expect(
+      within(fieldset).getByRole("checkbox", { name: "A-4 Robo" }),
+    ).toBeChecked();
+  });
+
+  it("si no hay otros agentes en el Equipo, lo dice en vez de un grupo vacío", async () => {
+    mocked.listAgents.mockResolvedValue([agent("a1", 3, "Jean Claude")]);
+    renderPanel();
+
+    const fieldset = await group();
+    expect(
+      await within(fieldset).findByText(/No hay otros agentes en el Equipo/),
+    ).toBeInTheDocument();
+    expect(within(fieldset).queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+});
+
+describe("HU-031: subagentes en el detalle del intento", () => {
+  const SUBAGENTS: RunDetail["snapshot"]["subagents"] = [
+    {
+      agentId: "a2",
+      number: 4,
+      name: "Robo",
+      handle: "robo",
+      specialty: "frontend",
+      description: "Especialista en <b>frontend</b>.",
+      prompt: "Eres Robo.\n<script>alert(1)</script>",
+    },
+    {
+      agentId: "a4",
+      number: 6,
+      name: "Tester",
+      handle: "tester",
+      specialty: "",
+      description: "Rol: pruebas.",
+      prompt: "Eres Tester.",
+    },
+  ];
+
+  function session(subagents: string[]): RunDetail["events"][number] {
+    return {
+      sequence: 4,
+      at: "2026-11-12T10:07:00Z",
+      event: {
+        kind: "acp_session",
+        protocolVersion: 1,
+        agentName: "adaptador",
+        agentTitle: null,
+        agentVersion: "1.0.0",
+        capabilities: [],
+        mode: "default",
+        promptSha256: null,
+        promptChars: null,
+        model: null,
+        subagents,
+      },
+    };
+  }
+
+  async function openDetail(value: RunDetail) {
+    const user = userEvent.setup();
+    mocked.listStoryRuns.mockResolvedValue([summary()]);
+    mocked.getRun.mockResolvedValue(value);
+    const view = renderPanel();
+    await user.click(
+      await screen.findByRole("button", { name: "Ver detalle del intento #1" }),
+    );
+    const region = await screen.findByRole("region", {
+      name: "Subagentes definidos",
+    });
+    return { ...view, region, user };
+  }
+
+  it("lista los subagentes definidos en texto plano, con el prompt plegado y el recuento enviado", async () => {
+    const base = detail();
+    const { region, container } = await openDetail(
+      detail({
+        snapshot: { ...base.snapshot, schemaVersion: 2, subagents: SUBAGENTS },
+        events: [...base.events, session(["robo", "tester"])],
+      }),
+    );
+
+    expect(region).toHaveTextContent("Enviados en la sesión: 2 de 2.");
+    const items = within(region).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    const [robo, tester] = items as [HTMLElement, HTMLElement];
+    expect(robo).toHaveTextContent("A-4 Robo");
+    expect(robo).toHaveTextContent("Especialidad: frontend");
+    expect(robo).toHaveTextContent("enviado en la sesión");
+    // Texto plano: las etiquetas se ven tal cual, no se interpretan.
+    expect(robo).toHaveTextContent("Especialista en <b>frontend</b>.");
+    expect(robo.querySelector("b")).toBeNull();
+    expect(tester).toHaveTextContent("A-6 Tester");
+    expect(tester).toHaveTextContent("Especialidad: sin especialidad");
+
+    // Las instrucciones no se muestran por defecto: van en un <details> cerrado.
+    const details = robo.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute("open");
+    expect(details?.querySelector("summary")).toHaveTextContent(
+      "Instrucciones enviadas",
+    );
+    const pre = details?.querySelector("pre");
+    expect(pre?.textContent).toBe("Eres Robo.\n<script>alert(1)</script>");
+    expect(container.querySelector("script")).toBeNull();
+  });
+
+  it("con una sesión que no envió ninguno (p. ej. Codex) el recuento es 0", async () => {
+    const base = detail();
+    const { region } = await openDetail(
+      detail({
+        snapshot: { ...base.snapshot, schemaVersion: 2, subagents: SUBAGENTS },
+        events: [...base.events, session([])],
+      }),
+    );
+    expect(region).toHaveTextContent("Enviados en la sesión: 0 de 2.");
+    expect(region).toHaveTextContent("no enviado en la sesión");
+  });
+
+  it("sin sesión no afirma que se enviaran", async () => {
+    const base = detail();
+    const { region } = await openDetail(
+      detail({
+        snapshot: { ...base.snapshot, schemaVersion: 2, subagents: SUBAGENTS },
+      }),
+    );
+    expect(region).toHaveTextContent("Aún no hay sesión del agente");
+    expect(region).not.toHaveTextContent("Enviados en la sesión");
+  });
+
+  it("una instantánea sin subagentes (versión 1) no muestra la sección", async () => {
+    const user = userEvent.setup();
+    mocked.listStoryRuns.mockResolvedValue([summary()]);
+    renderPanel();
+    await user.click(
+      await screen.findByRole("button", { name: "Ver detalle del intento #1" }),
+    );
+    await screen.findByRole("heading", { name: "Detalle del intento #1" });
+    expect(screen.queryByText("Subagentes definidos")).not.toBeInTheDocument();
   });
 });

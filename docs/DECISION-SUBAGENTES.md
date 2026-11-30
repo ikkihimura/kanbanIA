@@ -60,7 +60,9 @@ Riesgo independiente de la mesa: hoy un intento de Codex podría lanzar subagent
 5. **Aprobaciones.** Guardar el participante del permiso, tolerando que falte.
 6. **Codex.** Solo el coordinador, con `multi_agent` desactivado (HU-030, CA-5).
 
-Implementado en HU-030 (2026-11-30): puntos 1, 2, 4 y 6, más la atribución del permiso en la salida y en el estado «esperando permiso» (la aprobación del núcleo aún no guarda el participante). Las definiciones desde el Equipo (punto 3) quedan para HU-031. Comprobado en real con el cliente de la app: dos subagentes incorporados («Explore») en paralelo, herramientas y mensajes atribuidos a cada uno.
+Implementado en HU-030 (2026-11-30): puntos 1, 2, 4 y 6, más la atribución del permiso en la salida y en el estado «esperando permiso» (la aprobación del núcleo aún no guarda el participante). Las definiciones desde el Equipo (punto 3) se implementaron en HU-031 (2026-11-30): solo `description` y `prompt` por definición, nombre generado por el núcleo, en la instantánea versión 2 y con los nombres enviados en el evento de sesión (no un hash aparte: el SHA-256 de la instantánea ya las cubre).
+
+Sobre lo observado en HU-029 («la sesión anuncia órdenes de la cuenta»): una sonda sin modelo muestra que son las órdenes incorporadas de Claude Code (`deep-research`, `dataviz`…); las skills del usuario no aparecen. En la prueba real de HU-031 el modelo listó como tipos de subagente los incorporados más los dos de la app (no el plantado en `.claude/agents/` del repositorio) y reportó 0 herramientas `mcp__`. Se añadió `strictMcpConfig: true` como defensa. Comprobado en real con el cliente de la app: dos subagentes incorporados («Explore») en paralelo, herramientas y mensajes atribuidos a cada uno.
 
 Plan alternativo (si al subir de versión dejara de funcionar): mostrar al coordinador y sus llamadas `Agent` como «delegó en <tipo>» con estado, sin conversación por subagente. Nunca simular actividad que no llegó.
 

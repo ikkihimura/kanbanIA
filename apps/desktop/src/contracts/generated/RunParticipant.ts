@@ -24,4 +24,10 @@ activity: string | null, activityKind: RunActivityKind | null,
 /**
  * Horas del reloj del sistema (informativas).
  */
-startedAtMs: number, endedAtMs: number | null, };
+startedAtMs: number, endedAtMs: number | null, 
+/**
+ * Agente del Equipo al que corresponde (HU-031): solo si `declaredType` coincide
+ * exactamente con el `handle` de un subagente de la instantánea del intento
+ * (`runs::subagent_agent_id`). `null` = genérico (y toda foto anterior a HU-031).
+ */
+agentId: string | null, };

@@ -171,7 +171,8 @@ fn runs_flow_through_ipc() {
     .unwrap();
     assert_eq!(detail["snapshot"]["story"]["title"], "Original");
     assert_eq!(detail["snapshot"]["note"], "Ve con cuidado");
-    assert_eq!(detail["snapshot"]["schemaVersion"], 1);
+    assert_eq!(detail["snapshot"]["schemaVersion"], 2);
+    assert_eq!(detail["snapshot"]["subagents"], json!([]));
     assert_eq!(detail["snapshotIntact"], true);
     assert_eq!(detail["run"]["snapshotSha256"], first["snapshotSha256"]);
     assert_eq!(detail["events"][0]["event"]["kind"], "state_changed");
@@ -444,9 +445,10 @@ fn runs_execute_through_the_host_supervisor() {
     assert_eq!(
         participants,
         json!({ "overflow": false, "participants": [
-            { "index": 0, "declaredType": null, "description": null, "state": "finished",
-              "activity": null, "activityKind": null, "startedAtMs": 1, "endedAtMs": null },
-            { "index": 1, "declaredType": "lector", "description": "Leer a.txt",
+            { "index": 0, "agentId": null, "declaredType": null, "description": null,
+              "state": "finished", "activity": null, "activityKind": null, "startedAtMs": 1, "endedAtMs": null },
+            // «lector» no es un subagente definido en este intento: genérico.
+            { "index": 1, "agentId": null, "declaredType": "lector", "description": "Leer a.txt",
               "state": "finished", "activity": null, "activityKind": null, "startedAtMs": 2,
               "endedAtMs": null },
         ] })

@@ -2,6 +2,7 @@
 // actual, aviso `run-activity` agrupado y subagente de cada línea de salida.
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Agent } from "../../contracts/generated/Agent";
 import type { RunActivityChange } from "../../contracts/generated/RunActivityChange";
 import type { RunParticipant } from "../../contracts/generated/RunParticipant";
 import * as commands from "../../shared/ipc/commands";
@@ -49,7 +50,34 @@ function participant(
     activityKind: null,
     startedAtMs: 1,
     endedAtMs: null,
+    agentId: null,
     ...fields,
+  };
+}
+
+function teamAgent(id: string, number: number, name: string): Agent {
+  return {
+    id,
+    number,
+    name,
+    role: "Rol",
+    provider: "",
+    model: "",
+    capabilities: [],
+    avatar: {
+      head: 2,
+      skin: 6,
+      eyes: 4,
+      mouth: 3,
+      hair: 6,
+      hairColor: 7,
+      accessory: 5,
+      background: 3,
+    },
+    specialty: "",
+    instructions: "",
+    assignedStories: 0,
+    revision: 1,
   };
 }
 
@@ -90,6 +118,7 @@ describe("Participantes de un intento", () => {
     });
     render(
       <RunParticipantsPanel
+        agents={null}
         projectId="p1"
         runId="r1"
         live={false}
@@ -137,6 +166,7 @@ describe("Participantes de un intento", () => {
     });
     const { unmount } = render(
       <RunParticipantsPanel
+        agents={null}
         projectId="p1"
         runId="r1"
         live={false}
@@ -155,6 +185,7 @@ describe("Participantes de un intento", () => {
     });
     const negotiating = render(
       <RunParticipantsPanel
+        agents={null}
         projectId="p1"
         runId="r1"
         live={true}
@@ -173,6 +204,7 @@ describe("Participantes de un intento", () => {
     });
     const second = render(
       <RunParticipantsPanel
+        agents={null}
         projectId="p1"
         runId="r1"
         live={false}
@@ -190,6 +222,7 @@ describe("Participantes de un intento", () => {
     });
     render(
       <RunParticipantsPanel
+        agents={null}
         projectId="p1"
         runId="r1"
         live={false}
@@ -207,6 +240,7 @@ describe("Participantes de un intento", () => {
     });
     render(
       <RunParticipantsPanel
+        agents={null}
         projectId="p1"
         runId="r1"
         live={false}
@@ -239,6 +273,107 @@ describe("Participantes de un intento", () => {
     await sleep(RUN_ACTIVITY_BATCH_MS + 30);
     expect(mocked.getRunParticipants).toHaveBeenCalledTimes(2);
     expect(await screen.findByText("Read a.txt")).toBeInTheDocument();
+  });
+
+  it("HU-031: un subagente asociado por el núcleo muestra el avatar y el nombre del Equipo", async () => {
+    mocked.getRunParticipants.mockResolvedValue({
+      participants: [
+        participant(0),
+        participant(1, {
+          declaredType: "lectora",
+          agentId: "a2",
+          description: "Leer a.txt",
+        }),
+      ],
+      overflow: false,
+    });
+    const { container } = render(
+      <RunParticipantsPanel
+        agents={[
+          teamAgent("a1", 1, "Jean Claude"),
+          teamAgent("a2", 2, "Lectora"),
+        ]}
+        projectId="p1"
+        runId="r1"
+        live={false}
+        refreshSignal={0}
+      />,
+    );
+    const items = await screen.findAllByRole("listitem");
+    const [coordinator, sub] = items as [HTMLElement, HTMLElement];
+    expect(
+      within(sub).getByText("Subagente 1 · Lectora (A-2)"),
+    ).toBeInTheDocument();
+    expect(sub.querySelectorAll("svg.pixel-avatar")).toHaveLength(1);
+    expect(sub).not.toHaveTextContent("no es un agente del Equipo");
+    // El coordinador no cambia: sin avatar de nadie.
+    expect(within(coordinator).getByText("Coordinador")).toBeInTheDocument();
+    expect(coordinator.querySelector("svg")).toBeNull();
+    expect(container.querySelectorAll("svg.pixel-avatar")).toHaveLength(1);
+  });
+
+  it("HU-031: sin `agentId` es genérico aunque el tipo declarado se llame como un agente", async () => {
+    mocked.getRunParticipants.mockResolvedValue({
+      participants: [
+        participant(0),
+        // El agente declara un tipo igual al nombre de un agente del Equipo: no basta.
+        participant(1, { declaredType: "Lectora", agentId: null }),
+        // El núcleo lo asoció a un agente que ya no está en la lista cargada.
+        participant(2, { declaredType: "otra", agentId: "desconocido" }),
+        // Genérico sin tipo declarado.
+        participant(3),
+      ],
+      overflow: false,
+    });
+    const { container } = render(
+      <RunParticipantsPanel
+        agents={[teamAgent("a2", 2, "Lectora")]}
+        projectId="p1"
+        runId="r1"
+        live={false}
+        refreshSignal={0}
+      />,
+    );
+    const items = await screen.findAllByRole("listitem");
+    const [, impostor, missing, plain] = items as [
+      HTMLElement,
+      HTMLElement,
+      HTMLElement,
+      HTMLElement,
+    ];
+    expect(
+      within(impostor).getByText("Subagente 1 «Lectora»"),
+    ).toBeInTheDocument();
+    expect(impostor).toHaveTextContent("no es un agente del Equipo");
+    expect(impostor).not.toHaveTextContent("A-2");
+    expect(within(missing).getByText("Subagente 2 «otra»")).toBeInTheDocument();
+    expect(missing).toHaveTextContent("no es un agente del Equipo");
+    expect(within(plain).getByText("Subagente 3")).toBeInTheDocument();
+    expect(plain).not.toHaveTextContent("no es un agente del Equipo");
+    expect(container.querySelector("svg")).toBeNull();
+  });
+
+  it("HU-031: sin la lista del Equipo, un subagente asociado se muestra como genérico", async () => {
+    mocked.getRunParticipants.mockResolvedValue({
+      participants: [
+        participant(0),
+        participant(1, { declaredType: "lectora", agentId: "a2" }),
+      ],
+      overflow: false,
+    });
+    const { container } = render(
+      <RunParticipantsPanel
+        agents={null}
+        projectId="p1"
+        runId="r1"
+        live={false}
+        refreshSignal={0}
+      />,
+    );
+    expect(
+      await screen.findByText("Subagente 1 «lectora»"),
+    ).toBeInTheDocument();
+    expect(container.querySelector("svg")).toBeNull();
   });
 
   it("un aviso mal formado se ignora", () => {

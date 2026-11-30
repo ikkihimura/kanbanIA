@@ -45,4 +45,10 @@ promptChars: number | null,
  * caracteres ASCII imprimibles; HU-021). La app no lo elige ni lo verifica; `null` si no
  * lo informó o no cumplía los límites.
  */
-model: string | null, };
+model: string | null, 
+/**
+ * `handle` de los subagentes del Equipo cuyas definiciones el runner **declara** haber
+ * enviado en la sesión (HU-031; como mucho `MAX_RUN_SUBAGENTS`). Vacía si no envió ninguna
+ * y en los eventos anteriores. Las definiciones están en la instantánea.
+ */
+subagents: Array<string>, };

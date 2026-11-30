@@ -66,9 +66,10 @@ pub use probe::{ProbeError, probe_adapter};
 pub use profile::{
     AcpProfile, CLAUDE_CODE_PROFILE, CODEX_CONFIG, CODEX_HOME_DENYLIST, CODEX_HOME_NOTE,
     CODEX_PERSONAL_DENYLIST, CODEX_PERSONAL_HOME, CODEX_PLUGIN_CACHES, CODEX_PROFILE,
-    CODEX_REPOSITORY_CONFIG, ISOLATION_NOTE, SessionIsolation, claude_code_isolation_meta,
+    CODEX_REPOSITORY_CONFIG, ISOLATION_NOTE, MAX_SESSION_SUBAGENTS, SessionIsolation,
+    SubagentDefinition, claude_code_isolation_meta, claude_code_session_meta,
     clear_codex_plugin_cache, codex_env, codex_home_config, ensure_codex_home,
-    has_repository_config,
+    has_repository_config, is_subagent_handle,
 };
 
 /// Versión de ACP que habla este cliente.
