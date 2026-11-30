@@ -140,8 +140,11 @@ describe("MarkdownPreview, variante de chat (texto de agentes)", () => {
       // Renderizado o en texto plano, pero siempre algo y sin tumbar el árbol.
       expect(container.querySelector(".markdown")).not.toBeNull();
       if (plain) expect(container).toHaveTextContent(source.slice(0, 50));
-      expect(elapsed).toBeLessThan(2000);
+      // Margen amplio: lo que se vigila es que termine (no un bucle ni un cuelgue), no una
+      // marca de tiempo; una máquina cargada (el CI) tarda varias veces más que una local.
+      expect(elapsed).toBeLessThan(15_000);
     },
+    30_000,
   );
 });
 
