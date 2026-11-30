@@ -452,7 +452,18 @@ async fn idempotent_replay_survives_restart() {
         item
     };
 
-    let store = Store::open(data.path()).await.unwrap();
+    // El bloqueo del directorio se suelta al soltarse el último manejador del almacén, lo que
+    // puede tardar un instante tras cerrar: se reintenta mientras diga «bloqueado».
+    let started = std::time::Instant::now();
+    let store = loop {
+        match Store::open(data.path()).await {
+            Ok(store) => break store,
+            Err(CoreError::StorageLocked) if started.elapsed().as_secs() < 10 => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("no se pudo reabrir: {error:?}"),
+        }
+    };
     let replay = create_item_idempotent(&store, &key, "tras reinicio", &executions)
         .await
         .unwrap();

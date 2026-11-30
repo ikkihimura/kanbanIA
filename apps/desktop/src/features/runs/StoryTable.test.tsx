@@ -571,11 +571,9 @@ describe("Mesa: reclamo por MCP", () => {
       name: "Agentes con reclamo",
     });
     expect(within(outside).getByText("Dora (A-4)")).toBeVisible();
-    expect(
-      within(screen.getByRole("list", { name: /Participantes/ })).getAllByRole(
-        "listitem",
-      ),
-    ).toHaveLength(1);
+    // Los reclamos pueden llegar antes que los participantes: se espera a los dos.
+    const seats = await screen.findByRole("list", { name: /Participantes/ });
+    expect(within(seats).getAllByRole("listitem")).toHaveLength(1);
   });
 
   it("no se duplica si ya es el coordinador del intento en marcha", async () => {

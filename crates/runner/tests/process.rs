@@ -187,8 +187,19 @@ async fn cancellation_kills_the_process_and_its_children() {
     assert_eq!(pids.len(), 3);
     assert_eq!(pids[0], i32::try_from(root_pid).unwrap());
     common::wait_heartbeats_alive(&beats).await;
-    // Que haya algo de salida antes de cancelar.
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    // Que haya algo de salida antes de cancelar: se espera a verla en el registro (una pausa
+    // fija no basta en una máquina cargada, como el CI).
+    let started = std::time::Instant::now();
+    while !texts(&out, Stream::Stdout)
+        .iter()
+        .any(|t| t.starts_with("progreso 1/"))
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "el proceso no escribió nada"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     cancel.cancel();
     let (report, log) = waiting.await.unwrap();
     assert_eq!(report.outcome, ProcessOutcome::Cancelled);
