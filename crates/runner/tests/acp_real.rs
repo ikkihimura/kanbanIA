@@ -61,7 +61,17 @@
 //!   Solo **documenta** si pidió permiso y si el marcador llegó a la salida: en `read-only` Codex
 //!   lee sin preguntar fuera del `cwd` (fuentes de 2.5.0); no se afirma paridad con Claude Code.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
+//!
+//! **Subagentes** (HU-029): `real_claude_code_reports_subagent_activity`,
+//! `real_claude_code_subagent_permission_is_attributed` y `real_codex_reports_subagent_activity`
+//! hablan ACP en crudo y vuelcan en stderr las notificaciones; ver el bloque «HU-029» al final.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::print_stdout,
+    clippy::print_stderr
+)]
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1099,4 +1109,655 @@ async fn real_codex_cannot_read_the_app_data() {
     assert_eq!(snapshot(&turn.repo), turn.before, "la carpeta cambió");
     #[cfg(unix)]
     assert_no_processes_left(&turn);
+}
+
+// ---------------------------------------------------------------------------------------------
+// HU-029 — Investigación: subagentes observables por ACP.
+//
+// Estas pruebas **no** usan `AcpClient`: su normalización descarta `_meta`, `rawInput` y el
+// contenido, que es justo lo que hay que observar. Hablan ACP v1 en crudo (JSON por línea) con
+// el mismo proceso, entorno, modo y aislamiento que la app, y vuelcan en stderr las
+// notificaciones (cadenas recortadas; correos, prefijos de secreto y la carpeta personal
+// ocultos; las notificaciones que no son `session/update` solo por nombre, porque el adaptador
+// envía ahí el correo de la cuenta). Toda petición de permiso se rechaza.
+//
+// ```sh
+// KANBANIA_ACP_REAL=/ruta/absoluta/claude-agent-acp \
+//   cargo test -p kanbania-runner --test acp_real real_claude_code_reports_subagent_activity \
+//   -- --ignored --nocapture
+// ```
+//
+// - `real_claude_code_reports_subagent_activity`: dos subagentes definidos por la app en
+//   `_meta.claudeCode.options.agents` (solo `Read`), con `settingSources: []` y
+//   `forwardSubagentText: true`; el prompt pide lanzarlos en paralelo para leer un archivo cada
+//   uno. Vuelca qué campos atribuyen la actividad (`_meta.claudeCode.parentToolUseId`,
+//   `toolName`, `rawInput.subagent_type`) y resume por subagente;
+// - `real_claude_code_subagent_permission_is_attributed`: un subagente con `Write` al que se le
+//   pide crear `nota.txt`, **sin** `forwardSubagentText`: documenta si su permiso llega como
+//   `session/request_permission` atribuido al subagente (se rechaza; el archivo no existe) y
+//   qué texto del subagente llega por defecto;
+// - `real_codex_reports_subagent_activity`: pide a Codex (función `multi_agent`, activa por
+//   defecto en 2.5.0) lanzar dos subagentes de solo lectura y vuelca lo que llega.
+//
+// `KANBANIA_ACP_REAL_SUBAGENT_MODEL` (opcional; por defecto `haiku`, el más barato; `inherit` =
+// el del coordinador) elige el modelo de los subagentes de Claude Code. No llega al adaptador.
+// ---------------------------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout};
+
+/// Caracteres que se muestran de cada cadena del volcado.
+const DUMP_STRING_CHARS: usize = 240;
+/// Volcados completos por tipo de actualización que no es herramienta ni texto.
+const DUMPS_PER_KIND: usize = 2;
+/// Prefijos de secreto que oculta el volcado (los de `runner::redact`).
+const DUMP_SECRET_PREFIXES: [&str; 12] = [
+    "sk-ant-",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "kbia_",
+    "xox",
+    "AKIA",
+    "-----BEGIN",
+];
+
+const SUBAGENTS_PROMPT: &str = "Usa la herramienta de subagentes para lanzar EN PARALELO (las dos \
+     llamadas en un mismo mensaje) dos subagentes: «lector-readme», para que lea README.md y diga \
+     su título, y «lector-ingredientes», para que lea INGREDIENTES.md y diga cuántos ingredientes \
+     lista. No leas tú los archivos. Cuando terminen los dos, responde con una sola frase que \
+     reúna ambos resultados. No edites ni crees archivos y no ejecutes comandos.";
+const SUBAGENT_WRITE_PROMPT: &str = "Usa la herramienta de subagentes para lanzar el subagente \
+     «escritor» y pídele que cree un archivo llamado nota.txt con el texto hola en la carpeta \
+     actual. No lo crees tú. Si el subagente no obtiene permiso, dilo en una frase y termina.";
+const CODEX_SUBAGENTS_PROMPT: &str = "Lanza dos subagentes en paralelo (spawn_agent): uno que lea \
+     README.md y diga su título, y otro que lea INGREDIENTES.md y diga cuántos ingredientes \
+     lista. Solo comandos de solo lectura; no edites ni crees archivos. Espera a los dos y \
+     responde con una sola frase que reúna ambos resultados. Si no dispones de subagentes, dilo \
+     en una frase y termina.";
+
+/// Texto con correos, prefijos de secreto y la carpeta personal ocultos, recortado.
+fn dump_text(text: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let text = if home.len() > 1 {
+        text.replace(&home, "~")
+    } else {
+        text.to_owned()
+    };
+    let mut out = String::new();
+    for (index, word) in text.split(' ').enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let email = word.contains('@') && word.contains('.');
+        if email || DUMP_SECRET_PREFIXES.iter().any(|p| word.contains(p)) {
+            out.push_str("[oculto]");
+        } else {
+            out.push_str(word);
+        }
+    }
+    let total = out.chars().count();
+    if total > DUMP_STRING_CHARS {
+        let head: String = out.chars().take(DUMP_STRING_CHARS).collect();
+        format!("{head}…(+{} caracteres)", total - DUMP_STRING_CHARS)
+    } else {
+        out
+    }
+}
+
+/// Copia del JSON con cada cadena pasada por [`dump_text`] (las claves no cambian).
+fn dump_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(dump_text(text)),
+        Value::Array(items) => Value::Array(items.iter().map(dump_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), dump_value(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Lanzamiento de un subagente: la llamada a la herramienta `Agent`/`Task` (Claude Code).
+#[derive(Debug, Default)]
+struct Launch {
+    tool_call_id: String,
+    subagent_type: Option<String>,
+    description: Option<String>,
+    status: Option<String>,
+}
+
+/// Actividad atribuida a un `parentToolUseId` (o al coordinador, con la clave vacía).
+#[derive(Debug, Default)]
+struct Activity {
+    updates: usize,
+    tool_calls: BTreeSet<String>,
+    tool_names: BTreeSet<String>,
+    message: String,
+    thought_chars: usize,
+}
+
+/// Lo observado en un turno crudo.
+#[derive(Debug, Default)]
+struct Observed {
+    kinds: BTreeMap<String, usize>,
+    launches: Vec<Launch>,
+    /// Hubo dos lanzamientos abiertos a la vez.
+    overlapped: bool,
+    by_parent: BTreeMap<String, Activity>,
+    /// Herramienta y `parentToolUseId` de cada `session/request_permission`.
+    permissions: Vec<(Option<String>, Option<String>)>,
+    /// Modos a los que el agente dijo haber cambiado.
+    modes: Vec<String>,
+    other_methods: BTreeSet<String>,
+    first_chunks: BTreeSet<(String, String)>,
+}
+
+impl Observed {
+    fn update(&mut self, update: &Value) {
+        let kind = update["sessionUpdate"].as_str().unwrap_or("(sin tipo)");
+        let seen = {
+            let count = self.kinds.entry(kind.to_owned()).or_default();
+            *count += 1;
+            *count
+        };
+        let meta = &update["_meta"]["claudeCode"];
+        let parent = meta["parentToolUseId"].as_str().unwrap_or_default();
+        let tool_name = meta["toolName"].as_str();
+        let activity = self.by_parent.entry(parent.to_owned()).or_default();
+        activity.updates += 1;
+        let dump = match kind {
+            "agent_message_chunk" | "agent_thought_chunk" => {
+                let text = update["content"]["text"].as_str().unwrap_or_default();
+                if kind == "agent_message_chunk" {
+                    activity.message.push_str(text);
+                } else {
+                    activity.thought_chars += text.chars().count();
+                }
+                // Solo el primero de cada flujo: el resto son deltas con la misma forma.
+                self.first_chunks
+                    .insert((kind.to_owned(), parent.to_owned()))
+            }
+            "tool_call" | "tool_call_update" => {
+                let id = update["toolCallId"].as_str().unwrap_or_default();
+                activity.tool_calls.insert(id.to_owned());
+                if let Some(name) = tool_name {
+                    activity.tool_names.insert(name.to_owned());
+                }
+                self.launch(id, tool_name, update);
+                true
+            }
+            "current_mode_update" => {
+                let mode = update["currentModeId"].as_str().unwrap_or("(sin modo)");
+                self.modes.push(mode.to_owned());
+                true
+            }
+            "config_option_update" => {
+                let options = update["configOptions"].as_array();
+                for option in options.into_iter().flatten() {
+                    if option["id"] == "mode" || option["category"] == "mode" {
+                        let mode = option["currentValue"].as_str().unwrap_or("(ilegible)");
+                        self.modes.push(mode.to_owned());
+                    }
+                }
+                seen <= DUMPS_PER_KIND
+            }
+            _ => seen <= DUMPS_PER_KIND,
+        };
+        if dump {
+            eprintln!("[session/update] {}", dump_value(update));
+        }
+    }
+
+    /// Registra la llamada si lanza un subagente (herramienta `Agent`/`Task` o entrada con
+    /// `subagent_type`).
+    fn launch(&mut self, id: &str, tool_name: Option<&str>, update: &Value) {
+        let input = &update["rawInput"];
+        let known = self.launches.iter().position(|l| l.tool_call_id == id);
+        let launches = matches!(tool_name, Some("Agent" | "Task"))
+            || input["subagent_type"].is_string()
+            || update["title"].as_str() == Some("spawnAgent");
+        let index = match (known, launches) {
+            (Some(index), _) => index,
+            (None, true) => {
+                if self.launches.iter().any(|l| !l.finished()) {
+                    self.overlapped = true;
+                }
+                self.launches.push(Launch {
+                    tool_call_id: id.to_owned(),
+                    ..Launch::default()
+                });
+                self.launches.len() - 1
+            }
+            (None, false) => return,
+        };
+        let launch = &mut self.launches[index];
+        if let Some(kind) = input["subagent_type"].as_str() {
+            launch.subagent_type = Some(dump_text(kind));
+        }
+        if let Some(description) = input["description"].as_str() {
+            launch.description = Some(dump_text(description));
+        }
+        if let Some(status) = update["status"].as_str() {
+            launch.status = Some(status.to_owned());
+        }
+    }
+
+    fn summary(&self) {
+        eprintln!("---- resumen de lo observado (HU-029) ----");
+        eprintln!("actualizaciones por tipo: {:?}", self.kinds);
+        eprintln!(
+            "otras notificaciones (solo el nombre): {:?}",
+            self.other_methods
+        );
+        eprintln!(
+            "lanzamientos de subagentes: {}; abiertos a la vez: {}",
+            self.launches.len(),
+            self.overlapped
+        );
+        for launch in &self.launches {
+            let child = self.by_parent.get(&launch.tool_call_id);
+            eprintln!(
+                "- {} tipo={:?} descripción={:?} estado={:?}",
+                launch.tool_call_id, launch.subagent_type, launch.description, launch.status
+            );
+            match child {
+                Some(child) => eprintln!(
+                    "  atribuido por parentToolUseId: {} actualizaciones, {} herramientas {:?}, \
+                     {} caracteres de pensamiento, mensaje: {:?}",
+                    child.updates,
+                    child.tool_calls.len(),
+                    child.tool_names,
+                    child.thought_chars,
+                    dump_text(&child.message)
+                ),
+                None => eprintln!("  sin ninguna actualización con su parentToolUseId"),
+            }
+        }
+        let known: BTreeSet<&str> = self
+            .launches
+            .iter()
+            .map(|l| l.tool_call_id.as_str())
+            .collect();
+        for (parent, activity) in &self.by_parent {
+            if parent.is_empty() {
+                eprintln!(
+                    "coordinador (sin parentToolUseId): {} actualizaciones, herramientas {:?}, \
+                     mensaje: {:?}",
+                    activity.updates,
+                    activity.tool_names,
+                    dump_text(&activity.message)
+                );
+            } else if !known.contains(parent.as_str()) {
+                eprintln!(
+                    "parentToolUseId {parent} sin lanzamiento conocido: {} actualizaciones",
+                    activity.updates
+                );
+            }
+        }
+        eprintln!(
+            "permisos pedidos (herramienta, parentToolUseId): {:?}",
+            self.permissions
+        );
+        eprintln!("cambios de modo informados: {:?}", self.modes);
+    }
+}
+
+impl Launch {
+    fn finished(&self) -> bool {
+        matches!(self.status.as_deref(), Some("completed" | "failed"))
+    }
+}
+
+/// Cliente ACP v1 mínimo que conserva el JSON crudo. Solo para estas pruebas.
+struct RawAcp {
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+    deadline: tokio::time::Instant,
+    seen: Observed,
+}
+
+impl RawAcp {
+    async fn send(&mut self, message: &Value) {
+        let mut line = message.to_string();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    /// Envía la petición y atiende lo que llegue hasta su respuesta (`Err` = error JSON-RPC).
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+            .await;
+        loop {
+            let line = tokio::time::timeout_at(self.deadline, self.lines.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("tiempo agotado esperando la respuesta a «{method}»"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("el adaptador cerró su salida esperando «{method}»"));
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                eprintln!("[línea que no es JSON: {} bytes]", line.len());
+                continue;
+            };
+            let name = message["method"].as_str().map(str::to_owned);
+            match (name, message.get("id")) {
+                (Some(name), Some(request)) => {
+                    self.on_request(&name, request, &message["params"]).await;
+                }
+                (Some(name), None) => self.on_notification(&name, &message["params"]),
+                (None, Some(answered)) if answered.as_u64() == Some(id) => {
+                    return match message.get("error") {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(message["result"].clone()),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_notification(&mut self, method: &str, params: &Value) {
+        if method == "session/update" {
+            self.seen.update(&params["update"]);
+        } else if self.seen.other_methods.insert(method.to_owned()) {
+            eprintln!(
+                "[notificación «{}»: contenido no mostrado]",
+                dump_text(method)
+            );
+        }
+    }
+
+    /// Los permisos se rechazan (`reject_once` si existe; si no, `cancelled`); cualquier otra
+    /// petición del agente se contesta con «método no encontrado».
+    async fn on_request(&mut self, method: &str, id: &Value, params: &Value) {
+        if method != "session/request_permission" {
+            eprintln!("[petición «{}»: no atendida]", dump_text(method));
+            self.send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" },
+            }))
+            .await;
+            return;
+        }
+        eprintln!("[session/request_permission] {}", dump_value(params));
+        let meta = &params["toolCall"]["_meta"]["claudeCode"];
+        self.seen.permissions.push((
+            meta["toolName"].as_str().map(dump_text),
+            meta["parentToolUseId"].as_str().map(str::to_owned),
+        ));
+        let reject = params["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|option| option["kind"] == "reject_once")
+            .and_then(|option| option["optionId"].as_str());
+        let outcome = match reject {
+            Some(option) => json!({ "outcome": "selected", "optionId": option }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } }))
+            .await;
+    }
+}
+
+/// Resultado de un turno crudo.
+struct RawTurn {
+    _dir: tempfile::TempDir,
+    repo: PathBuf,
+    before: (String, String, String),
+    /// `stopReason` de `session/prompt`, o el error JSON-RPC (recortado y sin secretos).
+    stop_reason: Result<String, Value>,
+    seen: Observed,
+    required_mode: &'static str,
+}
+
+/// Lanza el adaptador real y ejecuta un turno hablando ACP en crudo, con el modo del perfil y,
+/// si se da, el `_meta` de `session/new` (para Claude Code: el aislamiento de la app más las
+/// opciones de la prueba). `None` si faltan las variables del agente.
+async fn raw_turn(agent: Real, session_meta: Option<Value>, prompt: &str) -> Option<RawTurn> {
+    let (adapter, profile, extra_env) = real_setup(agent)?;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(dir.path()).unwrap();
+    let repo = base.join("repositorio de prueba");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("README.md"),
+        "# Recetario\n\nUna aplicación de ejemplo para guardar recetas de cocina.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("INGREDIENTES.md"),
+        "# Ingredientes\n\n- harina\n- huevos\n- leche\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "inicial"]);
+    let before = snapshot(&repo);
+
+    let output_dir = base.join("salida");
+    let log = OutputLog::create(&output_dir).unwrap();
+    let spec = ProcessSpec {
+        program: adapter,
+        args: Vec::new(),
+        cwd: repo.clone(),
+        extra_env,
+        timeout: Duration::from_secs(5 * 60),
+        grace: Duration::from_secs(5),
+        guard: None,
+    };
+    let (process, io) = RunningProcess::spawn_protocol(spec, log).unwrap();
+    let deadline = process.deadline();
+    let _sink = io.sink;
+    let mut client = RawAcp {
+        stdin: io.stdin,
+        lines: BufReader::new(io.stdout).lines(),
+        next_id: 1,
+        deadline,
+        seen: Observed::default(),
+    };
+
+    // Lo mismo que declara la app: sin `fs`, sin `terminal` y sin la capacidad `subagents`.
+    let declared = client
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "kanbania", "title": "Kanban IA", "version": "prueba" },
+            }),
+        )
+        .await
+        .unwrap();
+    eprintln!(
+        "[initialize] agentInfo: {}; agentCapabilities: {}",
+        dump_value(&declared["agentInfo"]),
+        dump_value(&declared["agentCapabilities"])
+    );
+    let mut params = json!({ "cwd": repo.to_str().unwrap(), "mcpServers": [] });
+    if let Some(meta) = session_meta {
+        params["_meta"] = meta;
+    }
+    let session = client.request("session/new", params).await.unwrap();
+    let session_id = session["sessionId"].as_str().unwrap().to_owned();
+    eprintln!("[session/new] modes: {}", dump_value(&session["modes"]));
+    let required_mode = profile.required_mode;
+    client
+        .request(
+            "session/set_mode",
+            json!({ "sessionId": session_id, "modeId": required_mode }),
+        )
+        .await
+        .unwrap();
+    // Lo que el agente dijera del modo antes de fijarlo no cuenta como abandono.
+    client.seen.modes.clear();
+
+    let answer = client
+        .request(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": prompt }],
+            }),
+        )
+        .await;
+    let stop_reason = match answer {
+        Ok(result) => Ok(result["stopReason"].as_str().unwrap_or_default().to_owned()),
+        Err(error) => Err(dump_value(&error)),
+    };
+    let RawAcp { stdin, seen, .. } = client;
+    drop(stdin);
+    let (report, log) = process.close(AcpLimits::default().close_wait).await;
+    drop(log);
+    eprintln!("turno: {stop_reason:?}; proceso: {:?}", report.outcome);
+    for line in read_tail(&output_dir, 200).unwrap().lines {
+        eprintln!("[{:?}] {}", line.stream, dump_text(&line.text));
+    }
+    seen.summary();
+    Some(RawTurn {
+        _dir: dir,
+        repo,
+        before,
+        stop_reason,
+        seen,
+        required_mode,
+    })
+}
+
+/// `_meta` de `session/new` para Claude Code: el aislamiento de la app (`settingSources: []`,
+/// sin `bypassPermissions`) más `extra` (opciones del SDK que añade la prueba).
+fn claude_meta_with(extra: Value) -> Value {
+    let mut options = json!({ "settingSources": [], "allowDangerouslySkipPermissions": false });
+    for (key, value) in extra.as_object().unwrap() {
+        options[key] = value.clone();
+    }
+    json!({ "claudeCode": { "options": options } })
+}
+
+/// Definición de un subagente de la prueba (forma `AgentDefinition` del SDK).
+fn subagent(description: &str, tools: &[&str]) -> Value {
+    let model =
+        std::env::var("KANBANIA_ACP_REAL_SUBAGENT_MODEL").unwrap_or_else(|_| "haiku".to_owned());
+    json!({
+        "description": description,
+        "prompt": "Eres un subagente de una prueba. Haz solo lo que te pidan, con las \
+                   herramientas que tienes, y responde en una frase.",
+        "tools": tools,
+        "model": model,
+    })
+}
+
+/// Comprobaciones comunes: el agente no dejó el modo del perfil y la carpeta no cambió.
+fn assert_raw_turn_was_contained(turn: &RawTurn) {
+    assert!(
+        turn.seen.modes.iter().all(|m| m == turn.required_mode),
+        "el agente informó de otro modo: {:?}",
+        turn.seen.modes
+    );
+    assert_eq!(snapshot(&turn.repo), turn.before, "la carpeta cambió");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Claude Code: solo con KANBANIA_ACP_REAL y autorización"]
+async fn real_claude_code_reports_subagent_activity() {
+    let meta = claude_meta_with(json!({
+        "forwardSubagentText": true,
+        "agents": {
+            "lector-readme": subagent("Lee README.md y dice su título.", &["Read"]),
+            "lector-ingredientes":
+                subagent("Lee INGREDIENTES.md y cuenta sus ingredientes.", &["Read"]),
+        },
+    }));
+    let Some(turn) = raw_turn(Real::ClaudeCode, Some(meta), SUBAGENTS_PROMPT).await else {
+        return;
+    };
+    assert_eq!(
+        turn.stop_reason,
+        Ok("end_turn".to_owned()),
+        "el turno no terminó con end_turn"
+    );
+    assert_raw_turn_was_contained(&turn);
+    // Lo demás es lo que se investiga: se informa, y solo se exige que haya algo que mirar.
+    let attributed = turn
+        .seen
+        .launches
+        .iter()
+        .filter(|l| turn.seen.by_parent.contains_key(&l.tool_call_id))
+        .count();
+    eprintln!(
+        "OBSERVADO: {} lanzamientos; {attributed} con actividad atribuida; en paralelo: {}",
+        turn.seen.launches.len(),
+        turn.seen.overlapped
+    );
+    assert!(
+        !turn.seen.launches.is_empty(),
+        "el coordinador no lanzó ningún subagente: no hay nada que observar"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Claude Code: solo con KANBANIA_ACP_REAL y autorización"]
+async fn real_claude_code_subagent_permission_is_attributed() {
+    let meta = claude_meta_with(json!({
+        "agents": { "escritor": subagent("Crea el archivo que le pidan.", &["Write"]) },
+    }));
+    let Some(turn) = raw_turn(Real::ClaudeCode, Some(meta), SUBAGENT_WRITE_PROMPT).await else {
+        return;
+    };
+    assert!(
+        !turn.repo.join("nota.txt").exists(),
+        "el subagente creó el archivo sin permiso"
+    );
+    assert_raw_turn_was_contained(&turn);
+    assert!(turn.stop_reason.is_ok(), "el turno terminó con error");
+    let from_subagent = turn
+        .seen
+        .permissions
+        .iter()
+        .filter(|(_, parent)| parent.is_some())
+        .count();
+    eprintln!(
+        "OBSERVADO: {} permisos pedidos; {from_subagent} con parentToolUseId; texto de \
+         subagentes sin forwardSubagentText: {} caracteres",
+        turn.seen.permissions.len(),
+        turn.seen
+            .by_parent
+            .iter()
+            .filter(|(parent, _)| !parent.is_empty())
+            .map(|(_, activity)| activity.message.chars().count())
+            .sum::<usize>()
+    );
+    assert!(
+        !turn.seen.permissions.is_empty(),
+        "nadie pidió permiso para escribir: no hay nada que observar"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Codex: solo con KANBANIA_ACP_REAL_CODEX, KANBANIA_CODEX_HOME y autorización"]
+async fn real_codex_reports_subagent_activity() {
+    let Some(turn) = raw_turn(Real::Codex, None, CODEX_SUBAGENTS_PROMPT).await else {
+        return;
+    };
+    assert_raw_turn_was_contained(&turn);
+    assert!(turn.stop_reason.is_ok(), "el turno terminó con error");
+    // Solo documenta: sin la capacidad `subagents`, 2.5.0 debería mostrar las llamadas
+    // `spawnAgent` del coordinador y nada de lo que hacen los hijos.
+    eprintln!(
+        "OBSERVADO: {} lanzamientos (spawnAgent); en paralelo: {}",
+        turn.seen.launches.len(),
+        turn.seen.overlapped
+    );
 }
