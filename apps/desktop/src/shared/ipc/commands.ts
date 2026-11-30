@@ -25,8 +25,10 @@ import type { CreateRunInput } from "../../contracts/generated/CreateRunInput";
 import type { RunDetail } from "../../contracts/generated/RunDetail";
 import type { RunSummary } from "../../contracts/generated/RunSummary";
 import type { RemoveRunWorktreeInput } from "../../contracts/generated/RemoveRunWorktreeInput";
+import type { RunActivityChange } from "../../contracts/generated/RunActivityChange";
 import type { RunChange } from "../../contracts/generated/RunChange";
 import type { RunOutputView } from "../../contracts/generated/RunOutputView";
+import type { RunParticipantsView } from "../../contracts/generated/RunParticipantsView";
 import type { RunSettings } from "../../contracts/generated/RunSettings";
 import type { RunWorktree } from "../../contracts/generated/RunWorktree";
 import type { StartRunInput } from "../../contracts/generated/StartRunInput";
@@ -390,6 +392,18 @@ export function getRunOutput(
   return call("get_run_output", { projectId, runId });
 }
 
+/**
+ * Participantes de un intento (HU-030): el coordinador y sus subagentes, con su estado y su
+ * actividad actual según lo que reporta el agente. Tipos, descripciones y actividad son datos
+ * no confiables: se muestran como texto plano.
+ */
+export function getRunParticipants(
+  projectId: string,
+  runId: string,
+): Promise<RunParticipantsView> {
+  return call("get_run_participants", { projectId, runId });
+}
+
 /** Cambios del worktree de un intento terminado (`missing` si la carpeta ya no existe). */
 export function getWorktreeChanges(
   projectId: string,
@@ -534,6 +548,33 @@ export async function onRunChange(
   if (!isTauri()) return () => undefined;
   return listen<unknown>(RUN_CHANGE_EVENT, (event) => {
     if (isRunChange(event.payload)) handler(event.payload);
+  });
+}
+
+/** Nombre del evento emitido por el host (`RUN_ACTIVITY_EVENT` en run_supervisor.rs). */
+export const RUN_ACTIVITY_EVENT = "run-activity";
+
+/** Comprueba la forma del aviso antes de usarlo: un evento mal formado se ignora. */
+export function isRunActivityChange(
+  value: unknown,
+): value is RunActivityChange {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.runId === "string" && typeof candidate.storyId === "string"
+  );
+}
+
+/**
+ * Escucha los avisos de actividad de los participantes de los intentos (HU-030). No llevan la
+ * actividad: solo sirven para volver a leerla. Devuelve la función para dejar de escuchar.
+ */
+export async function onRunActivity(
+  handler: (change: RunActivityChange) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => undefined;
+  return listen<unknown>(RUN_ACTIVITY_EVENT, (event) => {
+    if (isRunActivityChange(event.payload)) handler(event.payload);
   });
 }
 

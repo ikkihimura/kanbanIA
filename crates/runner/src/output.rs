@@ -83,6 +83,21 @@ pub struct OutputLine {
     /// Tipo de una línea `agent` (en las demás, ausente).
     #[serde(rename = "k", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<AgentKind>,
+    /// Subagente que produjo una línea `agent` (HU-030; índice ≥ 1 de la foto de
+    /// participantes). Ausente = el coordinador, también en las salidas anteriores a HU-030.
+    #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
+    pub participant: Option<u32>,
+}
+
+/// Aviso tras guardar una foto nueva de los participantes (HU-030). Lo llama el hilo que
+/// escribe el registro: debe ser breve y no bloquear.
+#[derive(Clone)]
+pub struct ParticipantsHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for ParticipantsHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ParticipantsHook")
+    }
 }
 
 /// Recuento de lo escrito y lo descartado.
@@ -110,6 +125,9 @@ pub struct OutputLog {
     files: VecDeque<(u64, u64)>,
     current: Option<BufWriter<File>>,
     stats: OutputStats,
+    participants_hook: Option<ParticipantsHook>,
+    /// Ya se anotó que la foto de participantes no se pudo guardar.
+    participants_failed: bool,
 }
 
 impl OutputLog {
@@ -131,6 +149,8 @@ impl OutputLog {
             files,
             current: None,
             stats: OutputStats::default(),
+            participants_hook: None,
+            participants_failed: false,
         };
         log.open_next()?;
         Ok(log)
@@ -143,23 +163,57 @@ impl OutputLog {
     /// Escribe una línea (sin el salto final). `already_cut` = bytes que quien lee ya descartó
     /// por exceder [`MAX_LINE_BYTES`].
     pub fn write_line(&mut self, stream: Stream, bytes: &[u8], already_cut: u64) {
-        self.write_record(stream, None, bytes, already_cut);
+        self.write_record(stream, None, None, bytes, already_cut);
     }
 
     /// Línea `agent` con su tipo. El texto es dato no confiable del agente.
     pub fn write_agent(&mut self, kind: AgentKind, text: &str) {
-        self.write_record(Stream::Agent, Some(kind), text.as_bytes(), 0);
+        self.write_record(Stream::Agent, Some(kind), None, text.as_bytes(), 0);
     }
 
-    /// Escribe un registro (sin el salto final). Una línea `agent` sin tipo no se escribe.
+    /// Aviso tras cada foto nueva de los participantes.
+    pub fn on_participants(&mut self, hook: ParticipantsHook) {
+        self.participants_hook = Some(hook);
+    }
+
+    /// Guarda la foto de los participantes (JSON ya formado por el cliente ACP) junto a la
+    /// salida, después de volcar las líneas pendientes, y avisa. Si no se puede escribir, el
+    /// intento continúa: se borra la foto anterior (mejor ninguna que una obsoleta) y se anota
+    /// una vez en `sys`; la siguiente foto lo vuelve a intentar.
+    pub(crate) fn write_participants(&mut self, bytes: &[u8]) {
+        let _ = self.flush();
+        if crate::roster::write(&self.dir, bytes).is_ok() {
+            if let Some(hook) = &self.participants_hook {
+                (hook.0)();
+            }
+            return;
+        }
+        let _ = std::fs::remove_file(self.dir.join(crate::roster::PARTICIPANTS_FILE));
+        if !self.participants_failed {
+            self.participants_failed = true;
+            self.write_system(
+                "No se pudo guardar la lista de participantes del intento: puede no mostrarse o \
+                 quedar atrasada.",
+            );
+        }
+    }
+
+    /// Escribe un registro (sin el salto final). Una línea `agent` sin tipo no se escribe; el
+    /// participante solo se guarda en las líneas `agent` de un subagente.
     pub(crate) fn write_record(
         &mut self,
         stream: Stream,
         kind: Option<AgentKind>,
+        participant: Option<u32>,
         bytes: &[u8],
         already_cut: u64,
     ) {
         let kind = if stream == Stream::Agent { kind } else { None };
+        let participant = if stream == Stream::Agent {
+            participant.filter(|index| *index > 0)
+        } else {
+            None
+        };
         if stream == Stream::Agent && kind.is_none() {
             return;
         }
@@ -172,6 +226,7 @@ impl OutputLog {
             text: text.to_owned(),
             cut: cut_bytes > 0,
             kind,
+            participant,
         };
         if cut_bytes > 0 {
             self.stats.cut_lines += 1;
@@ -392,7 +447,7 @@ pub(crate) fn truncate_at_char(text: &str, max: usize) -> (&str, usize) {
     (&text[..end], text.len() - end)
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -458,8 +513,11 @@ mod tests {
         log.write_agent(AgentKind::Tool, "Leer README.md");
         log.write_line(Stream::Stderr, b"diagnostico", 0);
         // Una línea `agent` sin tipo no se escribe; un tipo en otro origen se descarta.
-        log.write_record(Stream::Agent, None, b"sin tipo", 0);
-        log.write_record(Stream::System, Some(AgentKind::Message), b"sys", 0);
+        log.write_record(Stream::Agent, None, None, b"sin tipo", 0);
+        log.write_record(Stream::System, Some(AgentKind::Message), Some(2), b"sys", 0);
+        // Subagente 2; el coordinador (0) no se guarda.
+        log.write_record(Stream::Agent, Some(AgentKind::Tool), Some(2), b"sub", 0);
+        log.write_record(Stream::Agent, Some(AgentKind::Tool), Some(0), b"coord", 0);
         log.finish();
         let raw = std::fs::read_to_string(dir.path().join("output-1.jsonl")).unwrap();
         assert!(
@@ -467,7 +525,15 @@ mod tests {
             "{raw}"
         );
         let tail = read_tail(dir.path(), 10).unwrap();
-        assert_eq!(tail.lines.len(), 3);
+        assert!(
+            raw.contains("\"l\":\"sub\",\"k\":\"tool\",\"p\":2"),
+            "{raw}"
+        );
+        assert_eq!(tail.lines.len(), 5);
+        assert_eq!(tail.lines[0].participant, None);
+        assert_eq!(tail.lines[2].participant, None);
+        assert_eq!(tail.lines[3].participant, Some(2));
+        assert_eq!(tail.lines[4].participant, None);
         assert_eq!(tail.lines[0].kind, Some(AgentKind::Tool));
         assert_eq!(tail.lines[1].kind, None);
         assert_eq!(tail.lines[2].stream, Stream::System);

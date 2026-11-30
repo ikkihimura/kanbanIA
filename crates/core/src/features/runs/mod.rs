@@ -70,8 +70,9 @@ pub use event::{
     MAX_EVENT_PAYLOAD_BYTES, RecordRunEventInput, RecordedRunEvent, RunEvent, record_run_event,
 };
 pub use execution_views::{
-    RUN_OUTPUT_DIR, RemoveRunWorktreeInput, RunChange, RunOutputKind, RunOutputLine,
-    RunOutputStream, RunOutputView, WorktreeChanges,
+    RUN_OUTPUT_DIR, RemoveRunWorktreeInput, RunActivityChange, RunActivityKind, RunChange,
+    RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView, RunParticipant,
+    RunParticipantState, RunParticipantsView, WorktreeChanges,
 };
 pub use get::{MAX_DETAIL_EVENTS, RunDetail, RunEventRecord, RunStartRequest, get_run};
 pub use list::list_story_runs;

@@ -18,6 +18,8 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof commands>()),
   getRun: vi.fn(),
   getRunOutput: vi.fn(),
+  getRunParticipants: vi.fn(),
+  onRunActivity: vi.fn(),
   decideApproval: vi.fn(),
   getRunSettings: vi.fn(),
   updateRunSettings: vi.fn(),
@@ -146,6 +148,11 @@ beforeEach(() => {
     path: "/datos/codex-home",
     signedIn: false,
   });
+  mocked.getRunParticipants.mockResolvedValue({
+    participants: [],
+    overflow: false,
+  });
+  mocked.onRunActivity.mockResolvedValue(() => undefined);
   mocked.getRunOutput.mockResolvedValue({
     lines: [],
     skippedCorrupt: 0,

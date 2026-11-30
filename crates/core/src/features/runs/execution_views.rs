@@ -57,6 +57,80 @@ pub struct RunOutputLine {
     pub cut: bool,
     /// Tipo de una línea `agent`; `null` en los demás orígenes.
     pub kind: Option<RunOutputKind>,
+    /// Subagente que produjo una línea `agent` (HU-030): su `index` en
+    /// [`RunParticipantsView`]. `null` = el coordinador (y toda salida anterior a HU-030).
+    pub participant: Option<u32>,
+}
+
+/// Estado de un participante según lo que reporta el agente (HU-030).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RunParticipantState {
+    Working,
+    /// Tiene una petición de permiso sin responder.
+    WaitingPermission,
+    /// Terminó, o el intento ya no está en marcha.
+    Finished,
+}
+
+/// De dónde sale la línea de actividad de un participante.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RunActivityKind {
+    /// Título de la herramienta en curso.
+    Tool,
+    /// Primera línea del mensaje que está escribiendo.
+    Message,
+    /// Informó de que razona; el contenido nunca se guarda.
+    Thought,
+}
+
+/// Un participante de un intento (HU-030): el coordinador (la sesión del agente, `index` 0) o
+/// un subagente que lanzó (`index` ≥ 1, en orden de lanzamiento). Todo es lo que el agente
+/// **reporta**: `declaredType`, `description` y `activity` son datos no confiables y se
+/// muestran como texto plano. Nunca se expone a agentes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunParticipant {
+    pub index: u32,
+    /// Tipo de subagente declarado; `null` en el coordinador o si no declaró uno válido.
+    pub declared_type: Option<String>,
+    /// Encargo que declaró quien lo lanzó.
+    pub description: Option<String>,
+    pub state: RunParticipantState,
+    /// Actividad actual en una línea; `null` si no hay ninguna en curso o ya terminó.
+    pub activity: Option<String>,
+    pub activity_kind: Option<RunActivityKind>,
+    /// Horas del reloj del sistema (informativas).
+    #[ts(type = "number")]
+    pub started_at_ms: i64,
+    #[ts(type = "number | null")]
+    pub ended_at_ms: Option<i64>,
+}
+
+/// Participantes de un intento. Vacío si el intento no abrió una sesión de agente (proceso de
+/// prueba, fallo previo) o si su salida ya se limpió.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunParticipantsView {
+    pub participants: Vec<RunParticipant>,
+    /// El agente lanzó más subagentes de los que la app distingue: la actividad del resto está
+    /// atribuida al coordinador.
+    pub overflow: bool,
+}
+
+/// Aviso `run-activity` del host: cambió la actividad de los participantes de un intento
+/// (HU-030). Solo sirve para volver a leer; no lleva la actividad.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunActivityChange {
+    pub run_id: String,
+    pub story_id: String,
 }
 
 /// Últimas líneas de salida de un intento (como mucho 500), de la más vieja a la más nueva.

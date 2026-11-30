@@ -14,7 +14,8 @@ use super::framing::{LineReader, ReadLine, write_message};
 use super::jsonrpc::{
     self, AUTH_REQUIRED, Incoming, METHOD_NOT_FOUND, REQUEST_CANCELLED, RpcError,
 };
-use super::normalize::{Effect, Normalizer, Out, ascii_name, single_line};
+use super::normalize::{Effect, Normalizer, Out, agent_line, ascii_name, single_line};
+use super::participants::Publish;
 use super::permission::{
     MAX_PENDING_PERMISSIONS, MAX_SCOPE_CHARS, PermissionAnswer, PermissionAsk, PermissionBridge,
     PermissionEvent, PermissionPolicy, PermissionReply,
@@ -79,6 +80,8 @@ struct PendingPermission {
     key: u64,
     /// Id JSON-RPC de la petición del agente (se devuelve tal cual).
     rpc_id: Value,
+    /// Participante que la pidió (HU-030): 0 = coordinador.
+    who: u32,
     title: String,
     allow_once: Option<String>,
     reject_once: String,
@@ -91,6 +94,8 @@ enum Woke {
     Line(ReadLine),
     /// Respuesta de quien decide; `None` = el puente se cerró.
     Answer(Option<PermissionAnswer>),
+    /// Toca publicar una foto de participantes aplazada (HU-030).
+    Roster,
 }
 
 /// Por qué terminó una espera.
@@ -127,6 +132,8 @@ pub struct AcpClient {
     profile: Option<AcpProfile>,
     /// La app envió una opción de `turn_ending_reject_options` del perfil (nunca `cancelled`).
     turn_ending_reply: bool,
+    /// Hay una foto de participantes aplazada (HU-030): publicarla a partir de este momento.
+    roster_due: Option<Instant>,
 }
 
 impl std::fmt::Debug for AcpClient {
@@ -155,6 +162,7 @@ impl AcpClient {
             next_key: 1,
             profile: None,
             turn_ending_reply: false,
+            roster_due: None,
         }
     }
 
@@ -263,6 +271,8 @@ impl AcpClient {
             }
         }
         self.profile = Some(*profile);
+        self.normalizer
+            .attribute_subagents(profile.subagent_attribution);
         let result = match self
             .negotiate("session/new", params, cancel, deadline)
             .await?
@@ -390,6 +400,9 @@ impl AcpClient {
         {
             return Err(interrupted_write(cancel, deadline, failure));
         }
+        // Desde aquí hay participantes (HU-030): al menos el coordinador.
+        self.normalizer.begin_turn();
+        self.sync_participants().await;
         let waited = self.await_response(id, None, deadline, Some(cancel)).await;
         let result = match waited {
             Ok(Ok(result)) => self.stop_reason(&result).await,
@@ -411,6 +424,8 @@ impl AcpClient {
         self.emit(out).await;
         // El turno terminó: ninguna petición pendiente puede aplicarse ya.
         self.answer_all_cancelled("el turno terminó").await;
+        self.normalizer.end_turn();
+        self.sync_participants().await;
         result
     }
 
@@ -564,6 +579,13 @@ impl AcpClient {
                         None => std::future::pending().await,
                     }
                 };
+                let due = self.roster_due;
+                let roster_due = async {
+                    match due {
+                        Some(at) => sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let answer = async {
                     match self.permissions.as_mut() {
                         Some(bridge) => bridge.answers.recv().await,
@@ -576,10 +598,15 @@ impl AcpClient {
                     () = sleep_until(deadline) => return Err(Wait::Deadline),
                     () = phase_over => return Err(Wait::PhaseTimeout),
                     answer = answer => Woke::Answer(answer),
+                    () = roster_due => Woke::Roster,
                     line = self.reader.next_line() => Woke::Line(line),
                 }
             };
             let line = match line {
+                Woke::Roster => {
+                    self.sync_participants().await;
+                    continue;
+                }
                 Woke::Answer(Some(answer)) => {
                     self.on_answer(answer).await;
                     continue;
@@ -659,8 +686,11 @@ impl AcpClient {
     /// vez; más → `reject_once`). Nunca `allow_always` ni `reject_always`.
     async fn on_permission(&mut self, id: &Value, params: &Value) {
         let mut out = Vec::new();
-        self.normalizer.flush(&mut out);
         let tool = params.get("toolCall");
+        // Quién lo pide (HU-030): el coordinador o el subagente de la herramienta. Solo se
+        // vuelca su mensaje a medias, no el de los demás.
+        let who = self.normalizer.permission_owner(tool, &mut out);
+        self.normalizer.flush_one(who, &mut out);
         // El título de Bash suele ser el comando entero: se redacta como el alcance.
         let title = tool
             .and_then(|t| t.get("title"))
@@ -730,7 +760,7 @@ impl AcpClient {
             (false, Some(_), Some(_)) => None,
         };
         if let Some((response, ends_turn, line)) = immediate {
-            out.push(Out::Agent(AgentKind::Permission, line));
+            out.push(agent_line(who, AgentKind::Permission, line));
             self.emit(out).await;
             self.turn_ending_reply |= ends_turn;
             let _ = self.send(&jsonrpc::result(id, response)).await;
@@ -757,7 +787,8 @@ impl AcpClient {
             can_allow: allow_once.is_some(),
         };
         if bridge.events.try_send(PermissionEvent::Asked(ask)).is_err() {
-            out.push(Out::Agent(
+            out.push(agent_line(
+                who,
                 AgentKind::Permission,
                 format!(
                     "Permiso pedido para «{title}»: rechazado una vez (no se pudo pasar la petición a la app){ends}."
@@ -781,16 +812,18 @@ impl AcpClient {
         if reject_ends_turn {
             line.push_str(" Si se rechaza (o caduca), el agente termina su turno.");
         }
-        out.push(Out::Agent(AgentKind::Permission, line));
+        out.push(agent_line(who, AgentKind::Permission, line));
         self.emit(out).await;
         self.pending.push(PendingPermission {
             key,
             rpc_id: id.clone(),
+            who,
             title,
             allow_once,
             reject_once,
             reject_ends_turn,
         });
+        self.sync_participants().await;
     }
 
     /// Respuesta de quien decide a una petición pendiente (si ya no lo está, se ignora).
@@ -834,8 +867,8 @@ impl AcpClient {
         };
         self.turn_ending_reply |= ends_turn;
         let mut out = Vec::new();
-        self.normalizer.flush(&mut out);
-        out.push(Out::Agent(AgentKind::Permission, line));
+        self.normalizer.flush_one(pending.who, &mut out);
+        out.push(agent_line(pending.who, AgentKind::Permission, line));
         self.emit(out).await;
         let _ = self.send(&jsonrpc::result(&pending.rpc_id, response)).await;
     }
@@ -863,8 +896,9 @@ impl AcpClient {
                 .try_send(PermissionEvent::Withdrawn { key: pending.key });
         }
         let mut out = Vec::new();
-        self.normalizer.flush(&mut out);
-        out.push(Out::Agent(
+        self.normalizer.flush_one(pending.who, &mut out);
+        out.push(agent_line(
+            pending.who,
             AgentKind::Permission,
             format!(
                 "Permiso para «{}»: el agente retiró la petición.",
@@ -897,7 +931,8 @@ impl AcpClient {
         let mut out = Vec::new();
         self.normalizer.flush(&mut out);
         for item in &pending {
-            out.push(Out::Agent(
+            out.push(agent_line(
+                item.who,
                 AgentKind::Permission,
                 format!(
                     "Permiso para «{}»: respondido como cancelado ({why}).",
@@ -1025,12 +1060,32 @@ impl AcpClient {
         self.emit(out).await;
     }
 
-    async fn emit(&self, out: Vec<Out>) {
+    async fn emit(&mut self, out: Vec<Out>) {
         for item in out {
             match item {
                 Out::Agent(kind, text) => self.sink.agent(kind, &text).await,
+                Out::Sub(who, kind, text) => self.sink.subagent(who, kind, &text).await,
                 Out::System(text) => self.sink.system(&text).await,
             }
+        }
+        self.sync_participants().await;
+    }
+
+    /// Publica la foto de los participantes si cambió (HU-030): siempre después de las líneas
+    /// que la explican. Los cambios que solo son de actividad se espacian
+    /// (`participants::MIN_PUBLISH_INTERVAL`); el fin del turno es un cambio de estado y sale siempre. «Esperando permiso» sale de las peticiones pendientes de cada uno.
+    async fn sync_participants(&mut self) {
+        let waiting: Vec<u32> = self.pending.iter().map(|p| p.who).collect();
+        self.normalizer.set_waiting(&waiting);
+        match self.normalizer.roster_snapshot(Instant::now()) {
+            Publish::Now(roster) => {
+                self.roster_due = None;
+                self.sink.participants(roster).await;
+            }
+            // Solo cambió la actividad y la última foto es muy reciente: se publica al
+            // cumplirse la pausa aunque el agente no envíe nada más (ver `await_response`).
+            Publish::Later(at) => self.roster_due = Some(at),
+            Publish::Unchanged => self.roster_due = None,
         }
     }
 }

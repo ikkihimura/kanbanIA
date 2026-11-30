@@ -165,6 +165,10 @@ impl CancelToken {
 struct Record {
     stream: Stream,
     kind: Option<AgentKind>,
+    /// Subagente de una línea `agent` (HU-030).
+    participant: Option<u32>,
+    /// `bytes` no es una línea: es la foto de los participantes (HU-030).
+    roster: bool,
     bytes: Vec<u8>,
     cut_bytes: u64,
 }
@@ -184,22 +188,52 @@ pub struct OutputSink(mpsc::WeakSender<Record>);
 impl OutputSink {
     /// Una línea `agent` (se recorta a [`MAX_LINE_BYTES`] y se marca `cut`).
     pub async fn agent(&self, kind: AgentKind, text: &str) {
-        self.send(Stream::Agent, Some(kind), text).await;
+        self.send(Stream::Agent, Some(kind), None, text).await;
+    }
+
+    /// Una línea `agent` de un subagente (índice de la foto de participantes, HU-030).
+    pub async fn subagent(&self, participant: u32, kind: AgentKind, text: &str) {
+        self.send(Stream::Agent, Some(kind), Some(participant), text)
+            .await;
+    }
+
+    /// Foto de los participantes (JSON): sustituye a la anterior en disco.
+    pub(crate) async fn participants(&self, roster: Vec<u8>) {
+        if let Some(sender) = self.0.upgrade() {
+            let _ = sender
+                .send(Record {
+                    stream: Stream::System,
+                    kind: None,
+                    participant: None,
+                    roster: true,
+                    bytes: roster,
+                    cut_bytes: 0,
+                })
+                .await;
+        }
     }
 
     /// Mensaje del runner: una línea `sys` por línea de texto.
     pub async fn system(&self, text: &str) {
         for line in text.lines() {
-            self.send(Stream::System, None, line).await;
+            self.send(Stream::System, None, None, line).await;
         }
     }
 
-    async fn send(&self, stream: Stream, kind: Option<AgentKind>, text: &str) {
+    async fn send(
+        &self,
+        stream: Stream,
+        kind: Option<AgentKind>,
+        participant: Option<u32>,
+        text: &str,
+    ) {
         if let Some(sender) = self.0.upgrade() {
             let _ = sender
                 .send(Record {
                     stream,
                     kind,
+                    participant,
+                    roster: false,
                     bytes: text.as_bytes().to_vec(),
                     cut_bytes: 0,
                 })
@@ -574,6 +608,8 @@ async fn pump(
                 let record = Record {
                     stream: kind,
                     kind: None,
+                    participant: None,
+                    roster: false,
                     bytes: maybe_redact(std::mem::take(&mut line), redact),
                     cut_bytes: std::mem::take(&mut cut_bytes),
                 };
@@ -589,6 +625,8 @@ async fn pump(
             .send(Record {
                 stream: kind,
                 kind: None,
+                participant: None,
+                roster: false,
                 bytes: maybe_redact(line, redact),
                 cut_bytes,
             })
@@ -612,7 +650,17 @@ fn write_records(
 ) -> Option<OutputLog> {
     while let Some(record) = receiver.blocking_recv() {
         let Some(log) = log.as_mut() else { continue };
-        log.write_record(record.stream, record.kind, &record.bytes, record.cut_bytes);
+        if record.roster {
+            log.write_participants(&record.bytes);
+            continue;
+        }
+        log.write_record(
+            record.stream,
+            record.kind,
+            record.participant,
+            &record.bytes,
+            record.cut_bytes,
+        );
         if receiver.is_empty() {
             let _ = log.flush();
         }

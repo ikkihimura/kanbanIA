@@ -8,13 +8,15 @@ use kanbania_core::error::{CoreError, ErrorPayload};
 use kanbania_core::features::runs::{
     self, AcpAdapterCheck, AcpAgent, CancelRunInput, CodexHomeStatus, CreateRunInput,
     DecideApprovalInput, NodeCandidate, NodeSearchRoots, RecordWorktreeRemovalInput,
-    RemoveRunWorktreeInput, RunApproval, RunDetail, RunOutputView, RunSettings, RunSummary,
-    RunWorktree, StartRunInput, UpdateRunSettingsInput, WaitingApproval, WorktreeChanges,
-    WorktreeRemoval,
+    RemoveRunWorktreeInput, RunApproval, RunDetail, RunOutputView, RunParticipantsView,
+    RunSettings, RunState, RunSummary, RunWorktree, StartRunInput, UpdateRunSettingsInput,
+    WaitingApproval, WorktreeChanges, WorktreeRemoval,
 };
 use kanbania_core::platform::actor::Actor;
 use kanbania_runner::acp::{node_path_env, probe_adapter};
-use kanbania_runner::supervisor::{adapter_env, git_config, read_run_output};
+use kanbania_runner::supervisor::{
+    adapter_env, git_config, read_run_output, read_run_participants,
+};
 use kanbania_runner::worktree::{
     DEFAULT_GIT_TIMEOUT, RemoveOutcome, WorktreeError, WorktreeErrorKind, remove_worktree,
     worktree_status,
@@ -143,6 +145,30 @@ pub async fn get_run_output(
         .run;
     let data_dir = slot.data_dir().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || read_run_output(&data_dir, &run.id))
+        .await
+        .map_err(|_| io_unavailable())?
+        .map_err(|_| io_unavailable())
+}
+
+/// Participantes de un intento del proyecto (HU-030): el coordinador y sus subagentes, con su
+/// estado y su actividad actual según lo que reporta el agente. Texto no confiable: la UI lo
+/// muestra como texto plano. Si el intento ya no está en marcha, nadie figura trabajando.
+/// Solo para la app: nunca se expone por el servicio local ni MCP.
+#[tauri::command]
+pub async fn get_run_participants(
+    slot: State<'_, StorageSlot>,
+    project_id: String,
+    run_id: String,
+) -> Result<RunParticipantsView, ErrorPayload> {
+    let store = slot.store().await?;
+    // Comprueba que el intento existe y es de este proyecto (y valida el id).
+    let run = runs::get_run(&store, &project_id, &run_id)
+        .await
+        .map_err(|e| e.to_payload(None))?
+        .run;
+    let active = matches!(run.state, RunState::Running | RunState::WaitingApproval);
+    let data_dir = slot.data_dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || read_run_participants(&data_dir, &run.id, active))
         .await
         .map_err(|_| io_unavailable())?
         .map_err(|_| io_unavailable())

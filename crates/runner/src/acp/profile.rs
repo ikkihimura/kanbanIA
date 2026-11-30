@@ -43,6 +43,9 @@ pub struct AcpProfile {
     /// abrir la sesión (en cualquier forma, también un enlace roto): si hay alguna, no se lanza
     /// el adaptador (Codex: `.codex`, ver [`has_repository_config`]).
     pub repository_config: &'static [&'static str],
+    /// El agente atribuye la actividad de sus subagentes con `_meta.claudeCode` (HU-030, ver
+    /// `acp::participants`). Sin ello, toda la actividad es del coordinador.
+    pub subagent_attribution: bool,
 }
 
 /// Claude Code (`@agentclientprotocol/claude-agent-acp`): `default` = «Always ask before making
@@ -53,6 +56,7 @@ pub const CLAUDE_CODE_PROFILE: AcpProfile = AcpProfile {
     allowed_allow_options: None,
     turn_ending_reject_options: &[],
     repository_config: &[],
+    subagent_attribution: true,
 };
 
 /// Codex (`@agentclientprotocol/codex-acp` 2.5.0, `dist/index.js`, `src/permissions/options.ts`):
@@ -75,19 +79,24 @@ pub const CODEX_PROFILE: AcpProfile = AcpProfile {
     allowed_allow_options: Some(&["allow_once", "accept"]),
     turn_ending_reject_options: &["cancel"],
     repository_config: &[CODEX_REPOSITORY_CONFIG],
+    // Sus subagentes están desactivados (`CODEX_CONFIG`) y no se reenvía su actividad.
+    subagent_attribution: false,
 };
 
 /// `_meta` de `session/new` que aísla Claude Code (adaptador `claude-agent-acp`, comprobado en
 /// su `dist/new-session-meta.d.ts` 0.107.0: `_meta.claudeCode.options` son opciones del SDK
 /// `@anthropic-ai/claude-agent-sdk`). `settingSources: []` = no cargar ajustes de usuario,
 /// proyecto ni local (la política gestionada sí se aplica);
-/// `allowDangerouslySkipPermissions: false` quita `bypassPermissions`.
+/// `allowDangerouslySkipPermissions: false` quita `bypassPermissions`;
+/// `forwardSubagentText: true` (HU-030) hace que los mensajes de los subagentes lleguen a la
+/// sesión (sin ella solo llegan sus herramientas; comprobado en real).
 pub fn claude_code_isolation_meta() -> serde_json::Value {
     serde_json::json!({
         "claudeCode": {
             "options": {
                 "settingSources": [],
-                "allowDangerouslySkipPermissions": false
+                "allowDangerouslySkipPermissions": false,
+                "forwardSubagentText": true
             }
         }
     })
@@ -114,7 +123,7 @@ pub const CODEX_REPOSITORY_CONFIG: &str = ".codex";
 /// listarse), historial persistente, analítica ni skills incluidas. Comprobado por el
 /// propietario: `skills/list` sigue mostrando las skills del sistema de Codex pese a
 /// `skills.bundled.enabled = false`.
-pub const CODEX_CONFIG: &str = r#"{"web_search":"disabled","features":{"apps":false,"hooks":false,"memories":false,"remote_plugin":false},"history":{"persistence":"none"},"analytics":{"enabled":false},"skills":{"bundled":{"enabled":false}}}"#;
+pub const CODEX_CONFIG: &str = r#"{"web_search":"disabled","features":{"apps":false,"hooks":false,"memories":false,"multi_agent":false,"remote_plugin":false},"history":{"persistence":"none"},"analytics":{"enabled":false},"skills":{"bundled":{"enabled":false}}}"#;
 
 /// Carpeta personal (`HOME`) que la app da a Codex, dentro de su carpeta propia: Codex busca
 /// skills del usuario en `$HOME/.agents/skills` aunque `CODEX_HOME` sea otro; con una carpeta
@@ -315,6 +324,18 @@ mod tests {
         assert_eq!(config["web_search"], "disabled");
         assert_eq!(config["history"]["persistence"], "none");
         assert_eq!(config["features"]["remote_plugin"], false);
+        // HU-030 (decisión del propietario): sin subagentes de Codex hasta comprobar su
+        // aislamiento.
+        assert_eq!(config["features"]["multi_agent"], false);
+        // El adaptador de Claude Code pasa `options` entero al SDK: exactamente estas claves.
+        assert_eq!(
+            claude_code_isolation_meta(),
+            serde_json::json!({ "claudeCode": { "options": {
+                "settingSources": [],
+                "allowDangerouslySkipPermissions": false,
+                "forwardSubagentText": true
+            } } })
+        );
     }
 
     #[test]

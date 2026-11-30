@@ -1216,6 +1216,42 @@ textarea {
   gap: 8px;
 }
 
+.run-participants {
+  display: grid;
+  gap: 8px;
+}
+
+.run-participants__list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run-participants__item {
+  display: grid;
+  gap: 4px;
+  padding: 8px 12px;
+  border: 2px solid var(--color-border);
+}
+
+.run-participants__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.run-participants__line {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.run-participants__label {
+  font-weight: 600;
+}
+
 .run-start {
   margin-top: 4px;
   padding: 12px;

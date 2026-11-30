@@ -43,6 +43,7 @@ mod guards;
 pub(crate) mod jsonrpc;
 mod node;
 pub(crate) mod normalize;
+mod participants;
 mod permission;
 mod probe;
 mod profile;

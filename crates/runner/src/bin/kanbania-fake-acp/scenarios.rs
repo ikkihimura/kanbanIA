@@ -17,7 +17,8 @@
 //! `no_modes`, `version2`, `auth`, `set_mode_error`, `cancel`, `ignore_cancel`, `refusal`,
 //! `max_tokens`, `cancelled_unasked`, `cancelled_after_cancelled_answer`, `mode_change`, `config_mode_change`, `flood`, `child`,
 //! `slow_init`, `hang_init`, `permission_on_cancel`, `unknown_id`, `other_session`,
-//! `mode_no_session`, `auth_other_error`, `approval`, `approval_withdraw`, `read_app_data`.
+//! `mode_no_session`, `auth_other_error`, `approval`, `approval_withdraw`, `read_app_data`,
+//! `subagents`.
 //!
 //! Variante **tipo Codex** (HU-021): se activa sola si el entorno trae `CODEX_HOME` (lo fija el
 //! supervisor para Codex). Comprueba el entorno de Codex (`CODEX_HOME` carpeta absoluta,
@@ -38,6 +39,13 @@
 //! (`permiso: <optionId>` o `permiso: cancelled`) y, solo si se permitió, crea `nota.txt` en
 //! su carpeta (el efecto de la acción). `approval_withdraw` pide permiso y lo retira en seguida
 //! con `$/cancel_request`; espera el error -32800.
+//!
+//! `subagents` (HU-030) imita a `claude-agent-acp` con dos subagentes en paralelo: el
+//! coordinador lanza dos llamadas `Agent` (`_meta.claudeCode.toolName`), la actividad de cada
+//! subagente llega intercalada con `_meta.claudeCode.parentToolUseId`, uno pide permiso (y el
+//! escenario espera la respuesta, como `approval`) y los dos terminan. También envía una
+//! herramienta con un padre desconocido. `subagents_unattributed` envía el mismo `_meta` sin
+//! permisos, para comprobar que un perfil sin atribución no crea subagentes.
 
 use std::io::{BufRead, Write};
 use std::time::Duration;
@@ -200,7 +208,12 @@ impl Fake {
         let permissions = base
             .as_object_mut()
             .map(|m| (m.remove("default_permissions"), m.remove("permissions")));
-        if config.is_null() || base != expected || config["features"]["remote_plugin"] != false {
+        if config.is_null()
+            || base != expected
+            || config["features"]["remote_plugin"] != false
+            // HU-030: sin subagentes de Codex.
+            || config["features"]["multi_agent"] != false
+        {
             return Err("CODEX_CONFIG".into());
         }
         // Las dos claves juntas o ninguna (ninguna solo al comprobar el adaptador: en
@@ -536,6 +549,22 @@ impl Fake {
             "edit_reject" if self.codex => self.codex_approval(id, "edit"),
             "permissions_turn" if self.codex => self.permissions_turn(id),
             "approval_withdraw" => self.approval_withdraw(id),
+            "subagents" => self.subagents(id),
+            "subagents_unattributed" => {
+                // El mismo `_meta` de Claude Code desde un agente cuyo perfil no lo atribuye.
+                update(
+                    json!({"sessionUpdate":"tool_call","toolCallId":"ag-a","title":"Encargo","kind":"think","status":"pending",
+                    "_meta":{"claudeCode":{"toolName":"Agent"}}}),
+                );
+                update(
+                    json!({"sessionUpdate":"tool_call","toolCallId":"r-a","title":"Read a.txt","kind":"read","status":"completed",
+                    "_meta":{"claudeCode":{"parentToolUseId":"ag-a"}}}),
+                );
+                update(
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"ag-a","status":"completed"}),
+                );
+                end(id, "end_turn")
+            }
             "cancelled_after_cancelled_answer" => self.cancelled_after_cancelled_answer(id),
             "unknown_id" => {
                 send(&json!({"jsonrpc":"2.0","id":4242,"result":{}}));
@@ -727,6 +756,96 @@ impl Fake {
             }
             return end(id, if cancelled { "cancelled" } else { "end_turn" });
         }
+    }
+
+    /// Dos subagentes en paralelo (ver la documentación del módulo).
+    fn subagents(&mut self, id: &Value) -> Option<i32> {
+        let launch = json!({"claudeCode":{"toolName":"Agent","extra":"META-SECRETO"}});
+        let child = |parent: &str| json!({"claudeCode":{"parentToolUseId":parent}});
+        message_chunk("m1", "Reparto el trabajo.");
+        update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"ag-a","title":"Encargo de lectura","kind":"think","status":"pending","_meta":launch}),
+        );
+        update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"ag-b","title":"Encargo de escritura","kind":"think","status":"pending","_meta":launch}),
+        );
+        // Tipo y descripción llegan después, como con el adaptador real.
+        update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"ag-a","status":"in_progress","_meta":launch,
+            "rawInput":{"subagent_type":"lector","description":"Leer a.txt","prompt":"ENTRADA-SECRETA"}}),
+        );
+        update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"ag-b","status":"in_progress","_meta":launch,
+            "rawInput":{"subagent_type":"escritor","description":"Crear nota.txt","prompt":"ENTRADA-SECRETA"}}),
+        );
+        // Actividad intercalada de los dos subagentes y del coordinador.
+        update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"r-a","title":"Read a.txt","kind":"read","status":"in_progress","_meta":child("ag-a"),
+            "rawInput":{"path":"ENTRADA-SECRETA"}}),
+        );
+        update(
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"b1","_meta":child("ag-b"),
+            "content":{"type":"text","text":"Voy a crear la nota.\nSegunda línea."}}),
+        );
+        message_chunk("m2", "Sigo esperando.");
+        update(
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"b1","_meta":child("ag-b"),
+            "content":{"type":"text","text":" (b)"}}),
+        );
+        // Un padre que no es un subagente conocido: se atribuye al coordinador.
+        update(
+            json!({"sessionUpdate":"tool_call","toolCallId":"x1","title":"Herramienta sin subagente","kind":"other","status":"completed","_meta":child("no-existe")}),
+        );
+        send(
+            &json!({"jsonrpc":"2.0","id":"permiso-sub","method":"session/request_permission","params":{
+                "sessionId": SESSION_ID,
+                "toolCall": {
+                    "toolCallId":"w-b","title":"Crear nota.txt","kind":"edit","status":"pending",
+                    "_meta": child("ag-b")
+                },
+                "options": [
+                    {"optionId":"permitir-1","name":"Permitir","kind":"allow_once"},
+                    {"optionId":"rechazar-1","name":"Rechazar","kind":"reject_once"}
+                ]
+            }}),
+        );
+        let mut cancelled = false;
+        let choice = loop {
+            let message = self.recv()?;
+            if message["method"] == "session/cancel" {
+                cancelled = true;
+                continue;
+            }
+            if message["id"] != "permiso-sub" {
+                continue;
+            }
+            let outcome = &message["result"]["outcome"];
+            break if outcome["outcome"] == "cancelled" {
+                "cancelled".to_owned()
+            } else {
+                outcome["optionId"].as_str().unwrap_or("?").to_owned()
+            };
+        };
+        self.note(&format!("permiso: {choice}"));
+        update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"r-a","status":"completed","_meta":child("ag-a")}),
+        );
+        update(
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"a1","_meta":child("ag-a"),
+            "content":{"type":"text","text":"Leí a.txt."}}),
+        );
+        update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"ag-a","status":"completed","_meta":launch}),
+        );
+        update(
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"b2","_meta":child("ag-b"),
+            "content":{"type":"text","text":"No tengo permiso: no creo la nota."}}),
+        );
+        update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"ag-b","status":"failed","_meta":launch}),
+        );
+        message_chunk("m3", "Listo.");
+        end(id, if cancelled { "cancelled" } else { "end_turn" })
     }
 
     /// Variante Codex de `approval` (`kind = execute`: comando con `decline` y `cancel`, este

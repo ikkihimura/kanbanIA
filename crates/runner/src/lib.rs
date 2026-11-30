@@ -7,6 +7,7 @@
 //!   grupo de procesos (Unix) o Job Object (Windows), con entorno limpio, límite de tiempo y
 //!   cancelación del árbol completo;
 //! - [`output`]: salida del proceso en JSONL acotado y rotado, y lectura de la cola para la UI;
+//! - [`roster`]: foto de los participantes de un intento (coordinador y subagentes, HU-030);
 //! - [`worktree`]: crear, inspeccionar y eliminar worktrees con la CLI de Git, sin tocar nunca
 //!   el árbol de trabajo del repositorio original;
 //! - [`guard`]: guardián que termina el árbol de un intento si la app muere de golpe (Unix);
@@ -25,6 +26,7 @@ pub mod output;
 pub mod process;
 mod redact;
 pub mod retention;
+pub mod roster;
 #[cfg(feature = "supervisor")]
 pub mod supervisor;
 pub mod test_process;

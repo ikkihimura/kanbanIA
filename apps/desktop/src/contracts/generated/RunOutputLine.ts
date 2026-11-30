@@ -18,4 +18,9 @@ cut: boolean,
 /**
  * Tipo de una línea `agent`; `null` en los demás orígenes.
  */
-kind: RunOutputKind | null, };
+kind: RunOutputKind | null, 
+/**
+ * Subagente que produjo una línea `agent` (HU-030): su `index` en
+ * [`RunParticipantsView`]. `null` = el coordinador (y toda salida anterior a HU-030).
+ */
+participant: number | null, };

@@ -407,6 +407,50 @@ fn runs_execute_through_the_host_supervisor() {
             .iter()
             .any(|l| l["stream"] == "stdout" && l["text"] == "paso 1 de 3")
     );
+    // HU-030: las líneas llevan el campo del participante (`null` = coordinador) y un intento
+    // sin sesión de agente no tiene participantes.
+    assert!(lines.iter().all(|l| l["participant"].is_null()));
+    let participants = invoke(
+        &app,
+        "get_run_participants",
+        json!({ "projectId": pid, "runId": run_ids[0] }),
+    )
+    .unwrap();
+    assert_eq!(
+        participants,
+        json!({ "participants": [], "overflow": false })
+    );
+    // Con una foto en la carpeta del intento (aquí escrita a mano: el recorrido con un agente
+    // lo prueba `crates/runner/tests/acp.rs`), el comando la sirve saneada; como el intento ya
+    // terminó, nadie figura trabajando aunque la foto lo diga.
+    let run_dir = data.join("runs").join(run_ids[0].as_str().unwrap());
+    std::fs::write(
+        run_dir.join("participants.json"),
+        json!({ "v": 1, "overflow": false, "participants": [
+            { "p": 0, "state": "working", "startedMs": 1,
+              "activity": { "k": "tool", "l": "Read a.txt" } },
+            { "p": 1, "type": "lector", "description": "Leer\na.txt",
+              "state": "waiting_permission", "startedMs": 2 },
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let participants = invoke(
+        &app,
+        "get_run_participants",
+        json!({ "projectId": pid, "runId": run_ids[0] }),
+    )
+    .unwrap();
+    assert_eq!(
+        participants,
+        json!({ "overflow": false, "participants": [
+            { "index": 0, "declaredType": null, "description": null, "state": "finished",
+              "activity": null, "activityKind": null, "startedAtMs": 1, "endedAtMs": null },
+            { "index": 1, "declaredType": "lector", "description": "Leer a.txt",
+              "state": "finished", "activity": null, "activityKind": null, "startedAtMs": 2,
+              "endedAtMs": null },
+        ] })
+    );
     assert!(lines.iter().any(|l| l["stream"] == "stderr"));
     assert!(lines[0]["stream"] == "system");
     assert!(lines[0]["atMs"].is_number());
@@ -504,6 +548,10 @@ fn runs_execute_through_the_host_supervisor() {
             json!({ "projectId": other, "runId": run_ids[0] }),
         ),
         (
+            "get_run_participants",
+            json!({ "projectId": other, "runId": run_ids[0] }),
+        ),
+        (
             "get_worktree_changes",
             json!({ "projectId": other, "runId": run_ids[1] }),
         ),
@@ -525,6 +573,13 @@ fn runs_execute_through_the_host_supervisor() {
     let error = invoke(
         &app,
         "get_run_output",
+        json!({ "projectId": pid, "runId": "../../etc" }),
+    )
+    .unwrap_err();
+    assert_eq!(error["code"], "not_found");
+    let error = invoke(
+        &app,
+        "get_run_participants",
         json!({ "projectId": pid, "runId": "../../etc" }),
     )
     .unwrap_err();

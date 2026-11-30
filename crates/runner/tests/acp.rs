@@ -20,10 +20,11 @@ use kanbania_core::features::relations::{SetStoryAgentInput, set_story_agent};
 use kanbania_core::features::repositories::{LinkRepositoryInput, link_repository};
 use kanbania_core::features::runs::{
     APPROVAL_TTL_MS, AcpAgent, AcpSessionInfo, ApprovalDecision, ApprovalState, CancelRunInput,
-    CreateRunInput, DecideApprovalInput, RunApproval, RunDetail, RunEvent, RunExecutor,
-    RunOutputKind, RunOutputLine, RunOutputStream, RunState, RunSummary, StartRunInput,
-    SupervisorToken, UpdateRunSettingsInput, cancel_run, create_run, decide_approval, get_run,
-    get_run_settings, prompt_digest, start_run, update_run_settings,
+    CreateRunInput, DecideApprovalInput, RunActivityChange, RunActivityKind, RunApproval,
+    RunDetail, RunEvent, RunExecutor, RunOutputKind, RunOutputLine, RunOutputStream,
+    RunParticipantState, RunParticipantsView, RunState, RunSummary, StartRunInput, SupervisorToken,
+    UpdateRunSettingsInput, cancel_run, create_run, decide_approval, get_run, get_run_settings,
+    prompt_digest, start_run, update_run_settings,
 };
 use kanbania_core::features::stories::{CreateStoryInput, Priority, create_story};
 use kanbania_core::features::team::{
@@ -41,7 +42,8 @@ use kanbania_runner::acp::{
 use kanbania_runner::output::{AgentKind, OutputLog, read_tail};
 use kanbania_runner::process::{ProcessSpec, RunningProcess, cancel_pair};
 use kanbania_runner::supervisor::{
-    ApprovalNotice, ApprovalNotifier, Supervisor, SupervisorConfig, read_run_output,
+    ActivitySink, ApprovalNotice, ApprovalNotifier, Supervisor, SupervisorConfig, read_run_output,
+    read_run_participants,
 };
 
 const UI: &str = "ui";
@@ -319,6 +321,16 @@ impl Env {
 
     /// Igual, con el ejecutor indicado.
     async fn queued_as(&self, supervisor: &Supervisor, executor: RunExecutor) -> RunSummary {
+        self.queued_with_note(supervisor, executor, None).await
+    }
+
+    /// Igual, con una nota para el agente en el intento.
+    async fn queued_with_note(
+        &self,
+        supervisor: &Supervisor,
+        executor: RunExecutor,
+        note: Option<String>,
+    ) -> RunSummary {
         let story = create_story(
             &self.store,
             UI,
@@ -350,7 +362,7 @@ impl Env {
                 project_id: self.project.id.clone(),
                 story_id: story.id.clone(),
                 agent_id: None,
-                note: None,
+                note,
             },
         )
         .await
@@ -869,6 +881,277 @@ async fn a_system_notification_only_when_enabled_and_without_details() {
     );
 }
 
+/// HU-030: dos subagentes en paralelo. Cada línea queda atribuida a quien la produjo, la foto
+/// de participantes dice qué hace cada uno ahora (también «esperando permiso») y al terminar
+/// nadie figura trabajando.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_subagents_are_attributed_with_their_current_activity() {
+    let env = Env::new().await;
+    let notices: Arc<std::sync::Mutex<Vec<RunActivityChange>>> = Arc::default();
+    let sink = notices.clone();
+    let mut config = env.config(&["subagents"]);
+    config.activity_sink = Some(ActivitySink(Arc::new(move |change| {
+        sink.lock().unwrap().push(change);
+    })));
+    let supervisor = env.supervisor(config).await;
+    let run = env.queued(&supervisor).await;
+    let pending = env.wait_pending(&run).await;
+    assert_eq!(pending.tool_title, "Crear nota.txt");
+
+    // En vivo: el subagente 2 espera el permiso y el 1 sigue con su herramienta.
+    let participants = |active: bool| -> RunParticipantsView {
+        read_run_participants(&env.data_dir, &run.id, active).unwrap()
+    };
+    let started = Instant::now();
+    let live = loop {
+        let view = participants(true);
+        if view.participants.len() == 3
+            && view.participants[2].state == RunParticipantState::WaitingPermission
+        {
+            break view;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "{view:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!live.overflow);
+    let [coordinator, reader, writer] = live.participants.as_slice() else {
+        panic!("{live:?}")
+    };
+    assert_eq!((coordinator.index, reader.index, writer.index), (0, 1, 2));
+    assert_eq!(coordinator.declared_type, None);
+    assert_eq!(coordinator.state, RunParticipantState::Working);
+    assert_eq!(coordinator.activity.as_deref(), Some("Sigo esperando."));
+    assert_eq!(coordinator.activity_kind, Some(RunActivityKind::Message));
+    assert_eq!(reader.declared_type.as_deref(), Some("lector"));
+    assert_eq!(reader.description.as_deref(), Some("Leer a.txt"));
+    assert_eq!(reader.state, RunParticipantState::Working);
+    assert_eq!(reader.activity.as_deref(), Some("Read a.txt"));
+    assert_eq!(reader.activity_kind, Some(RunActivityKind::Tool));
+    assert_eq!(writer.declared_type.as_deref(), Some("escritor"));
+    assert_eq!(writer.description.as_deref(), Some("Crear nota.txt"));
+    // Solo la primera línea del mensaje en curso.
+    assert_eq!(writer.activity.as_deref(), Some("Voy a crear la nota."));
+    assert_eq!(writer.activity_kind, Some(RunActivityKind::Message));
+    assert!(reader.ended_at_ms.is_none() && writer.ended_at_ms.is_none());
+    // Si el núcleo dice que el intento ya no está en marcha, nadie figura trabajando aunque la
+    // foto se quedara a medias.
+    let stale = participants(false);
+    assert!(
+        stale
+            .participants
+            .iter()
+            .all(|p| p.state == RunParticipantState::Finished && p.activity.is_none()),
+        "{stale:?}"
+    );
+
+    env.decide_pending(&run, ApprovalDecision::Reject).await;
+    supervisor.wake();
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+
+    // Al terminar, la propia foto dice que todos terminaron.
+    let done = participants(true);
+    assert_eq!(done.participants.len(), 3);
+    assert!(
+        done.participants.iter().all(|p| {
+            p.state == RunParticipantState::Finished
+                && p.activity.is_none()
+                && p.ended_at_ms.is_some()
+        }),
+        "{done:?}"
+    );
+    assert_eq!(
+        done.participants[1].declared_type.as_deref(),
+        Some("lector")
+    );
+
+    // Cada línea `agent`, con su participante; los mensajes en paralelo no se mezclan.
+    let lines = env.output(&run);
+    let of = |participant: Option<u32>| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l.stream == RunOutputStream::Agent && l.participant == participant)
+            .map(|l| l.text.clone())
+            .collect()
+    };
+    assert_eq!(
+        of(Some(1)),
+        [
+            "«Read a.txt» · tipo: read · estado: en curso",
+            "«Read a.txt» · tipo: read · estado: completada",
+            "Leí a.txt.",
+        ]
+    );
+    assert_eq!(
+        of(Some(2)),
+        [
+            "Voy a crear la nota.\nSegunda línea. (b)",
+            "Permiso pedido para «Crear nota.txt»: espera la decisión de una persona en la app.",
+            "Permiso para «Crear nota.txt»: rechazado por una persona.",
+            "No tengo permiso: no creo la nota.",
+        ]
+    );
+    let coordinator = of(None);
+    for expected in [
+        "Reparto el trabajo.",
+        "«Encargo de lectura» · tipo: think · estado: pendiente",
+        "«Encargo de lectura» · tipo: think · estado: completada",
+        "«Encargo de escritura» · tipo: think · estado: fallida",
+        "Sigo esperando.",
+        "«Herramienta sin subagente» · tipo: other · estado: completada",
+        "Listo.",
+    ] {
+        assert!(
+            coordinator.contains(&expected.to_owned()),
+            "{coordinator:?}"
+        );
+    }
+    // Las líneas que no son del agente nunca llevan participante.
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.stream == RunOutputStream::Agent || l.participant.is_none())
+    );
+    let unknown = env
+        .texts(&run, RunOutputStream::System)
+        .into_iter()
+        .filter(|l| l.contains("subagente que la app no distingue"))
+        .count();
+    assert_eq!(unknown, 1);
+    assert_nothing_hidden(&env.raw_output(&run));
+
+    // Avisos de actividad: solo de este intento y sin contenido.
+    let notices = notices.lock().unwrap();
+    assert!(notices.len() >= 3, "{}", notices.len());
+    assert!(
+        notices
+            .iter()
+            .all(|n| n.run_id == run.id && n.story_id == run.story_id)
+    );
+}
+
+/// HU-030 con el adaptador **real** de Claude Code, de extremo a extremo por el supervisor
+/// (worktree, sandbox de HU-023, guardián, aprobaciones): la nota del intento pide dos
+/// subagentes en paralelo y se comprueba que la foto de participantes y la salida los
+/// distinguen. Consume la suscripción: solo con `KANBANIA_ACP_REAL=<ruta absoluta del
+/// adaptador>` y autorización del propietario; nunca en CI. Con `KANBANIA_REAL_KEEP=1` conserva
+/// la carpeta (e imprime su directorio de datos) para abrirla con la app
+/// (`KANBANIA_DATA_DIR=<ruta> npm run dev`) y ver el intento terminado.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Claude Code: solo con KANBANIA_ACP_REAL y autorización"]
+async fn real_supervised_run_shows_its_subagents() {
+    let Some(adapter) = std::env::var_os("KANBANIA_ACP_REAL").map(PathBuf::from) else {
+        println!("KANBANIA_ACP_REAL no está definida: no se ejecuta nada.");
+        return;
+    };
+    assert!(adapter.is_absolute());
+    let env = Env::new().await;
+    env.set_adapter(Some(adapter.to_str().unwrap().to_owned()))
+        .await;
+    env.commit_file("a.txt", "El archivo A habla de manzanas.\n");
+    env.commit_file("b.txt", "El archivo B habla de naranjas.\n");
+    let mut config = env.config(&[]);
+    config.acp_limits = AcpLimits::default();
+    let supervisor = env.supervisor(config).await;
+    let note = "Para esta historia, usa la herramienta Agent para lanzar dos subagentes en \
+                paralelo (las dos llamadas en un mismo mensaje): uno lee a.txt y otro lee b.txt, \
+                y cada uno responde con una frase sobre su archivo. Después resume el README y \
+                los dos archivos en dos frases. No edites ni crees archivos y no ejecutes \
+                comandos.";
+    let run = env
+        .queued_with_note(&supervisor, RunExecutor::ClaudeAcp, Some(note.into()))
+        .await;
+
+    // Mientras corre: lo más que se llegó a ver trabajando a la vez.
+    let started = Instant::now();
+    let mut seen_live = 0;
+    let detail = loop {
+        let detail = env.detail(&run).await;
+        if matches!(detail.run.state, RunState::WaitingApproval) {
+            // No debería pedir permisos (solo lectura dentro del worktree); si lo hace, se rechaza.
+            env.decide_pending(&run, ApprovalDecision::Reject).await;
+            supervisor.wake();
+        }
+        let live = read_run_participants(&env.data_dir, &run.id, true).unwrap();
+        let working = live
+            .participants
+            .iter()
+            .filter(|p| p.index > 0 && p.state == RunParticipantState::Working)
+            .count();
+        if working > seen_live {
+            seen_live = working;
+            println!("EN VIVO: {live:?}");
+        }
+        if detail.run.state.is_terminal() {
+            break detail;
+        }
+        assert!(started.elapsed() < Duration::from_secs(300), "sin terminar");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    supervisor.shutdown().await;
+    let done = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    let lines = env.output(&run);
+    let attributed: std::collections::BTreeSet<u32> =
+        lines.iter().filter_map(|l| l.participant).collect();
+    println!(
+        "OBSERVADO: estado {:?}; {} subagentes ({:?}); en vivo a la vez: {seen_live}; líneas \
+         atribuidas a {attributed:?}",
+        detail.run.state,
+        done.participants.len().saturating_sub(1),
+        done.participants
+            .iter()
+            .map(|p| (p.declared_type.clone(), p.description.clone()))
+            .collect::<Vec<_>>(),
+    );
+    for line in &lines {
+        if line.stream == RunOutputStream::Agent {
+            println!("[p={:?} {:?}] {}", line.participant, line.kind, line.text);
+        }
+    }
+    if std::env::var_os("KANBANIA_REAL_KEEP").is_some() {
+        println!("DATOS: {}", env.data_dir.display());
+        let Env { _dir, store, .. } = env;
+        store.close().await;
+        let _ = _dir.keep();
+    }
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert!(done.participants.len() >= 2, "{done:?}");
+    assert!(!attributed.is_empty());
+    assert!(
+        done.participants
+            .iter()
+            .all(|p| p.state == RunParticipantState::Finished)
+    );
+}
+
+/// HU-030: un intento sin sesión de agente no tiene participantes, y un agente sin atribución
+/// de subagentes (Codex) solo tiene al coordinador.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_without_subagents_have_only_the_coordinator() {
+    let env = Env::new().await;
+    let (run, detail) = env.scenario(&["ok"]).await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    let view = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    assert_eq!(view.participants.len(), 1, "{view:?}");
+    assert_eq!(view.participants[0].index, 0);
+    assert_eq!(view.participants[0].state, RunParticipantState::Finished);
+    assert!(env.output(&run).iter().all(|l| l.participant.is_none()));
+    // Un id que no es de un intento no llega al disco; uno sin salida, vacío.
+    assert!(read_run_participants(&env.data_dir, "../otro", false).is_err());
+    let empty = read_run_participants(&env.data_dir, "sin-salida", true).unwrap();
+    assert!(empty.participants.is_empty() && !empty.overflow);
+
+    // Con el perfil de Codex, el mismo `_meta` no crea subagentes.
+    let (run, detail) = env
+        .scenario_as(RunExecutor::CodexAcp, &["subagents_unattributed"])
+        .await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    let view = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    assert_eq!(view.participants.len(), 1, "{view:?}");
+    assert!(env.output(&run).iter().all(|l| l.participant.is_none()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnect_mid_turn_fails() {
     let env = Env::new().await;
@@ -1045,10 +1328,19 @@ async fn flood_output_is_bounded() {
     let view = read_run_output(&env.data_dir, &run.id).unwrap();
     assert!(view.lines.len() <= 500);
     assert!(view.earlier_dropped, "la rotación debió descartar salida");
-    let files = std::fs::read_dir(env.data_dir.join("runs").join(&run.id))
+    // Como mucho 4 archivos de salida; junto a ellos solo la foto de participantes (HU-030).
+    let names: Vec<String> = std::fs::read_dir(env.data_dir.join("runs").join(&run.id))
         .unwrap()
-        .count();
-    assert!(files <= 4, "{files} archivos");
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let files = names.iter().filter(|n| n.starts_with("output-")).count();
+    assert!(files <= 4, "{names:?}");
+    assert!(
+        names
+            .iter()
+            .all(|n| n.starts_with("output-") || n == "participants.json"),
+        "{names:?}"
+    );
     for line in view.lines {
         assert!(line.text.len() <= 4096);
     }

@@ -4,7 +4,7 @@ import { getRunOutput } from "../../shared/ipc/commands";
 import { useRefreshSignal } from "../../shared/ipc/useAgentChanges";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import type { RunOutputLine } from "../../contracts/generated/RunOutputLine";
-import { OUTPUT_KIND_LABEL, STREAM_LABEL } from "./runFormat";
+import { OUTPUT_KIND_LABEL, STREAM_LABEL, participantName } from "./runFormat";
 
 /** Mientras el proceso corre, la salida se vuelve a leer con esta pausa. */
 export const OUTPUT_POLL_MS = 3000;
@@ -160,12 +160,18 @@ function OutputBody({ output }: { output: RunOutputView }) {
   );
 }
 
-/** Origen en texto; en las líneas del agente, también el tipo («agente (reportado) · plan»). */
+/**
+ * Origen en texto; en las líneas del agente, también el subagente que la produjo (HU-030; sin
+ * él, es del coordinador) y el tipo: «agente (reportado) · subagente 2 · plan».
+ */
 function lineOrigin(line: RunOutputLine): string {
   const origin = STREAM_LABEL[line.stream];
-  return line.stream === "agent" && line.kind !== null
-    ? `${origin} · ${OUTPUT_KIND_LABEL[line.kind]}`
-    : origin;
+  if (line.stream !== "agent" || line.kind === null) return origin;
+  const who =
+    line.participant === null
+      ? ""
+      : ` · ${participantName(line.participant, null).toLowerCase()}`;
+  return `${origin}${who} · ${OUTPUT_KIND_LABEL[line.kind]}`;
 }
 
 function lineClass(line: RunOutputLine): string {

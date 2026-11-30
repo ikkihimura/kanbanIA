@@ -13,10 +13,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kanbania_core::features::runs::{InterruptCause, RunChange, SupervisorToken};
+use kanbania_core::features::runs::{
+    InterruptCause, RunActivityChange, RunChange, SupervisorToken,
+};
 use kanbania_runner::supervisor::{
-    ApprovalNotice, ApprovalNotifier, ChangeSink, Supervisor, SupervisorConfig, SupervisorWaker,
-    recover_previous_session,
+    ActivitySink, ApprovalNotice, ApprovalNotifier, ChangeSink, Supervisor, SupervisorConfig,
+    SupervisorWaker, recover_previous_session,
 };
 use tauri::async_runtime::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -26,6 +28,10 @@ use crate::storage::StorageSlot;
 /// Evento hacia la ventana principal tras un cambio del supervisor (carga: `RunChange`). La UI
 /// recarga; el núcleo sigue siendo la autoridad.
 pub const RUN_CHANGE_EVENT: &str = "run-change";
+
+/// Evento hacia la ventana principal cuando cambia la actividad de los participantes de un
+/// intento (HU-030; carga: `RunActivityChange`, sin la actividad). La UI vuelve a leer.
+pub const RUN_ACTIVITY_EVENT: &str = "run-activity";
 
 /// Ejecutable del proceso de prueba. Por defecto, la propia app (`current_exe`); las pruebas del
 /// host lo sustituyen registrando este estado antes de arrancar. `None` simula que no se pudo
@@ -89,6 +95,12 @@ impl RunSupervisorSlot {
         };
         let mut config = SupervisorConfig::new(slot.data_dir().to_path_buf(), program);
         config.approval_notifier = Some(approval_notifier(handle));
+        let emitter = handle.clone();
+        config.activity_sink = Some(ActivitySink(Arc::new(move |change: RunActivityChange| {
+            // Lo llama el hilo que escribe la salida: emitir no bloquea. Si la ventana no
+            // está, no pasa nada (la UI también relee por intervalo).
+            let _ = emitter.emit_to("main", RUN_ACTIVITY_EVENT, change);
+        })));
         match Supervisor::start(store, token, config, sink).await {
             Ok(supervisor) => {
                 if let Ok(mut waker) = self.waker.lock() {

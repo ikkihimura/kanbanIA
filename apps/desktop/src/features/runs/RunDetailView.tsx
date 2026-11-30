@@ -14,6 +14,7 @@ import { PRIORITY_LABEL } from "../stories/priorities";
 import { CAPABILITY_LABEL } from "../team/TeamView";
 import { ApprovalsSection } from "./ApprovalsSection";
 import { RunOutputPanel } from "./RunOutputPanel";
+import { RunParticipantsPanel } from "./RunParticipantsPanel";
 import {
   ACP_AGENT_NAME,
   NOT_AVAILABLE,
@@ -357,12 +358,22 @@ function DetailBody({
         </section>
       ) : (
         run.state !== "queued" && (
-          <RunOutputPanel
-            projectId={projectId}
-            runId={run.id}
-            live={live}
-            refreshSignal={refreshSignal}
-          />
+          <>
+            {acp && (
+              <RunParticipantsPanel
+                projectId={projectId}
+                runId={run.id}
+                live={live}
+                refreshSignal={refreshSignal}
+              />
+            )}
+            <RunOutputPanel
+              projectId={projectId}
+              runId={run.id}
+              live={live}
+              refreshSignal={refreshSignal}
+            />
+          </>
         )
       )}
 

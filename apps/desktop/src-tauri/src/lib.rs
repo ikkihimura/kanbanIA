@@ -13,7 +13,8 @@ use std::path::PathBuf;
 
 pub use exit_guard::{CONFIRM_CLOSE_EVENT, ExitGuard};
 pub use run_supervisor::{
-    RUN_CHANGE_EVENT, RunSupervisorSlot, TestProcessProgram, start_run_supervisor,
+    RUN_ACTIVITY_EVENT, RUN_CHANGE_EVENT, RunSupervisorSlot, TestProcessProgram,
+    start_run_supervisor,
 };
 pub use service::{ServiceSlot, start_local_service};
 pub use storage::StorageSlot;
@@ -95,6 +96,7 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             commands::runs::get_run,
             commands::runs::start_run,
             commands::runs::get_run_output,
+            commands::runs::get_run_participants,
             commands::runs::get_worktree_changes,
             commands::runs::remove_run_worktree,
             commands::retention::get_retention_plan,

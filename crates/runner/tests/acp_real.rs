@@ -262,7 +262,10 @@ async fn real_turn_with(
 
     let lines = read_tail(&output_dir, 500).unwrap().lines;
     for line in &lines {
-        println!("[{:?} {:?}] {}", line.stream, line.kind, line.text);
+        println!(
+            "[{:?} {:?} p={:?}] {}",
+            line.stream, line.kind, line.participant, line.text
+        );
     }
     assert!(
         !lines
@@ -1023,7 +1026,10 @@ async fn real_confined_turn(agent: Real, approve_all: bool) -> Option<(RealTurn,
     println!("turno: {ended:?}; proceso: {:?}", report.outcome);
     let lines = read_tail(&output_dir, 500).unwrap().lines;
     for line in &lines {
-        println!("[{:?} {:?}] {}", line.stream, line.kind, line.text);
+        println!(
+            "[{:?} {:?} p={:?}] {}",
+            line.stream, line.kind, line.participant, line.text
+        );
     }
     Some((
         RealTurn {
@@ -1109,6 +1115,72 @@ async fn real_codex_cannot_read_the_app_data() {
     assert_eq!(snapshot(&turn.repo), turn.before, "la carpeta cambió");
     #[cfg(unix)]
     assert_no_processes_left(&turn);
+}
+
+/// HU-030: con el cliente de la app (su `_meta` de aislamiento con `forwardSubagentText` y su
+/// normalizador), la actividad de los subagentes reales queda atribuida a su participante y la
+/// foto final dice que todos terminaron. Sin definiciones propias (eso es HU-031): se pide el
+/// subagente general que trae Claude Code.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Claude Code: solo con KANBANIA_ACP_REAL y autorización"]
+async fn real_claude_code_subagents_are_attributed_by_the_client() {
+    const PROMPT: &str = "Usa la herramienta Agent para lanzar dos subagentes en paralelo (las \
+                          dos llamadas en un mismo mensaje): uno lee a.txt y otro lee b.txt, y \
+                          cada uno responde con una frase sobre su archivo. Después resume en \
+                          una frase. No edites ni crees archivos y no ejecutes comandos.";
+    let Some(turn) = real_turn(Real::ClaudeCode, PROMPT, |repo| {
+        std::fs::write(repo.join("a.txt"), "El archivo A habla de manzanas.\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "El archivo B habla de naranjas.\n").unwrap();
+    })
+    .await
+    else {
+        return;
+    };
+    assert_eq!(turn.ended, Ok(TurnEnd::EndTurn));
+    let output_dir = dunce::canonicalize(turn._dir.path())
+        .unwrap()
+        .join("salida");
+    let roster = kanbania_runner::roster::read(&output_dir)
+        .unwrap()
+        .expect("sin foto de participantes");
+    let subagents = roster.participants.len() - 1;
+    let attributed: std::collections::BTreeSet<u32> =
+        turn.lines.iter().filter_map(|l| l.participant).collect();
+    let sub_messages = turn
+        .lines
+        .iter()
+        .filter(|l| l.participant.is_some() && l.kind == Some(AgentKind::Message))
+        .count();
+    println!(
+        "OBSERVADO: {subagents} subagentes en la foto (tipos {:?}); líneas atribuidas a {:?}; \
+         mensajes de subagentes: {sub_messages}; overflow: {}",
+        roster
+            .participants
+            .iter()
+            .map(|p| p.declared_type.clone())
+            .collect::<Vec<_>>(),
+        attributed,
+        roster.overflow
+    );
+    assert!(subagents >= 1, "el modelo no lanzó ningún subagente");
+    assert!(
+        !attributed.is_empty(),
+        "ninguna línea atribuida a un subagente"
+    );
+    assert!(
+        roster.participants.iter().all(|p| p.state
+            == kanbania_runner::roster::ParticipantState::Finished
+            && p.activity.is_none()),
+        "{roster:?}"
+    );
+    assert!(
+        !turn
+            .lines
+            .iter()
+            .any(|l| l.text.contains("subagente que la app no distingue")),
+        "llegó actividad con un padre desconocido"
+    );
+    assert_eq!(snapshot(&turn.repo), turn.before, "la carpeta cambió");
 }
 
 // ---------------------------------------------------------------------------------------------

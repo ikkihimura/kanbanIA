@@ -41,6 +41,8 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   listAgents: vi.fn(),
   startRun: vi.fn(),
   getRunOutput: vi.fn(),
+  getRunParticipants: vi.fn(),
+  onRunActivity: vi.fn(),
   getWorktreeChanges: vi.fn(),
   removeRunWorktree: vi.fn(),
   getRunSettings: vi.fn(),
@@ -245,6 +247,11 @@ beforeEach(() => {
   mocked.getStoryRelations.mockResolvedValue(relations);
   mocked.listAgents.mockResolvedValue([]);
   mocked.getRun.mockResolvedValue(detail());
+  mocked.getRunParticipants.mockResolvedValue({
+    participants: [],
+    overflow: false,
+  });
+  mocked.onRunActivity.mockResolvedValue(() => undefined);
   mocked.getRunOutput.mockResolvedValue({
     lines: [],
     skippedCorrupt: 0,
@@ -1112,6 +1119,7 @@ describe("Salida del proceso", () => {
         text: "Proceso iniciado",
         cut: false,
         kind: null,
+        participant: null,
       },
       {
         atMs: 2,
@@ -1119,6 +1127,7 @@ describe("Salida del proceso", () => {
         text: '<script>alert("x")</script>',
         cut: false,
         kind: null,
+        participant: null,
       },
       {
         atMs: 3,
@@ -1126,6 +1135,7 @@ describe("Salida del proceso", () => {
         text: "**negrita** y [enlace](http://x)",
         cut: true,
         kind: null,
+        participant: null,
       },
     ],
     skippedCorrupt: 2,
@@ -1190,6 +1200,7 @@ describe("Salida del proceso", () => {
         text: `línea ${String(i)}`,
         cut: false,
         kind: null,
+        participant: null,
       })),
       skippedCorrupt: 0,
       earlierDropped: false,
@@ -1851,6 +1862,7 @@ describe("Salida con líneas del agente", () => {
       text,
       cut: false,
       kind,
+      participant: null,
     });
     mocked.getRunOutput.mockResolvedValue({
       lines: [
@@ -1875,6 +1887,7 @@ describe("Salida con líneas del agente", () => {
           text: "[session/create] ok",
           cut: false,
           kind: null,
+          participant: null,
         },
       ],
       skippedCorrupt: 0,

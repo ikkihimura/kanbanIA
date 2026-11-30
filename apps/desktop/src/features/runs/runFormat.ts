@@ -4,8 +4,10 @@ import type { ApprovalState } from "../../contracts/generated/ApprovalState";
 import type { RunApproval } from "../../contracts/generated/RunApproval";
 import type { RunEvent } from "../../contracts/generated/RunEvent";
 import type { RunExecutor } from "../../contracts/generated/RunExecutor";
+import type { RunActivityKind } from "../../contracts/generated/RunActivityKind";
 import type { RunOutputKind } from "../../contracts/generated/RunOutputKind";
 import type { RunOutputStream } from "../../contracts/generated/RunOutputStream";
+import type { RunParticipantState } from "../../contracts/generated/RunParticipantState";
 import type { RunState } from "../../contracts/generated/RunState";
 import type { RunSummary } from "../../contracts/generated/RunSummary";
 import type { RunUsage } from "../../contracts/generated/RunUsage";
@@ -136,6 +138,33 @@ export const STREAM_LABEL: Record<RunOutputStream, string> = {
   system: "app",
   agent: "agente (reportado)",
 };
+
+/** Estado de un participante de un intento (HU-030), siempre como texto. */
+export const PARTICIPANT_STATE_LABEL: Record<RunParticipantState, string> = {
+  working: "Trabajando",
+  waiting_permission: "Esperando permiso",
+  finished: "Terminado",
+};
+
+/** De dónde sale la línea de actividad de un participante. */
+export const ACTIVITY_KIND_LABEL: Record<RunActivityKind, string> = {
+  tool: "herramienta",
+  message: "mensaje",
+  thought: "pensamiento",
+};
+
+/**
+ * Nombre de un participante: «Coordinador» o «Subagente N» con el tipo que declara entre
+ * comillas (dato del agente, texto plano).
+ */
+export function participantName(
+  index: number,
+  declaredType: string | null,
+): string {
+  if (index === 0) return "Coordinador";
+  const name = `Subagente ${String(index)}`;
+  return declaredType === null ? name : `${name} «${declaredType}»`;
+}
 
 /** Tipo de una línea `agent` (lo que reporta el agente por ACP). */
 export const OUTPUT_KIND_LABEL: Record<RunOutputKind, string> = {

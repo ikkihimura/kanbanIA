@@ -25,6 +25,8 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   removeOrphanWorktree: vi.fn(),
   getRun: vi.fn(),
   getRunOutput: vi.fn(),
+  getRunParticipants: vi.fn(),
+  onRunActivity: vi.fn(),
   getRunSettings: vi.fn(),
   updateRunSettings: vi.fn(),
   checkAcpAdapter: vi.fn(),
@@ -840,6 +842,11 @@ describe("Detalle del intento tras limpiar", () => {
 
   it("sin limpiar, la salida se lee como siempre y la rama se conserva", async () => {
     mocked.getRun.mockResolvedValue(detail());
+    mocked.getRunParticipants.mockResolvedValue({
+      participants: [],
+      overflow: false,
+    });
+    mocked.onRunActivity.mockResolvedValue(() => undefined);
     mocked.getRunOutput.mockResolvedValue({
       lines: [],
       skippedCorrupt: 0,

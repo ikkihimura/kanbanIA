@@ -37,9 +37,10 @@ use std::time::Duration;
 use kanbania_core::error::CoreError;
 use kanbania_core::features::runs::{
     self, AcpAgent, AcpSessionInfo, ApprovalAsk, ApprovalDecision, ApprovalResolution, Dispatch,
-    DispatchExecutor, DispatchOutcome, InterruptCause, RUN_OUTPUT_DIR, RunChange, RunFailure,
-    RunOutcome, RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView, RunSummary,
-    SupervisorToken, TestScenario, WORKTREES_DIR,
+    DispatchExecutor, DispatchOutcome, InterruptCause, RUN_OUTPUT_DIR, RunActivityChange,
+    RunActivityKind, RunChange, RunFailure, RunOutcome, RunOutputKind, RunOutputLine,
+    RunOutputStream, RunOutputView, RunParticipant, RunParticipantState, RunParticipantsView,
+    RunSummary, SupervisorToken, TestScenario, WORKTREES_DIR,
 };
 use kanbania_core::platform::storage::Store;
 use tokio::sync::{Notify, watch};
@@ -54,11 +55,12 @@ use crate::acp::{
     ensure_codex_home, has_repository_config, missing_node, node_path_env, permission_bridge,
 };
 use crate::guard::{EXIT_GUARD_ERROR, EXIT_NOT_EXECUTABLE, GuardLauncher};
-use crate::output::{AgentKind, MAX_TAIL_LINES, OutputLog, Stream, read_tail};
+use crate::output::{AgentKind, MAX_TAIL_LINES, OutputLog, ParticipantsHook, Stream, read_tail};
 use crate::process::{
     CancelHandle, CancelToken, DEFAULT_GRACE, OutputSink, ProcessOutcome, ProcessSpec,
     RunningProcess, SpawnErrorKind, cancel_pair,
 };
+use crate::roster::{self, ActivityKind, ParticipantState};
 use crate::test_process::RESERVED_FLAG;
 use crate::worktree::{
     CreateWorktree, DEFAULT_GIT_TIMEOUT, GitConfig, WorktreeError, WorktreeErrorKind,
@@ -86,6 +88,17 @@ pub struct ApprovalNotifier(pub Arc<dyn Fn(ApprovalNotice) + Send + Sync>);
 impl std::fmt::Debug for ApprovalNotifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ApprovalNotifier")
+    }
+}
+
+/// Aviso de que cambió la actividad de los participantes de un intento (HU-030; el host emite
+/// `run-activity`). Lo llama el hilo que escribe la salida: debe ser breve y no bloquear.
+#[derive(Clone)]
+pub struct ActivitySink(pub Arc<dyn Fn(RunActivityChange) + Send + Sync>);
+
+impl std::fmt::Debug for ActivitySink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ActivitySink")
     }
 }
 
@@ -128,6 +141,8 @@ pub struct SupervisorConfig {
     pub acp_limits: AcpLimits,
     /// Notificación del sistema al pedir permiso (el host la pone; las pruebas, una propia).
     pub approval_notifier: Option<ApprovalNotifier>,
+    /// Aviso de actividad de los participantes (el host lo pone; sin él no se avisa).
+    pub activity_sink: Option<ActivitySink>,
 }
 
 impl SupervisorConfig {
@@ -146,6 +161,7 @@ impl SupervisorConfig {
             acp_args: Vec::new(),
             acp_limits: AcpLimits::default(),
             approval_notifier: None,
+            activity_sink: None,
         }
     }
 }
@@ -217,10 +233,61 @@ pub fn read_run_output(data_dir: &Path, run_id: &str) -> std::io::Result<RunOutp
                     AgentKind::Usage => RunOutputKind::Usage,
                     AgentKind::Permission => RunOutputKind::Permission,
                 }),
+                // Solo índices que la foto de participantes puede tener (el archivo es dato).
+                participant: line
+                    .participant
+                    .filter(|index| (1..=roster::MAX_SUBAGENTS).contains(&(*index as usize))),
             })
             .collect(),
         skipped_corrupt: tail.skipped_corrupt,
         earlier_dropped: tail.earlier_dropped,
+    })
+}
+
+/// Participantes de un intento (HU-030) en el formato del contrato, leídos de la foto que
+/// guarda el cliente ACP junto a la salida. `active` = el intento sigue en marcha según el
+/// núcleo: si no, nadie trabaja ya (la foto pudo quedar a medias si la app se cerró de golpe)
+/// y todos figuran como terminados y sin actividad.
+pub fn read_run_participants(
+    data_dir: &Path,
+    run_id: &str,
+    active: bool,
+) -> std::io::Result<RunParticipantsView> {
+    let dir = run_output_dir(data_dir, run_id)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "id no válido"))?;
+    let Some(found) = roster::read(&dir)? else {
+        return Ok(RunParticipantsView::default());
+    };
+    Ok(RunParticipantsView {
+        participants: found
+            .participants
+            .into_iter()
+            .map(|p| {
+                let finished = !active || p.state == ParticipantState::Finished;
+                let activity = p.activity.filter(|_| !finished);
+                RunParticipant {
+                    index: p.index,
+                    declared_type: p.declared_type,
+                    description: p.description,
+                    state: if finished {
+                        RunParticipantState::Finished
+                    } else if p.state == ParticipantState::WaitingPermission {
+                        RunParticipantState::WaitingPermission
+                    } else {
+                        RunParticipantState::Working
+                    },
+                    activity_kind: activity.as_ref().map(|a| match a.kind {
+                        ActivityKind::Tool => RunActivityKind::Tool,
+                        ActivityKind::Message => RunActivityKind::Message,
+                        ActivityKind::Thought => RunActivityKind::Thought,
+                    }),
+                    activity: activity.map(|a| a.line),
+                    started_at_ms: p.started_ms,
+                    ended_at_ms: p.ended_ms,
+                }
+            })
+            .collect(),
+        overflow: found.overflow,
     })
 }
 
@@ -977,6 +1044,13 @@ async fn run_acp(
         guard: shared.config.guard.clone(),
     };
     let _ = log.flush();
+    if let Some(sink) = shared.config.activity_sink.clone() {
+        let change = RunActivityChange {
+            run_id: dispatch.run_id.clone(),
+            story_id: dispatch.story_id.clone(),
+        };
+        log.on_participants(ParticipantsHook(Arc::new(move || (sink.0)(change.clone()))));
+    }
     let (process, io) = match RunningProcess::spawn_protocol(spec, log) {
         Ok(started) => started,
         Err(failure) => {
