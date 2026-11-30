@@ -9,7 +9,9 @@
 //! borrado se cuenta en [`OutputStats`]).
 //!
 //! El texto del proceso es dato no confiable: se guarda tal cual (como texto JSON escapado) y
-//! la UI debe mostrarlo como texto plano, nunca como Markdown ni HTML.
+//! la UI debe mostrarlo como texto plano, nunca como HTML. La única excepción son los mensajes
+//! del agente en su conversación (HU-033), que pasan por el Markdown seguro de la app
+//! (`MarkdownPreview`: sin HTML, sin enlaces navegables ni imágenes).
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -365,6 +367,109 @@ pub fn read_tail(dir: &Path, max_lines: usize) -> io::Result<OutputTail> {
     Ok(tail)
 }
 
+/// Líneas que devuelve como mucho una página de [`read_conversation`].
+pub const MAX_CONVERSATION_PAGE: usize = 200;
+
+/// Posición de una línea en la salida guardada: archivo (`output-<n>.jsonl`) y línea dentro de
+/// él (desde 0, contando también las ilegibles). Estable: los archivos solo crecen por el final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OutputPosition {
+    pub file: u64,
+    pub line: u64,
+}
+
+/// Una línea de la conversación de un participante, con su posición.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationEntry {
+    pub position: OutputPosition,
+    pub line: OutputLine,
+}
+
+/// Página de la conversación de un participante, de la más vieja a la más nueva.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConversationPage {
+    pub entries: Vec<ConversationEntry>,
+    /// Hay líneas anteriores de este participante: se piden con `before` = la posición de la
+    /// primera entrada de esta página.
+    pub has_older: bool,
+    /// La rotación ya borró salida anterior a la que se conserva.
+    pub earlier_dropped: bool,
+    /// Líneas ilegibles encontradas al recorrer.
+    pub skipped_corrupt: u64,
+}
+
+/// Conversación de un participante (HU-033): sus líneas `agent` de mensaje, pensamiento,
+/// herramienta, plan y permiso (no las de uso), tomadas de la salida guardada. `participant`
+/// 0 = coordinador (líneas sin `p`). Devuelve como mucho `limit` (≤
+/// [`MAX_CONVERSATION_PAGE`]) líneas anteriores a `before` (o las últimas, sin `before`). Una
+/// carpeta que no existe es una conversación vacía. Recorre como mucho los archivos que se
+/// conservan (≈ 4 MiB).
+pub fn read_conversation(
+    dir: &Path,
+    participant: u32,
+    before: Option<OutputPosition>,
+    limit: usize,
+) -> io::Result<ConversationPage> {
+    let limit = limit.clamp(1, MAX_CONVERSATION_PAGE);
+    let mut files = match list_files(dir) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ConversationPage::default());
+        }
+        Err(error) => return Err(error),
+    };
+    files.sort_unstable_by_key(|file| std::cmp::Reverse(file.0));
+    let mut page = ConversationPage {
+        earlier_dropped: files.last().is_some_and(|(index, _)| *index > 1),
+        ..ConversationPage::default()
+    };
+    let mut reversed = Vec::new();
+    'files: for (file, path) in files {
+        if before.is_some_and(|b| file > b.file) {
+            continue;
+        }
+        let Some(raw_lines) = read_file_lines(&path)? else {
+            continue;
+        };
+        for (index, raw) in raw_lines.iter().enumerate().rev() {
+            let position = OutputPosition {
+                file,
+                line: index as u64,
+            };
+            if before.is_some_and(|b| position >= b) {
+                continue;
+            }
+            let Ok(line) = serde_json::from_slice::<OutputLine>(raw) else {
+                page.skipped_corrupt += 1;
+                continue;
+            };
+            let shown = line.stream == Stream::Agent
+                && line.participant.unwrap_or(0) == participant
+                && matches!(
+                    line.kind,
+                    Some(
+                        AgentKind::Message
+                            | AgentKind::Thought
+                            | AgentKind::Tool
+                            | AgentKind::Plan
+                            | AgentKind::Permission
+                    )
+                );
+            if !shown {
+                continue;
+            }
+            if reversed.len() == limit {
+                page.has_older = true;
+                break 'files;
+            }
+            reversed.push(ConversationEntry { position, line });
+        }
+    }
+    reversed.reverse();
+    page.entries = reversed;
+    Ok(page)
+}
+
 /// Líneas en bruto de un archivo normal (sin seguir enlaces); `None` si no es un archivo
 /// normal. Si es mayor que [`MAX_TAIL_READ`], solo se lee el final (sin la primera línea,
 /// incompleta).
@@ -538,6 +643,89 @@ mod tests {
         assert_eq!(tail.lines[1].kind, None);
         assert_eq!(tail.lines[2].stream, Stream::System);
         assert_eq!(tail.lines[2].kind, None);
+    }
+
+    #[test]
+    fn conversation_is_per_participant_and_paginated_backwards() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_conversation(&dir.path().join("no-existe"), 0, None, 10).unwrap(),
+            ConversationPage::default()
+        );
+        let mut log = OutputLog::create(dir.path()).unwrap();
+        log.write_system("arranque");
+        for n in 0..5 {
+            log.write_agent(AgentKind::Message, &format!("coord {n}"));
+            log.write_record(
+                Stream::Agent,
+                Some(AgentKind::Tool),
+                Some(2),
+                format!("sub {n}").as_bytes(),
+                0,
+            );
+            log.write_agent(AgentKind::Usage, "uso");
+            log.write_line(Stream::Stderr, b"ruido", 0);
+        }
+        log.finish();
+        // Una línea ilegible al final no rompe nada.
+        let mut raw = std::fs::read(dir.path().join("output-1.jsonl")).unwrap();
+        raw.extend_from_slice(b"{a medias");
+        std::fs::write(dir.path().join("output-1.jsonl"), raw).unwrap();
+
+        let texts = |page: &ConversationPage| -> Vec<String> {
+            page.entries.iter().map(|e| e.line.text.clone()).collect()
+        };
+        // Coordinador: solo sus mensajes (ni uso, ni stderr, ni la app, ni el subagente).
+        let last = read_conversation(dir.path(), 0, None, 2).unwrap();
+        assert_eq!(texts(&last), ["coord 3", "coord 4"]);
+        assert!(last.has_older && !last.earlier_dropped);
+        assert_eq!(last.skipped_corrupt, 1);
+        let older = read_conversation(dir.path(), 0, Some(last.entries[0].position), 2).unwrap();
+        assert_eq!(texts(&older), ["coord 1", "coord 2"]);
+        assert!(older.has_older);
+        let first = read_conversation(dir.path(), 0, Some(older.entries[0].position), 2).unwrap();
+        assert_eq!(texts(&first), ["coord 0"]);
+        assert!(!first.has_older);
+        // Subagente 2, todo de una vez; otro participante, nada.
+        let sub = read_conversation(dir.path(), 2, None, 1000).unwrap();
+        assert_eq!(texts(&sub), ["sub 0", "sub 1", "sub 2", "sub 3", "sub 4"]);
+        assert!(!sub.has_older);
+        assert!(
+            read_conversation(dir.path(), 3, None, 10)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        // Las posiciones son estables y crecientes.
+        assert!(
+            sub.entries
+                .windows(2)
+                .all(|w| w[0].position < w[1].position)
+        );
+    }
+
+    #[test]
+    fn conversation_spans_rotated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = OutputLog::create(dir.path()).unwrap();
+        log.write_agent(AgentKind::Message, "primero");
+        log.finish();
+        // Reabrir empieza otro archivo: la conversación sigue en orden a través de los dos.
+        let mut log = OutputLog::create(dir.path()).unwrap();
+        log.write_agent(AgentKind::Message, "segundo");
+        log.write_agent(AgentKind::Message, "tercero");
+        log.finish();
+        let last = read_conversation(dir.path(), 0, None, 2).unwrap();
+        assert_eq!(last.entries[0].line.text, "segundo");
+        assert_eq!(
+            last.entries[0].position,
+            OutputPosition { file: 2, line: 0 }
+        );
+        assert!(last.has_older);
+        let older = read_conversation(dir.path(), 0, Some(last.entries[0].position), 2).unwrap();
+        assert_eq!(older.entries.len(), 1);
+        assert_eq!(older.entries[0].line.text, "primero");
+        assert!(!older.has_older);
     }
 
     #[test]

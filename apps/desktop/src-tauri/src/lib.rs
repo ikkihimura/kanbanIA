@@ -97,6 +97,7 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             commands::runs::start_run,
             commands::runs::get_run_output,
             commands::runs::get_run_participants,
+            commands::runs::get_run_conversation,
             commands::runs::get_worktree_changes,
             commands::runs::remove_run_worktree,
             commands::retention::get_retention_plan,

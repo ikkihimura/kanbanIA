@@ -30,6 +30,8 @@ export function StoryView({ projectId, storyId, onBack, onOpenStory }: Props) {
   // Cada vuelta a la mesa la relee: en «Historia» se preparan, inician y cancelan intentos.
   const [tableEpoch, setTableEpoch] = useState(0);
   const unsaved = useUnsavedScope();
+  // Conversación de un personaje abierta (diálogo modal de la mesa): el resto queda inerte.
+  const [conversationOpen, setConversationOpen] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState<Element | null | false>(
     false,
   );
@@ -50,77 +52,80 @@ export function StoryView({ projectId, storyId, onBack, onOpenStory }: Props) {
 
   return (
     <div className="story-view">
-      <Tabs<StoryTab>
-        label="Vistas de la historia"
-        idPrefix="story-view"
-        selected={tab}
-        onSelect={(next) => {
-          if (next === tab) return;
-          setTab(next);
-          if (next === "table") {
-            setTableEpoch((n) => n + 1);
-            reloadStory(load, { keepData: true });
-          }
-        }}
-        keepMounted
-        tabs={[
-          {
-            key: "table",
-            label: "Mesa",
-            content: (
-              <main className="view">
-                <nav aria-label="Navegación">
-                  <button
-                    type="button"
-                    className="link-button"
-                    onClick={() => {
-                      if (unsaved.dirty)
-                        setConfirmLeave(document.activeElement);
-                      else onBack();
-                    }}
-                  >
-                    ← Proyecto
-                  </button>
-                </nav>
-                <header className="view__header">
-                  <h1 className="view__title" ref={titleRef} tabIndex={-1}>
-                    {story.state.status === "ready" ? (
-                      <>
-                        <span className="story-number">
-                          #{story.state.data.number}
-                        </span>{" "}
-                        {story.state.data.title}
-                      </>
-                    ) : (
-                      "Historia"
-                    )}
-                  </h1>
-                </header>
-                <StoryTable
-                  projectId={projectId}
-                  storyId={storyId}
-                  visible={tab === "table"}
-                  refreshSignal={tableEpoch}
-                />
-              </main>
-            ),
-          },
-          {
-            key: "story",
-            label: "Historia",
-            content: (
-              <UnsavedScopeProvider value={unsaved.api}>
-                <StoryEditor
-                  projectId={projectId}
-                  storyId={storyId}
-                  onBack={onBack}
-                  onOpenStory={onOpenStory}
-                />
-              </UnsavedScopeProvider>
-            ),
-          },
-        ]}
-      />
+      <div className="story-view__content" inert={conversationOpen}>
+        <Tabs<StoryTab>
+          label="Vistas de la historia"
+          idPrefix="story-view"
+          selected={tab}
+          onSelect={(next) => {
+            if (next === tab) return;
+            setTab(next);
+            if (next === "table") {
+              setTableEpoch((n) => n + 1);
+              reloadStory(load, { keepData: true });
+            }
+          }}
+          keepMounted
+          tabs={[
+            {
+              key: "table",
+              label: "Mesa",
+              content: (
+                <main className="view">
+                  <nav aria-label="Navegación">
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => {
+                        if (unsaved.dirty)
+                          setConfirmLeave(document.activeElement);
+                        else onBack();
+                      }}
+                    >
+                      ← Proyecto
+                    </button>
+                  </nav>
+                  <header className="view__header">
+                    <h1 className="view__title" ref={titleRef} tabIndex={-1}>
+                      {story.state.status === "ready" ? (
+                        <>
+                          <span className="story-number">
+                            #{story.state.data.number}
+                          </span>{" "}
+                          {story.state.data.title}
+                        </>
+                      ) : (
+                        "Historia"
+                      )}
+                    </h1>
+                  </header>
+                  <StoryTable
+                    projectId={projectId}
+                    storyId={storyId}
+                    visible={tab === "table"}
+                    refreshSignal={tableEpoch}
+                    onConversationOpenChange={setConversationOpen}
+                  />
+                </main>
+              ),
+            },
+            {
+              key: "story",
+              label: "Historia",
+              content: (
+                <UnsavedScopeProvider value={unsaved.api}>
+                  <StoryEditor
+                    projectId={projectId}
+                    storyId={storyId}
+                    onBack={onBack}
+                    onOpenStory={onOpenStory}
+                  />
+                </UnsavedScopeProvider>
+              ),
+            },
+          ]}
+        />
+      </div>
       {confirmLeave !== false && (
         <LeaveConfirmDialog
           what="la historia"

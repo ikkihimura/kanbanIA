@@ -28,6 +28,7 @@ import type { RemoveRunWorktreeInput } from "../../contracts/generated/RemoveRun
 import type { RunActivityChange } from "../../contracts/generated/RunActivityChange";
 import type { RunChange } from "../../contracts/generated/RunChange";
 import type { RunOutputView } from "../../contracts/generated/RunOutputView";
+import type { RunConversationPage } from "../../contracts/generated/RunConversationPage";
 import type { RunParticipantsView } from "../../contracts/generated/RunParticipantsView";
 import type { RunSettings } from "../../contracts/generated/RunSettings";
 import type { RunWorktree } from "../../contracts/generated/RunWorktree";
@@ -402,6 +403,26 @@ export function getRunParticipants(
   runId: string,
 ): Promise<RunParticipantsView> {
   return call("get_run_participants", { projectId, runId });
+}
+
+/**
+ * Página de la conversación de un participante de un intento (HU-033): `participant` 0 es el
+ * coordinador y n el subagente con ese `index`. Sin `before` devuelve las últimas líneas
+ * (≤ 100); con el `olderCursor` de una página previa, las anteriores. El texto es dato no
+ * confiable: texto plano o `MarkdownPreview`, nunca HTML.
+ */
+export function getRunConversation(
+  projectId: string,
+  runId: string,
+  participant: number,
+  before: string | null = null,
+): Promise<RunConversationPage> {
+  return call("get_run_conversation", {
+    projectId,
+    runId,
+    participant,
+    before,
+  });
 }
 
 /** Cambios del worktree de un intento terminado (`missing` si la carpeta ya no existe). */

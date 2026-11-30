@@ -25,8 +25,10 @@ import {
   useRefreshSignal,
 } from "../../shared/ipc/useAgentChanges";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
+import { ModalPortal } from "../../shared/ui/ModalLayer";
 import { useUnexpiredClaims } from "../claims/useUnexpiredClaims";
 import { PixelAvatar } from "../team/PixelAvatar";
+import { RunConversationDialog } from "./RunConversationDialog";
 import { OUTPUT_POLL_MS } from "./RunOutputPanel";
 import {
   ACTIVITY_KIND_LABEL,
@@ -80,6 +82,27 @@ interface Props {
   visible: boolean;
   /** Cambia cuando conviene volver a leerlo todo (p. ej. al volver a la pestaña). */
   refreshSignal?: number;
+  /**
+   * Se abre o se cierra la conversación de un personaje (diálogo modal): quien monta la mesa
+   * vuelve inerte el resto de su vista mientras esté abierta.
+   */
+  onConversationOpenChange?: (open: boolean) => void;
+}
+
+/** Personaje cuya conversación se abre (HU-033). */
+interface ConversationTarget {
+  runId: string;
+  runNumber: number;
+  participant: number;
+  name: string;
+  /** «Subagente n» si `name` es el de un agente del Equipo; `null` si no hace falta. */
+  seatLabel: string | null;
+  outputRemovedAt: string | null;
+}
+
+/** Marca del botón de un personaje, para devolverle el foco al cerrar su conversación. */
+function seatKey(runId: string, participant: number): string {
+  return `${runId}:${String(participant)}`;
 }
 
 /**
@@ -97,6 +120,7 @@ export function StoryTable({
   storyId,
   visible,
   refreshSignal,
+  onConversationOpenChange,
 }: Props) {
   const id = useId();
   const loadRuns = useCallback(
@@ -159,9 +183,65 @@ export function StoryTable({
         ? lastRuns
         : null;
 
+  // Conversación abierta (HU-033). Sigue abierta aunque cambie el intento que muestra la mesa.
+  const [conversation, setConversation] = useState<ConversationTarget | null>(
+    null,
+  );
+  const sectionRef = useRef<HTMLElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  // Personaje al que vuelve el foco al cerrar; se resuelve tras pintar (ya sin `inert`).
+  const returnFocusTo = useRef<string | null>(null);
+  const openConversation = useCallback(
+    (target: ConversationTarget) => {
+      setConversation(target);
+      onConversationOpenChange?.(true);
+    },
+    [onConversationOpenChange],
+  );
+  const closeConversation = useCallback(() => {
+    setConversation((current) => {
+      if (current !== null)
+        returnFocusTo.current = seatKey(current.runId, current.participant);
+      return null;
+    });
+    onConversationOpenChange?.(false);
+  }, [onConversationOpenChange]);
+  useEffect(() => {
+    if (conversation !== null || returnFocusTo.current === null) return;
+    const key = returnFocusTo.current;
+    returnFocusTo.current = null;
+    // Tras pintar: para entonces la app ya retiró `inert` y el foco se puede mover. Si el
+    // personaje ya no está (cambió el intento), va al título de la mesa.
+    const frame = requestAnimationFrame(() => {
+      const opener = Array.from(
+        sectionRef.current?.querySelectorAll<HTMLElement>(
+          "[data-conversation-key]",
+        ) ?? [],
+      ).find((el) => el.dataset.conversationKey === key);
+      (opener ?? titleRef.current)?.focus();
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+    };
+  }, [conversation]);
+  const conversationRun =
+    conversation === null
+      ? null
+      : (shownRuns?.find((r) => r.id === conversation.runId) ?? null);
+
   return (
-    <section className="mesa panel" aria-labelledby={`${id}-title`}>
-      <h2 id={`${id}-title`} className="panel__title">
+    <section
+      ref={sectionRef}
+      className="mesa panel"
+      aria-labelledby={`${id}-title`}
+      inert={conversation !== null}
+    >
+      <h2
+        id={`${id}-title`}
+        className="panel__title"
+        ref={titleRef}
+        tabIndex={-1}
+      >
         Mesa
       </h2>
       <p className="field__hint">
@@ -218,6 +298,7 @@ export function StoryTable({
           visible={visible}
           refreshSignal={epoch}
           onPoll={reloadRuns}
+          onOpenConversation={openConversation}
         />
       )}
       {claims.state.status === "error" && (
@@ -236,6 +317,26 @@ export function StoryTable({
           </button>
         </div>
       )}
+      {conversation !== null && (
+        // Fuera de la mesa (que queda inerte): el diálogo va a la capa de diálogos de la app.
+        <ModalPortal>
+          <RunConversationDialog
+            key={seatKey(conversation.runId, conversation.participant)}
+            projectId={projectId}
+            runId={conversation.runId}
+            runNumber={conversation.runNumber}
+            participant={conversation.participant}
+            name={conversation.name}
+            seatLabel={conversation.seatLabel}
+            live={
+              conversationRun !== null &&
+              WORKING_STATES.has(conversationRun.state)
+            }
+            outputRemovedAt={conversation.outputRemovedAt}
+            onClose={closeConversation}
+          />
+        </ModalPortal>
+      )}
     </section>
   );
 }
@@ -247,6 +348,7 @@ interface ContentProps {
   visible: boolean;
   refreshSignal: number;
   onPoll: () => void;
+  onOpenConversation: (target: ConversationTarget) => void;
 }
 
 function TableContent({
@@ -279,6 +381,7 @@ function RunScene({
   visible,
   refreshSignal,
   onPoll,
+  onOpenConversation,
 }: ContentProps & { run: RunSummary }) {
   const id = useId();
   const working = WORKING_STATES.has(run.state);
@@ -423,6 +526,16 @@ function RunScene({
                   participant={participant}
                   run={run}
                   terminal={terminal}
+                  onOpenConversation={(name, seatLabel) => {
+                    onOpenConversation({
+                      runId: run.id,
+                      runNumber: run.number,
+                      participant: participant.index,
+                      name,
+                      seatLabel,
+                      outputRemovedAt: ready.detail.outputRemovedAt,
+                    });
+                  }}
                   teamLoaded={agents !== null}
                   agent={
                     agents?.find(
@@ -464,9 +577,12 @@ function Seat({
   terminal,
   teamLoaded,
   agent,
+  onOpenConversation,
 }: {
   participant: RunParticipant;
   run: RunSummary;
+  /** Abre la conversación de este personaje (HU-033), con el nombre que muestra la mesa. */
+  onOpenConversation: (name: string, seatLabel: string | null) => void;
   /** El Equipo ya se leyó: solo entonces se puede decir que un agente no está en él. */
   teamLoaded: boolean;
   /** Intento terminado: todos figuran como «Terminado», diga lo que diga la última foto. */
@@ -505,17 +621,29 @@ function Seat({
           />
         )}
       </div>
-      {agent !== null ? (
-        <PixelAvatar
-          spec={agent.avatar}
-          name={agent.name}
-          size={64}
-          decorative
-        />
-      ) : (
-        <GenericFigure />
-      )}
-      <strong className="mesa__name">{name}</strong>
+      {/* El personaje es el botón que abre su conversación; el globo es otro control. */}
+      <button
+        type="button"
+        className="mesa__open"
+        aria-label={`Ver conversación de ${name}`}
+        data-conversation-key={seatKey(run.id, participant.index)}
+        onClick={() => {
+          onOpenConversation(name, !head && name !== role ? role : null);
+        }}
+      >
+        {agent !== null ? (
+          <PixelAvatar
+            spec={agent.avatar}
+            name={agent.name}
+            size={64}
+            decorative
+          />
+        ) : (
+          <GenericFigure />
+        )}
+        <strong className="mesa__name">{name}</strong>
+        <span className="mesa__open-hint">Ver conversación</span>
+      </button>
       {name !== role && <span className="mesa__role">{role}</span>}
       {!head && agent === null && (
         <span className="mesa__role">

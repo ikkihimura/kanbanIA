@@ -17,9 +17,29 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
 
 const tableProps = vi.fn();
 vi.mock("../runs/StoryTable", () => ({
-  StoryTable: (props: { visible: boolean; refreshSignal: number }) => {
+  StoryTable: (props: {
+    visible: boolean;
+    refreshSignal: number;
+    onConversationOpenChange?: (open: boolean) => void;
+  }) => {
     tableProps(props.visible, props.refreshSignal);
-    return <p>Escena de la mesa</p>;
+    return (
+      <div>
+        <p>Escena de la mesa</p>
+        <button
+          type="button"
+          onClick={() => props.onConversationOpenChange?.(true)}
+        >
+          Abrir conversación
+        </button>
+        <button
+          type="button"
+          onClick={() => props.onConversationOpenChange?.(false)}
+        >
+          Cerrar conversación
+        </button>
+      </div>
+    );
   },
 }));
 
@@ -151,6 +171,28 @@ describe("Pantalla de la historia", () => {
     await user.click(screen.getByRole("button", { name: "← Proyecto" }));
     await user.click(screen.getByRole("button", { name: "Salir sin guardar" }));
     expect(onBack).toHaveBeenCalledWith();
+  });
+
+  it("con una conversación abierta, pestañas y contenido quedan inertes (HU-033)", async () => {
+    const user = open();
+    const tablist = screen.getByRole("tablist", {
+      name: "Vistas de la historia",
+    });
+    const content = tablist.parentElement;
+    if (content === null) throw new Error("falta el contenedor");
+    expect(content).not.toHaveAttribute("inert");
+    await user.click(
+      screen.getByRole("button", { name: "Abrir conversación" }),
+    );
+    expect(content).toHaveAttribute("inert");
+    expect(content).toContainElement(
+      screen.getByRole("button", { name: "← Proyecto" }),
+    );
+    // El mock no respeta `inert`: el aviso de cierre llega igual.
+    await user.click(
+      screen.getByRole("button", { name: "Cerrar conversación" }),
+    );
+    expect(content).not.toHaveAttribute("inert");
   });
 
   it("el editor sigue volviendo al proyecto con su aviso", async () => {

@@ -71,8 +71,8 @@ pub use event::{
 };
 pub use execution_views::{
     RUN_OUTPUT_DIR, RemoveRunWorktreeInput, RunActivityChange, RunActivityKind, RunChange,
-    RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView, RunParticipant,
-    RunParticipantState, RunParticipantsView, WorktreeChanges,
+    RunConversationEntry, RunConversationPage, RunOutputKind, RunOutputLine, RunOutputStream,
+    RunOutputView, RunParticipant, RunParticipantState, RunParticipantsView, WorktreeChanges,
 };
 pub use get::{MAX_DETAIL_EVENTS, RunDetail, RunEventRecord, RunStartRequest, get_run};
 pub use list::list_story_runs;

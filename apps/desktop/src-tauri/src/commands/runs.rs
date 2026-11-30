@@ -8,14 +8,14 @@ use kanbania_core::error::{CoreError, ErrorPayload};
 use kanbania_core::features::runs::{
     self, AcpAdapterCheck, AcpAgent, CancelRunInput, CodexHomeStatus, CreateRunInput,
     DecideApprovalInput, NodeCandidate, NodeSearchRoots, RecordWorktreeRemovalInput,
-    RemoveRunWorktreeInput, RunApproval, RunDetail, RunOutputView, RunParticipantsView,
-    RunSettings, RunState, RunSummary, RunWorktree, StartRunInput, UpdateRunSettingsInput,
-    WaitingApproval, WorktreeChanges, WorktreeRemoval,
+    RemoveRunWorktreeInput, RunApproval, RunConversationPage, RunDetail, RunOutputView,
+    RunParticipantsView, RunSettings, RunState, RunSummary, RunWorktree, StartRunInput,
+    UpdateRunSettingsInput, WaitingApproval, WorktreeChanges, WorktreeRemoval,
 };
 use kanbania_core::platform::actor::Actor;
 use kanbania_runner::acp::{node_path_env, probe_adapter};
 use kanbania_runner::supervisor::{
-    adapter_env, git_config, read_run_output, read_run_participants,
+    adapter_env, git_config, read_run_conversation, read_run_output, read_run_participants,
 };
 use kanbania_runner::worktree::{
     DEFAULT_GIT_TIMEOUT, RemoveOutcome, WorktreeError, WorktreeErrorKind, remove_worktree,
@@ -182,6 +182,42 @@ pub async fn get_run_participants(
     }
     Ok(view)
 }
+
+/// Conversación de un participante de un intento del proyecto (HU-033): sus mensajes,
+/// herramientas, plan y permisos en orden, paginados hacia atrás desde la salida guardada
+/// (`before` = `olderCursor` de la página anterior). Solo lectura y solo para la app: lo que
+/// el agente reporta es dato no confiable y nunca se expone por el servicio local ni MCP.
+#[tauri::command]
+pub async fn get_run_conversation(
+    slot: State<'_, StorageSlot>,
+    project_id: String,
+    run_id: String,
+    participant: u32,
+    before: Option<String>,
+) -> Result<RunConversationPage, ErrorPayload> {
+    let store = slot.store().await?;
+    // Comprueba que el intento existe y es de este proyecto (y valida el id).
+    let run = runs::get_run(&store, &project_id, &run_id)
+        .await
+        .map_err(|e| e.to_payload(None))?
+        .run;
+    let data_dir = slot.data_dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        read_run_conversation(
+            &data_dir,
+            &run.id,
+            participant,
+            before.as_deref(),
+            CONVERSATION_PAGE,
+        )
+    })
+    .await
+    .map_err(|_| io_unavailable())?
+    .map_err(|_| io_unavailable())
+}
+
+/// Líneas por página de la conversación de un participante.
+const CONVERSATION_PAGE: usize = 100;
 
 /// Cambios del worktree de un intento terminado (`git status`), para decidir cómo eliminarlo.
 #[tauri::command]

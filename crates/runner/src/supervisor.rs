@@ -38,9 +38,10 @@ use kanbania_core::error::CoreError;
 use kanbania_core::features::runs::{
     self, AcpAgent, AcpSessionInfo, ApprovalAsk, ApprovalDecision, ApprovalResolution, Dispatch,
     DispatchExecutor, DispatchOutcome, InterruptCause, RUN_OUTPUT_DIR, RunActivityChange,
-    RunActivityKind, RunChange, RunFailure, RunOutcome, RunOutputKind, RunOutputLine,
-    RunOutputStream, RunOutputView, RunParticipant, RunParticipantState, RunParticipantsView,
-    RunSummary, SupervisorToken, TestScenario, WORKTREES_DIR,
+    RunActivityKind, RunChange, RunConversationEntry, RunConversationPage, RunFailure, RunOutcome,
+    RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView, RunParticipant,
+    RunParticipantState, RunParticipantsView, RunSummary, SupervisorToken, TestScenario,
+    WORKTREES_DIR,
 };
 use kanbania_core::platform::storage::Store;
 use tokio::sync::{Notify, watch};
@@ -56,7 +57,10 @@ use crate::acp::{
     permission_bridge,
 };
 use crate::guard::{EXIT_GUARD_ERROR, EXIT_NOT_EXECUTABLE, GuardLauncher};
-use crate::output::{AgentKind, MAX_TAIL_LINES, OutputLog, ParticipantsHook, Stream, read_tail};
+use crate::output::{
+    AgentKind, MAX_TAIL_LINES, OutputLog, OutputPosition, ParticipantsHook, Stream,
+    read_conversation, read_tail,
+};
 use crate::process::{
     CancelHandle, CancelToken, DEFAULT_GRACE, OutputSink, ProcessOutcome, ProcessSpec,
     RunningProcess, SpawnErrorKind, cancel_pair,
@@ -226,14 +230,7 @@ pub fn read_run_output(data_dir: &Path, run_id: &str) -> std::io::Result<RunOutp
                 },
                 text: line.text,
                 cut: line.cut,
-                kind: line.kind.map(|kind| match kind {
-                    AgentKind::Message => RunOutputKind::Message,
-                    AgentKind::Thought => RunOutputKind::Thought,
-                    AgentKind::Tool => RunOutputKind::Tool,
-                    AgentKind::Plan => RunOutputKind::Plan,
-                    AgentKind::Usage => RunOutputKind::Usage,
-                    AgentKind::Permission => RunOutputKind::Permission,
-                }),
+                kind: line.kind.map(output_kind),
                 // Solo índices que la foto de participantes puede tener (el archivo es dato).
                 participant: line
                     .participant
@@ -242,6 +239,91 @@ pub fn read_run_output(data_dir: &Path, run_id: &str) -> std::io::Result<RunOutp
             .collect(),
         skipped_corrupt: tail.skipped_corrupt,
         earlier_dropped: tail.earlier_dropped,
+    })
+}
+
+fn output_kind(kind: AgentKind) -> RunOutputKind {
+    match kind {
+        AgentKind::Message => RunOutputKind::Message,
+        AgentKind::Thought => RunOutputKind::Thought,
+        AgentKind::Tool => RunOutputKind::Tool,
+        AgentKind::Plan => RunOutputKind::Plan,
+        AgentKind::Usage => RunOutputKind::Usage,
+        AgentKind::Permission => RunOutputKind::Permission,
+    }
+}
+
+/// Cursor de una posición de la salida: `<archivo>-<línea>` en decimal.
+fn conversation_cursor(position: OutputPosition) -> String {
+    format!("{}-{}", position.file, position.line)
+}
+
+fn parse_conversation_cursor(cursor: &str) -> Option<OutputPosition> {
+    let (file, line) = cursor.split_once('-')?;
+    let number = |text: &str| {
+        (!text.is_empty() && text.len() <= 12 && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    Some(OutputPosition {
+        file: number(file)?,
+        line: number(line)?,
+    })
+}
+
+/// Conversación de un participante de un intento (HU-033) en el formato del contrato:
+/// `participant` 0 = coordinador, 1..=[`roster::MAX_SUBAGENTS`] = subagentes. `before` es el
+/// `olderCursor` de una página anterior (o `None` para las últimas líneas). Un id de intento,
+/// un participante o un cursor con otra forma → `InvalidInput` (nunca llega al disco).
+pub fn read_run_conversation(
+    data_dir: &Path,
+    run_id: &str,
+    participant: u32,
+    before: Option<&str>,
+    limit: usize,
+) -> std::io::Result<RunConversationPage> {
+    let invalid = |what: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
+    let dir = run_output_dir(data_dir, run_id).ok_or_else(|| invalid("id no válido"))?;
+    if participant as usize > roster::MAX_SUBAGENTS {
+        return Err(invalid("participante no válido"));
+    }
+    let before = match before {
+        None => None,
+        Some(cursor) => {
+            Some(parse_conversation_cursor(cursor).ok_or_else(|| invalid("cursor no válido"))?)
+        }
+    };
+    let page = read_conversation(&dir, participant, before, limit)?;
+    let older_cursor = page
+        .has_older
+        .then(|| {
+            page.entries
+                .first()
+                .map(|e| conversation_cursor(e.position))
+        })
+        .flatten();
+    Ok(RunConversationPage {
+        entries: page
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                Some(RunConversationEntry {
+                    cursor: conversation_cursor(entry.position),
+                    at_ms: entry.line.time_ms,
+                    kind: output_kind(entry.line.kind?),
+                    // El archivo es dato: se vuelve a imponer el tope por línea.
+                    cut: entry.line.cut || entry.line.text.len() > crate::output::MAX_LINE_BYTES,
+                    text: crate::output::truncate_at_char(
+                        &entry.line.text,
+                        crate::output::MAX_LINE_BYTES,
+                    )
+                    .0
+                    .to_owned(),
+                })
+            })
+            .collect(),
+        older_cursor,
+        earlier_dropped: page.earlier_dropped,
     })
 }
 

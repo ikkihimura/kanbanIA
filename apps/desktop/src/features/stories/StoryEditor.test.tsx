@@ -279,7 +279,10 @@ describe("StoryEditor", () => {
     });
     // «Relaciones» e «Intentos» (agente por defecto) consultan la asignación al montar y al
     // liberar: dos veces cada uno.
-    expect(mocked.getStoryRelations).toHaveBeenCalledTimes(4);
+    // Las dos relecturas pueden llegar en momentos distintos: se espera a la segunda.
+    await waitFor(() => {
+      expect(mocked.getStoryRelations).toHaveBeenCalledTimes(4);
+    });
   });
 
   it("quitar el agente en «Relaciones» vuelve a consultar el reclamo", async () => {

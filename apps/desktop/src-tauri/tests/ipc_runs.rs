@@ -421,6 +421,49 @@ fn runs_execute_through_the_host_supervisor() {
         participants,
         json!({ "participants": [], "overflow": false })
     );
+    // HU-033: conversación por participante, paginada hacia atrás desde la salida guardada
+    // (aquí añadida a mano: el proceso de prueba no produce líneas de agente).
+    let conversation = |participant: u32, before: Option<&str>| {
+        invoke(
+            &app,
+            "get_run_conversation",
+            json!({ "projectId": pid, "runId": run_ids[0], "participant": participant, "before": before }),
+        )
+    };
+    assert_eq!(
+        conversation(0, None).unwrap(),
+        json!({ "entries": [], "olderCursor": null, "earlierDropped": false })
+    );
+    let run_output = data.join("runs").join(run_ids[0].as_str().unwrap());
+    let mut extra = String::new();
+    for n in 0..150 {
+        extra.push_str(&format!(
+            "{{\"t\":{n},\"s\":\"agent\",\"l\":\"mensaje {n}\",\"k\":\"message\"}}\n"
+        ));
+    }
+    extra.push_str("{\"t\":900,\"s\":\"agent\",\"l\":\"del sub\",\"k\":\"tool\",\"p\":1}\n");
+    extra.push_str("{\"t\":901,\"s\":\"agent\",\"l\":\"uso\",\"k\":\"usage\"}\n");
+    std::fs::write(run_output.join("output-9.jsonl"), extra).unwrap();
+    let last = conversation(0, None).unwrap();
+    let entries = last["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 100);
+    assert_eq!(entries[99]["text"], "mensaje 149");
+    assert_eq!(entries[0]["text"], "mensaje 50");
+    assert_eq!(entries[0]["kind"], "message");
+    let cursor = last["olderCursor"].as_str().unwrap().to_owned();
+    assert_eq!(cursor, entries[0]["cursor"].as_str().unwrap());
+    let older = conversation(0, Some(&cursor)).unwrap();
+    assert_eq!(older["entries"].as_array().unwrap().len(), 50);
+    assert_eq!(older["entries"][49]["text"], "mensaje 49");
+    assert!(older["olderCursor"].is_null());
+    let sub = conversation(1, None).unwrap();
+    assert_eq!(sub["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(sub["entries"][0]["text"], "del sub");
+    // Participante o cursor con otra forma: error, sin tocar el disco.
+    assert!(conversation(99, None).is_err());
+    assert!(conversation(0, Some("../../etc")).is_err());
+    std::fs::remove_file(run_output.join("output-9.jsonl")).unwrap();
+
     // Con una foto en la carpeta del intento (aquí escrita a mano: el recorrido con un agente
     // lo prueba `crates/runner/tests/acp.rs`), el comando la sirve saneada; como el intento ya
     // terminó, nadie figura trabajando aunque la foto lo diga.
@@ -552,6 +595,10 @@ fn runs_execute_through_the_host_supervisor() {
         (
             "get_run_participants",
             json!({ "projectId": other, "runId": run_ids[0] }),
+        ),
+        (
+            "get_run_conversation",
+            json!({ "projectId": other, "runId": run_ids[0], "participant": 0 }),
         ),
         (
             "get_worktree_changes",

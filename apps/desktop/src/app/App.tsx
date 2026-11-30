@@ -10,6 +10,7 @@ import { Workspace } from "../features/projects/Workspace";
 import { StoragePanel } from "../features/storage-status/StoragePanel";
 import { getStorageStatus } from "../shared/ipc/commands";
 import { useIpcResource } from "../shared/ipc/useIpcResource";
+import { ModalLayerProvider, useModalLayerHost } from "../shared/ui/ModalLayer";
 import { useBlockExternalDrops } from "../shared/ui/useBlockExternalDrops";
 
 export function App() {
@@ -48,11 +49,17 @@ export function App() {
     if (!ready) setSystemOpen(false);
   }
   const systemShown = ready && systemOpen;
+  // Diálogos modales de las vistas (p. ej. la conversación de un agente, HU-033).
+  const {
+    api: modalApi,
+    setContainer: setModalContainer,
+    open: modalOpen,
+  } = useModalLayerHost();
 
   return (
     <div className="shell">
-      {/* Con el diálogo de sistema abierto, el resto de la app no es interactivo. */}
-      <div className="shell__app" inert={systemShown}>
+      {/* Con un diálogo abierto (Sistema o uno de una vista), el resto no es interactivo. */}
+      <div className="shell__app" inert={systemShown || modalOpen}>
         <header className="shell__header">
           <p className="shell__brand" aria-hidden="true">
             Kanban IA
@@ -88,7 +95,9 @@ export function App() {
         {ready ? (
           // Durante la restauración no se puede interactuar: ninguna escritura llega a mitad.
           <div inert={restoring} aria-busy={restoring}>
-            <Workspace key={generation} />
+            <ModalLayerProvider value={modalApi}>
+              <Workspace key={generation} />
+            </ModalLayerProvider>
           </div>
         ) : (
           <main className="view">
@@ -119,6 +128,9 @@ export function App() {
           }}
         />
       )}
+
+      {/* Capa de diálogos de las vistas: fuera de la zona inerte y antes de la confirmación. */}
+      <div className="shell__modals" ref={setModalContainer} />
 
       {/* El último: la confirmación de cierre queda por encima de cualquier diálogo. */}
       <CloseConfirmDialog />

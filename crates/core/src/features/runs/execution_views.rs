@@ -128,6 +128,36 @@ pub struct RunParticipantsView {
     pub overflow: bool,
 }
 
+/// Una línea de la conversación de un participante (HU-033): lo que el agente **reporta**, dato
+/// no confiable (texto plano o Markdown sin HTML en la UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunConversationEntry {
+    /// Posición estable en la salida guardada: identifica la línea y sirve de cursor.
+    pub cursor: String,
+    #[ts(type = "number")]
+    pub at_ms: i64,
+    /// `message`, `thought`, `tool`, `plan` o `permission` (nunca `usage`).
+    pub kind: RunOutputKind,
+    pub text: String,
+    /// La línea superaba 4 KiB y se cortó.
+    pub cut: bool,
+}
+
+/// Página de la conversación de un participante de un intento, de la línea más vieja a la más
+/// nueva. Solo lectura; nunca se expone a agentes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunConversationPage {
+    pub entries: Vec<RunConversationEntry>,
+    /// Cursor para pedir las anteriores (`before`); `null` si no hay más.
+    pub older_cursor: Option<String>,
+    /// La rotación ya borró salida anterior a la que se conserva.
+    pub earlier_dropped: bool,
+}
+
 /// Aviso `run-activity` del host: cambió la actividad de los participantes de un intento
 /// (HU-030). Solo sirve para volver a leer; no lleva la actividad.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

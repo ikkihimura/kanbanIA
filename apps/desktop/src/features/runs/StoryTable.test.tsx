@@ -302,7 +302,9 @@ describe("Mesa: intento en marcha", () => {
       name: "Pensamiento de Subagente 2: esperando permiso",
     });
     expect(waiting).toHaveTextContent("!");
-    expect(within(seat(items, 3)).queryByRole("button")).toBeNull();
+    expect(
+      within(seat(items, 3)).queryByRole("button", { name: /Pensamiento/ }),
+    ).toBeNull();
     expect(
       screen.getAllByRole("button", { name: /Pensamiento de/ }),
     ).toHaveLength(4);
@@ -315,7 +317,7 @@ describe("Mesa: intento en marcha", () => {
       /^Subagente 2 · Esperando permiso\s?herramienta:\s?Write nota\.md$/,
     );
     expect(
-      within(seat(items, 4)).getByRole("button"),
+      within(seat(items, 4)).getByRole("button", { name: /Pensamiento/ }),
     ).toHaveAccessibleDescription(
       /^Subagente 4 · Trabajando\s?Sin actividad reportada ahora$/,
     );
@@ -339,7 +341,13 @@ describe("Mesa: intento en marcha", () => {
     ).toHaveFocus();
     expect(screen.getByText("Reparto el trabajo")).toBeVisible();
     await user.tab();
-    const bubble = within(seat(items, 1)).getByRole("button");
+    expect(
+      screen.getByRole("button", { name: "Ver conversación de Ada (A-1)" }),
+    ).toHaveFocus();
+    await user.tab();
+    const bubble = within(seat(items, 1)).getByRole("button", {
+      name: /Pensamiento/,
+    });
     expect(bubble).toHaveFocus();
     expect(screen.getByText("Reparto el trabajo")).not.toBeVisible();
 
@@ -752,7 +760,10 @@ describe("Mesa: globo, foco y teclado", () => {
     ).getAllByRole("listitem");
     await user.tab();
     await user.tab();
-    expect(within(seat(items, 1)).getByRole("button")).toHaveFocus();
+    await user.tab();
+    expect(
+      within(seat(items, 1)).getByRole("button", { name: /Pensamiento/ }),
+    ).toHaveFocus();
 
     mocked.getRunParticipants.mockResolvedValue({
       participants: [
@@ -764,7 +775,9 @@ describe("Mesa: globo, foco y teclado", () => {
     emitActivity("r1");
     await sleep(RUN_ACTIVITY_BATCH_MS + 50);
     await waitFor(() => {
-      expect(within(seat(items, 1)).queryByRole("button")).toBeNull();
+      expect(
+        within(seat(items, 1)).queryByRole("button", { name: /Pensamiento/ }),
+      ).toBeNull();
     });
     expect(within(seat(items, 1)).getByText("Terminado")).toBeVisible();
     expect(seat(items, 1)).toHaveFocus();
@@ -776,7 +789,9 @@ describe("Mesa: globo, foco y teclado", () => {
     setup({ participants: [participant(0)] });
     const item = await screen.findByRole("listitem");
     await user.tab();
-    expect(within(item).getByRole("button")).toHaveFocus();
+    expect(
+      within(item).getByRole("button", { name: /Pensamiento/ }),
+    ).toHaveFocus();
 
     mocked.listStoryRuns.mockResolvedValue([
       summary({ state: "completed", lastSequence: 4 }),

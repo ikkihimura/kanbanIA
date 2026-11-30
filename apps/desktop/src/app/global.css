@@ -1652,7 +1652,8 @@ fieldset.run-start__scenarios legend {
 
 /* ---------- mesa de la historia (HU-032) ---------- */
 
-.story-view {
+.story-view,
+.story-view__content {
   display: grid;
   gap: 24px;
 }
@@ -1925,4 +1926,171 @@ fieldset.run-start__scenarios legend {
   .thought__dot {
     animation: none;
   }
+}
+
+/* ---------- conversación de un participante (HU-033) ---------- */
+
+/* El personaje (avatar y nombre) es el botón que abre su conversación. */
+.mesa__open {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px;
+  border: 2px solid transparent;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.mesa__open:hover {
+  border-color: var(--color-border);
+  background: var(--color-surface-raised);
+}
+
+.mesa__open-hint {
+  font-size: 0.8125rem;
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.modal.modal--conversation {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: 12px;
+  width: min(760px, 100%);
+  height: calc(100vh - 48px);
+  max-width: none;
+}
+
+.modal.modal--conversation p {
+  margin: 0;
+}
+
+.modal.modal--conversation .markdown p:not(:last-child) {
+  margin-bottom: 8px;
+}
+
+/* Avisos y errores ocupan lo suyo; la conversación, el resto del diálogo. */
+.chat__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.chat__notice {
+  padding: 16px;
+  border: 2px dashed var(--color-border);
+  color: var(--color-muted);
+}
+
+.chat__scroll {
+  display: grid;
+  align-content: start;
+  flex: 1 1 auto;
+  gap: 12px;
+  min-height: 0;
+  padding: 12px;
+  overflow-y: auto;
+  background: var(--color-bg);
+  border: 2px solid var(--color-border);
+}
+
+.chat__older {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+}
+
+.chat__start {
+  font-size: 0.8125rem;
+  text-align: center;
+  color: var(--color-muted);
+}
+
+.chat__list {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat__entry {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.chat__bubble {
+  max-width: min(100%, 60ch);
+  padding: 8px 12px;
+  border: 2px solid var(--color-border);
+  background: var(--color-surface-raised);
+}
+
+.chat__row,
+.chat__plan {
+  max-width: 100%;
+  font-size: 0.875rem;
+}
+
+.chat__plain {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.chat__label {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+
+.chat__entry--tool .chat__plain {
+  font-family: var(--font-mono);
+}
+
+.chat__plan {
+  display: grid;
+  gap: 4px;
+  padding: 8px 12px;
+  border: 2px dashed var(--color-border);
+}
+
+.chat__entry--permission .chat__row {
+  padding: 4px 8px;
+  border-left: var(--pixel) solid var(--color-warn);
+}
+
+.chat__label--permission {
+  color: var(--color-warn);
+}
+
+.chat__entry--thought .chat__row {
+  color: var(--color-muted);
+}
+
+.chat__meta {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--color-muted);
+}
+
+.chat__bubble {
+  display: grid;
+  gap: 4px;
+}
+
+.md-heading {
+  margin: 0;
+}
+
+/* Markdown que no se pudo renderizar: el texto tal cual. */
+.markdown--plain {
+  margin: 0;
+  white-space: pre-wrap;
 }
