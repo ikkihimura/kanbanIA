@@ -1649,3 +1649,280 @@ fieldset.run-start__scenarios legend {
 .retention__result--error {
   color: var(--color-danger);
 }
+
+/* ---------- mesa de la historia (HU-032) ---------- */
+
+.story-view {
+  display: grid;
+  gap: 24px;
+}
+
+.mesa {
+  display: grid;
+  gap: 16px;
+}
+
+.mesa > .panel__title,
+.mesa > .field__hint {
+  margin: 0;
+}
+
+.mesa__header {
+  display: grid;
+  gap: 4px;
+}
+
+.mesa__run {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 1rem;
+}
+
+.mesa__note,
+.mesa__empty,
+.mesa__empty p {
+  margin: 0;
+}
+
+.mesa__empty {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  padding: 16px;
+  border: 2px dashed var(--color-border);
+  color: var(--color-muted);
+}
+
+/*
+ * Asientos alrededor de la mesa: el coordinador en la cabecera (fila 1), la mesa en la columna
+ * central (pseudo-elemento, decorativa) y los subagentes alternando a izquierda y derecha en
+ * orden de lanzamiento. El orden del DOM (y de tabulación) es coordinador, subagente 1, 2…
+ */
+.mesa__seats {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(72px, 200px) minmax(0, 1fr);
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mesa__seats::before {
+  content: "";
+  grid-column: 2;
+  grid-row: 2 / span 4;
+  min-height: 112px;
+  border: 2px solid var(--color-border);
+  background: var(--color-surface-raised);
+  box-shadow:
+    inset 0 0 0 var(--pixel) var(--color-surface),
+    var(--pixel) var(--pixel) 0 0 var(--color-bg);
+}
+
+.mesa__seat {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  text-align: center;
+}
+
+/* El asiento recibe el foco solo cuando desaparece su globo enfocado. */
+.mesa__seat:focus-visible {
+  outline-offset: 4px;
+}
+
+.mesa__seat--head {
+  grid-column: 1 / -1;
+  grid-row: 1;
+}
+
+.mesa__seats > .mesa__seat:nth-child(even) {
+  grid-column: 1;
+}
+
+.mesa__seats > .mesa__seat:nth-child(odd):not(.mesa__seat--head) {
+  grid-column: 3;
+}
+
+.mesa__name,
+.mesa__role {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.mesa__role {
+  font-size: 0.875rem;
+  color: var(--color-muted);
+}
+
+.mesa__generic {
+  flex: none;
+  image-rendering: pixelated;
+  color: var(--color-muted);
+  background: var(--color-surface-raised);
+  box-shadow: 0 0 0 2px var(--color-border);
+}
+
+.mesa__outside {
+  display: grid;
+  gap: 8px;
+  padding-top: 16px;
+  border-top: 2px solid var(--color-border);
+}
+
+.mesa__outside-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mesa__seat--outside {
+  justify-items: start;
+  text-align: left;
+}
+
+/* El hueco del globo existe aunque no haya globo: los personajes quedan alineados. */
+.mesa__bubble-slot {
+  display: grid;
+  align-content: end;
+  justify-items: center;
+  min-height: 48px;
+}
+
+.thought {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+}
+
+.thought__bubble {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  height: 28px;
+  padding: 0 8px;
+  border: 2px solid var(--color-border);
+  background: var(--color-text);
+  color: var(--color-bg);
+  font: inherit;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.thought__bubble--alert {
+  background: var(--color-warn);
+}
+
+.thought__dots {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.thought__dot {
+  width: 4px;
+  height: 4px;
+  background: currentColor;
+  animation: thought-dot 1.2s steps(1) infinite;
+}
+
+.thought__dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.thought__dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes thought-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.25;
+  }
+}
+
+/* Burbujitas que unen el globo con la cabeza. */
+.thought__puff {
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--color-border);
+  background: var(--color-text);
+}
+
+.thought__puff--small {
+  width: 4px;
+  height: 4px;
+  border: none;
+}
+
+/* Desplegado: cubre al personaje sin mover la escena y nunca se sale de su asiento. */
+.thought__detail {
+  position: absolute;
+  top: 48px;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  display: grid;
+  gap: 4px;
+  max-width: 360px;
+  max-height: 14rem;
+  margin: 0 auto;
+  padding: 8px;
+  overflow: auto;
+  border: 2px solid var(--color-text);
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  font-size: 0.875rem;
+  text-align: left;
+}
+
+.thought__line {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.thought__who {
+  font-weight: 700;
+}
+
+.thought__kind {
+  font-family: var(--font-mono);
+  color: var(--color-muted);
+}
+
+/* Ventana estrecha: la mesa pasa a ser una banda y los subagentes van en dos columnas. */
+@media (max-width: 640px) {
+  .mesa__seats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mesa__seats::before {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    min-height: 24px;
+  }
+
+  .mesa__seats > .mesa__seat:nth-child(even),
+  .mesa__seats > .mesa__seat:nth-child(odd):not(.mesa__seat--head) {
+    grid-column: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thought__dot {
+    animation: none;
+  }
+}

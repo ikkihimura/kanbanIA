@@ -14,6 +14,7 @@ import * as commands from "../../shared/ipc/commands";
 import { emitAgentChange, fakeAgentChanges } from "../../test/agentChanges";
 import { StoriesSection } from "./StoriesSection";
 import { StoryEditor } from "./StoryEditor";
+import { StoryView } from "./StoryView";
 
 // Solo se simulan las llamadas IPC; validación, errores y helpers son los reales.
 vi.mock("../../shared/ipc/commands", async (importOriginal) => {
@@ -429,6 +430,54 @@ describe("StoryEditor", () => {
     expect(
       screen.getByText("Tienes cambios sin guardar. ¿Salir y descartarlos?"),
     ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Salir sin guardar" }));
+    expect(onOpenStory).toHaveBeenCalledWith("s2");
+  });
+
+  it("en la pantalla de la historia (HU-032), abrir otra desde relaciones con borrador pregunta antes", async () => {
+    const user = userEvent.setup();
+    mocked.getStoryRelations.mockResolvedValue({
+      storyId: "s1",
+      epic: null,
+      agent: null,
+      parent: null,
+      children: [
+        {
+          id: "s2",
+          number: 8,
+          title: "Subtarea",
+          state: "pending",
+          archived: false,
+        },
+      ],
+      prerequisites: [],
+      dependents: [],
+      pendingPrerequisites: 0,
+    });
+    const onOpenStory = vi.fn();
+    render(
+      <StoryView
+        projectId="p1"
+        storyId="s1"
+        onBack={vi.fn()}
+        onOpenStory={onOpenStory}
+      />,
+    );
+    // Se abre en «Mesa»; el editor está en la pestaña «Historia».
+    expect(screen.getByRole("tab", { name: "Mesa" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await user.click(screen.getByRole("tab", { name: "Historia" }));
+    await user.type(await screen.findByLabelText("Título"), "!");
+    await user.click(
+      await screen.findByRole("button", { name: "#8 Subtarea" }),
+    );
+    expect(onOpenStory).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("Tienes cambios sin guardar. ¿Salir y descartarlos?"),
+    ).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "Salir sin guardar" }));
     expect(onOpenStory).toHaveBeenCalledWith("s2");

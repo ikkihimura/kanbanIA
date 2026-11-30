@@ -11,7 +11,7 @@ import {
   useUnsavedScope,
 } from "../../shared/ui/useUnsavedChangesGuard";
 import { ProjectList } from "./ProjectList";
-import { StoryEditor } from "../stories/StoryEditor";
+import { StoryView } from "../stories/StoryView";
 import { TeamView } from "../team/TeamView";
 import { ProjectView, type ProjectTab, type SettingsTab } from "./ProjectView";
 
@@ -94,7 +94,7 @@ export function Workspace() {
     setView({ kind: "project", project });
   }, []);
 
-  // Navegación principal; no aparece en el editor de historias, que tiene su propia salida
+  // Navegación principal; no aparece en la pantalla de una historia, que tiene su propia salida
   // protegida frente a cambios sin guardar.
   const nav = (current: "projects" | "team") => (
     <nav className="main-nav" aria-label="Secciones">
@@ -207,7 +207,7 @@ export function Workspace() {
         );
       case "story":
         return (
-          <StoryEditor
+          <StoryView
             key={view.storyId}
             projectId={view.project.id}
             storyId={view.storyId}

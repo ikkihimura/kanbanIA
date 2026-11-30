@@ -14,6 +14,7 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   getLastOpenedProject: vi.fn(),
   openProject: vi.fn(),
   setUnsavedChanges: vi.fn(),
+  getStory: vi.fn(),
 }));
 
 // Cada marcador tiene un campo que cuenta como borrador, como los formularios reales.
@@ -73,6 +74,8 @@ vi.mock("./ProjectList", () => ({
   ProjectList: () => <p>Lista de proyectos</p>,
 }));
 vi.mock("../team/TeamView", () => ({ TeamView: () => <p>Vista de equipo</p> }));
+// La historia se abre en la pestaña «Mesa» (HU-032); el editor está en la pestaña «Historia».
+vi.mock("../runs/StoryTable", () => ({ StoryTable: () => <p>Mesa</p> }));
 vi.mock("../stories/StoryEditor", () => ({
   StoryEditor: ({ onBack }: { onBack: () => void }) => (
     <button
@@ -98,6 +101,7 @@ beforeEach(() => {
   mocked.getLastOpenedProject.mockResolvedValue(project);
   mocked.openProject.mockResolvedValue(project);
   mocked.setUnsavedChanges.mockResolvedValue(undefined);
+  mocked.getStory.mockRejectedValue(new Error("sin historia"));
 });
 
 async function openSettings() {
@@ -147,6 +151,7 @@ describe("Workspace: configuración del proyecto", () => {
     await user.click(
       screen.getByRole("button", { name: "Abrir historia desde historias" }),
     );
+    await user.click(screen.getByRole("tab", { name: "Historia" }));
     await user.click(screen.getByRole("button", { name: "Volver del editor" }));
     expect(screen.getByRole("tab", { name: "Configuración" })).toHaveAttribute(
       "aria-selected",
@@ -162,6 +167,7 @@ describe("Workspace: configuración del proyecto", () => {
     await user.click(
       screen.getByRole("button", { name: "Abrir historia desde tablero" }),
     );
+    await user.click(screen.getByRole("tab", { name: "Historia" }));
     await user.click(screen.getByRole("button", { name: "Volver del editor" }));
     await user.click(screen.getByRole("tab", { name: "Configuración" }));
     expect(screen.getByRole("tab", { name: "Columnas" })).toHaveAttribute(
