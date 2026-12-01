@@ -1116,6 +1116,41 @@ fn codex_adapter_check_and_home_status_through_ipc() {
 
 /// Aprobaciones (HU-020) por IPC: listar las que esperan y decidir. El recorrido completo con un
 /// agente lo prueban `crates/core/tests/run_approvals.rs` y `crates/runner/tests/acp.rs`.
+/// Edificio (HU-034) por IPC: todas las plantas en una lectura, también las que no tienen
+/// actividad. Las reglas (estados, aprobaciones, entregas, proyectos que no se mezclan) las
+/// prueba `crates/core/tests/building.rs`.
+#[test]
+fn building_through_ipc() {
+    let data = tempfile::tempdir().unwrap();
+    let app = build_app(data.path());
+    assert_eq!(
+        invoke(&app, "get_building", json!({})).unwrap(),
+        json!({ "floors": [] })
+    );
+    for (request, name) in [("p1", "Beta"), ("p2", "Alfa")] {
+        invoke(
+            &app,
+            "create_project",
+            json!({ "input": { "requestId": request, "name": name } }),
+        )
+        .unwrap();
+    }
+    let building = invoke(&app, "get_building", json!({})).unwrap();
+    let floors = building["floors"].as_array().unwrap();
+    // Sin actividad: por nombre, plantas tranquilas y sin nada inventado.
+    assert_eq!(floors.len(), 2);
+    assert_eq!(floors[0]["projectName"], "Alfa");
+    assert_eq!(floors[1]["projectName"], "Beta");
+    for floor in floors {
+        assert_eq!(floor["runs"], json!([]));
+        assert_eq!(floor["runsTruncated"], false);
+        assert_eq!(floor["waitingApprovals"], 0);
+        assert_eq!(floor["pendingDeliveries"], 0);
+        assert!(floor["lastActivityAt"].is_null());
+    }
+    tauri::async_runtime::block_on(app.state::<StorageSlot>().close());
+}
+
 #[test]
 fn approvals_through_ipc() {
     let data = tempfile::tempdir().unwrap();

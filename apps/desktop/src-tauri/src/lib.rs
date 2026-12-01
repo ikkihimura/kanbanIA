@@ -32,6 +32,7 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             commands::app_info::get_app_info,
             commands::storage::get_storage_status,
             commands::storage::retry_open_storage,
+            commands::building::get_building,
             commands::projects::list_projects,
             commands::projects::create_project,
             commands::projects::rename_project,

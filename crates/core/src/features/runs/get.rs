@@ -86,6 +86,23 @@ pub async fn get_run(
     detail
 }
 
+/// Subagentes definidos en la instantánea de un intento (HU-031), sin cargar el resto del
+/// detalle (eventos, aprobaciones, worktree). Para lecturas frecuentes de la app, como el
+/// edificio (HU-034). Un intento que no existe → lista vacía.
+pub async fn run_snapshot_subagents(
+    store: &Store,
+    run_id: &str,
+) -> Result<Vec<super::SnapshotSubagent>, CoreError> {
+    let snapshot: Option<(String,)> = sqlx::query_as("SELECT snapshot FROM runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_optional(store.reader())
+        .await?;
+    Ok(match snapshot {
+        Some((json,)) => serde_json::from_str::<RunSnapshot>(&json)?.subagents,
+        None => Vec::new(),
+    })
+}
+
 async fn load(
     conn: &mut SqliteConnection,
     project_id: &str,

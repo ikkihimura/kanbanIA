@@ -28,6 +28,7 @@ import type { RemoveRunWorktreeInput } from "../../contracts/generated/RemoveRun
 import type { RunActivityChange } from "../../contracts/generated/RunActivityChange";
 import type { RunChange } from "../../contracts/generated/RunChange";
 import type { RunOutputView } from "../../contracts/generated/RunOutputView";
+import type { BuildingOverview } from "../../contracts/generated/BuildingOverview";
 import type { RunConversationPage } from "../../contracts/generated/RunConversationPage";
 import type { RunParticipantsView } from "../../contracts/generated/RunParticipantsView";
 import type { RunSettings } from "../../contracts/generated/RunSettings";
@@ -403,6 +404,14 @@ export function getRunParticipants(
   runId: string,
 ): Promise<RunParticipantsView> {
   return call("get_run_participants", { projectId, runId });
+}
+
+/**
+ * El edificio (HU-034): una planta por proyecto con sus intentos en marcha, permisos
+ * esperando y entregas por revisar, en una sola lectura y ya ordenadas por el núcleo.
+ */
+export function getBuilding(): Promise<BuildingOverview> {
+  return call("get_building");
 }
 
 /**

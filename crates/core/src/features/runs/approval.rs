@@ -472,6 +472,19 @@ pub struct WaitingApproval {
     pub since: String,
 }
 
+/// Regla única de «este intento espera una decisión»: expresión SQL booleana sobre los alias
+/// `p` (`run_approvals`) y `r` (su intento, `runs`). Un parámetro: la hora en ms
+/// (`Store::now_ms`). Petición pendiente sin caducar de un intento activo y sin petición de
+/// cancelación. La usan [`list_waiting_approvals`] y el edificio (`features::building`): si
+/// cambia, cambia para los dos. SQL estático: úsala dentro de `concat!`.
+macro_rules! waiting_approval {
+    () => {
+        "(p.state = 'pending' AND p.expires_at_ms > ? \
+          AND r.state IN ('running', 'waiting_approval') AND r.cancel_requested_at_ms IS NULL)"
+    };
+}
+pub(crate) use waiting_approval;
+
 /// Intentos del proyecto que esperan una decisión: activos, sin petición de cancelación y con
 /// alguna petición pendiente sin caducar (lectura). Señal real: sale de `run_approvals`, no
 /// de lo que diga el agente.
@@ -487,9 +500,9 @@ pub async fn list_waiting_approvals(
          COUNT(*) AS pending, ",
         iso_from_ms!("MIN(p.requested_at_ms)"),
         " AS since FROM run_approvals p JOIN runs r ON r.id = p.run_id \
-         JOIN stories s ON s.id = r.story_id WHERE r.project_id = ? AND p.state = 'pending' AND p.expires_at_ms > ? \
-         AND r.state IN ('running', 'waiting_approval') AND r.cancel_requested_at_ms IS NULL \
-         GROUP BY r.id ORDER BY MIN(p.requested_at_ms)"
+         JOIN stories s ON s.id = r.story_id WHERE r.project_id = ? AND ",
+        waiting_approval!(),
+        " GROUP BY r.id ORDER BY MIN(p.requested_at_ms)"
     ))
     .bind(project_id)
     .bind(now)

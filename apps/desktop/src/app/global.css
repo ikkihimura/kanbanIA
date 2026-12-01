@@ -1759,7 +1759,7 @@ fieldset.run-start__scenarios legend {
   color: var(--color-muted);
 }
 
-.mesa__generic {
+.generic-figure {
   flex: none;
   image-rendering: pixelated;
   color: var(--color-muted);
@@ -2093,4 +2093,281 @@ fieldset.run-start__scenarios legend {
 .markdown--plain {
   margin: 0;
   white-space: pre-wrap;
+}
+
+/* ---------- edificio de proyectos (HU-034) ---------- */
+
+.building-view {
+  gap: 16px;
+}
+
+/* Cabecera fija: el edificio se desplaza por debajo. */
+.building-view__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 24px;
+}
+
+.building-view__header .tabs {
+  margin: 0;
+  border: none;
+}
+
+.building-view__summary {
+  flex-basis: 100%;
+  margin: 0;
+  font-family: var(--font-mono);
+  color: var(--color-muted);
+}
+
+.building-view__empty {
+  display: grid;
+  gap: 16px;
+  justify-items: start;
+}
+
+.building-view__empty p {
+  margin: 0;
+}
+
+.building-view__scroll {
+  max-height: max(320px, calc(100vh - 300px));
+  padding: 8px;
+  overflow-y: auto;
+  border: 2px solid var(--color-border);
+  background: var(--color-bg);
+}
+
+.building {
+  display: grid;
+  max-width: 960px;
+  margin: 0 auto;
+}
+
+.building__roof {
+  display: grid;
+  justify-items: center;
+}
+
+.building__antenna {
+  width: var(--pixel);
+  height: 24px;
+  background: var(--color-border);
+}
+
+.building__sign {
+  padding: 4px 16px;
+  border: 2px solid var(--color-border);
+  border-bottom: none;
+  background: var(--color-surface);
+  font-family: var(--font-mono);
+  letter-spacing: 0.2em;
+  color: var(--color-accent);
+}
+
+.building__floors {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 2px solid var(--color-border);
+  border-inline-width: calc(2 * var(--pixel));
+}
+
+/* Una planta: franja con su forjado (borde inferior grueso). */
+.floor {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--color-surface-raised);
+  border-bottom: var(--pixel) solid var(--color-border);
+}
+
+.floor:last-child {
+  border-bottom: none;
+}
+
+/* Planta tranquila: luces apagadas. */
+.floor--quiet {
+  background: var(--color-surface);
+}
+
+.floor__plate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.floor__enter {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 2px solid var(--color-border);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.floor__enter:hover {
+  border-color: var(--color-accent);
+}
+
+.floor__name {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.floor__enter-hint {
+  font-size: 0.8125rem;
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.floor__quiet {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.floor__windows {
+  display: inline-flex;
+  gap: 8px;
+}
+
+.floor__window {
+  width: 24px;
+  height: 24px;
+  border: 2px solid var(--color-border);
+  background: var(--color-bg);
+}
+
+.floor__quiet-text,
+.floor__more {
+  margin: 0;
+  color: var(--color-muted);
+}
+
+.floor__rooms {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Una habitación: ventana encendida con quien trabaja dentro. */
+.room {
+  display: grid;
+  justify-items: start;
+  align-content: start;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  padding: 8px;
+  border: 2px solid var(--color-border);
+  border-top: var(--pixel) solid var(--color-accent);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.room--waiting {
+  border-top-color: var(--color-warn);
+}
+
+/* Cancelación pedida: luz neutra, ni trabajando ni esperando. */
+.room--cancelling {
+  border-top-color: var(--color-muted);
+}
+
+.room:hover {
+  border-color: var(--color-accent);
+}
+
+.room--waiting:hover {
+  border-color: var(--color-warn);
+}
+
+.room__story {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.room__people {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.room__coordinator,
+.room__subagents {
+  overflow-wrap: anywhere;
+}
+
+.room__people--subagents {
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+
+.building__ground {
+  display: grid;
+  justify-items: center;
+  border-bottom: var(--pixel) solid var(--color-border);
+}
+
+.building__door {
+  width: 48px;
+  height: 32px;
+  border: 2px solid var(--color-border);
+  border-bottom: none;
+  background: var(--color-surface);
+}
+
+.building-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.building-table th,
+.building-table td {
+  padding: 8px;
+  border: 2px solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.building-table thead th {
+  position: sticky;
+  top: -8px;
+  background: var(--color-surface);
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+}
+
+.building-table__runs {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.building-table__run {
+  text-align: left;
+  overflow-wrap: anywhere;
 }

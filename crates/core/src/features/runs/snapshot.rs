@@ -130,9 +130,16 @@ pub fn is_subagent_handle(text: &str) -> bool {
 /// todas las definiciones de la instantánea o no abre la sesión. Un ejecutor nuevo con
 /// atribución que no las reciba debe cruzar además `AcpSessionInfo.subagents`.
 pub fn subagent_agent_id(snapshot: &RunSnapshot, declared_type: Option<&str>) -> Option<String> {
+    subagent_agent_id_among(&snapshot.subagents, declared_type)
+}
+
+/// Igual que [`subagent_agent_id`], sobre la lista de subagentes de una instantánea.
+pub fn subagent_agent_id_among(
+    subagents: &[SnapshotSubagent],
+    declared_type: Option<&str>,
+) -> Option<String> {
     let declared = declared_type?;
-    snapshot
-        .subagents
+    subagents
         .iter()
         .find(|s| s.handle == declared)
         .map(|s| s.agent_id.clone())

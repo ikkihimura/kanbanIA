@@ -74,7 +74,9 @@ pub use execution_views::{
     RunConversationEntry, RunConversationPage, RunOutputKind, RunOutputLine, RunOutputStream,
     RunOutputView, RunParticipant, RunParticipantState, RunParticipantsView, WorktreeChanges,
 };
-pub use get::{MAX_DETAIL_EVENTS, RunDetail, RunEventRecord, RunStartRequest, get_run};
+pub use get::{
+    MAX_DETAIL_EVENTS, RunDetail, RunEventRecord, RunStartRequest, get_run, run_snapshot_subagents,
+};
 pub use list::list_story_runs;
 pub use node::{MAX_NODE_CANDIDATES, NodeCandidate, NodeSearchRoots, find_node_candidates};
 pub use retention::{
@@ -94,7 +96,7 @@ pub use snapshot::{
     MAX_RUN_SUBAGENTS, MAX_SUBAGENT_HANDLE_CHARS, RunSnapshot, SNAPSHOT_SCHEMA_VERSION,
     SnapshotAgent, SnapshotColumn, SnapshotCriterion, SnapshotEpic, SnapshotRepository,
     SnapshotStory, SnapshotStoryRef, SnapshotSubagent, is_subagent_handle, subagent_agent_id,
-    subagent_handle,
+    subagent_agent_id_among, subagent_handle,
 };
 pub use start::{
     AcpAgent, CODEX_HOME_DIR, CodexHomeStatus, RunExecutor, StartRunInput, TestScenario,
@@ -111,6 +113,8 @@ pub use worktree::{
     get_worktree_target, record_worktree_removal, worktrees_root,
 };
 
+// Regla de «espera una decisión», compartida con el edificio (`features::building`).
+pub(crate) use approval::waiting_approval;
 pub(crate) use close::{StoryClosed, cancel_story_runs, interrupt_restored_runs};
 // También la reevalúan `start_run` y `begin_dispatch`.
 pub(crate) use runnable::ensure_runnable;

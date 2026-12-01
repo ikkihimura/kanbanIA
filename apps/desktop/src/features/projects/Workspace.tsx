@@ -1,30 +1,32 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { Project } from "../../contracts/generated/Project";
-import {
-  describeError,
-  getLastOpenedProject,
-  openProject,
-} from "../../shared/ipc/commands";
+import { describeError, openProject } from "../../shared/ipc/commands";
 import { LeaveConfirmDialog } from "../../shared/ui/LeaveConfirmDialog";
 import {
   UnsavedScopeProvider,
   useUnsavedScope,
 } from "../../shared/ui/useUnsavedChangesGuard";
+import { BuildingView, type BuildingMode } from "../building/BuildingView";
 import { ProjectList } from "./ProjectList";
 import { StoryView } from "../stories/StoryView";
 import { TeamView } from "../team/TeamView";
 import { ProjectView, type ProjectTab, type SettingsTab } from "./ProjectView";
 
 type View =
-  | { kind: "starting" }
+  | { kind: "building" }
   | { kind: "list"; notice?: string }
   | { kind: "project"; project: Project; notice?: string }
   | { kind: "story"; project: Project; storyId: string }
   | { kind: "team"; from: View };
 
-/** Navegación entre la lista de proyectos y un proyecto. Al iniciar reabre el último abierto. */
+/**
+ * Navegación entre el edificio, la lista de proyectos, un proyecto, una historia y el Equipo.
+ * La app arranca en el edificio (HU-034).
+ */
 export function Workspace() {
-  const [view, setView] = useState<View>({ kind: "starting" });
+  const [view, setView] = useState<View>({ kind: "building" });
+  // Dibujo o lista del edificio: se recuerda mientras dure la sesión.
+  const [buildingMode, setBuildingMode] = useState<BuildingMode>("building");
   // Solo cuenta la última apertura pedida: clics rápidos no se aplican fuera de orden.
   const latestOpen = useRef(0);
   // La pestaña del proyecto se conserva al abrir una historia y volver.
@@ -37,25 +39,6 @@ export function Workspace() {
     returnFocus: Element | null;
   } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    getLastOpenedProject()
-      .then((last) => (last ? openProject(last.id) : null))
-      .then(
-        (project) => {
-          if (cancelled) return;
-          setView(project ? { kind: "project", project } : { kind: "list" });
-        },
-        () => {
-          // Si no se puede reabrir, la lista sigue siendo un punto de partida válido.
-          if (!cancelled) setView({ kind: "list" });
-        },
-      );
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   const open = useCallback((projectId: string, notice?: string) => {
     const ticket = ++latestOpen.current;
     openProject(projectId).then(
@@ -66,6 +49,24 @@ export function Workspace() {
               ? { kind: "project", project, notice }
               : { kind: "project", project },
           );
+      },
+      (error: unknown) => {
+        if (ticket !== latestOpen.current) return;
+        setView({
+          kind: "list",
+          notice: `No se pudo abrir el proyecto: ${describeError(error)}`,
+        });
+      },
+    );
+  }, []);
+
+  /** Abre una historia de un proyecto que aún no está abierto (desde el edificio). */
+  const openStory = useCallback((projectId: string, storyId: string) => {
+    const ticket = ++latestOpen.current;
+    openProject(projectId).then(
+      (project) => {
+        if (ticket === latestOpen.current)
+          setView({ kind: "story", project, storyId });
       },
       (error: unknown) => {
         if (ticket !== latestOpen.current) return;
@@ -96,14 +97,32 @@ export function Workspace() {
 
   // Navegación principal; no aparece en la pantalla de una historia, que tiene su propia salida
   // protegida frente a cambios sin guardar.
-  const nav = (current: "projects" | "team") => (
+  const nav = (current: "building" | "projects" | "team") => (
     <nav className="main-nav" aria-label="Secciones">
+      <button
+        type="button"
+        className="main-nav__item"
+        aria-current={current === "building" ? "page" : undefined}
+        onClick={() => {
+          if (view.kind !== "building") {
+            guardLeave(() => {
+              // Invalida una apertura de proyecto que siguiera en curso.
+              latestOpen.current++;
+              setView({ kind: "building" });
+            });
+          }
+        }}
+      >
+        Edificio
+      </button>
       <button
         type="button"
         className="main-nav__item"
         aria-current={current === "projects" ? "page" : undefined}
         onClick={() => {
-          if (view.kind === "team") setView(view.from);
+          // Desde Equipo vuelve a donde estaba (proyecto o lista); desde el edificio, a la lista.
+          if (view.kind === "team" && view.from.kind !== "building")
+            setView(view.from);
           else if (current !== "projects") backToList();
         }}
       >
@@ -149,11 +168,18 @@ export function Workspace() {
 
   function renderView() {
     switch (view.kind) {
-      case "starting":
+      case "building":
         return (
-          <p className="view" role="status">
-            Abriendo…
-          </p>
+          <>
+            {nav("building")}
+            <BuildingView
+              mode={buildingMode}
+              onModeChange={setBuildingMode}
+              onOpenProject={open}
+              onOpenStory={openStory}
+              onGoToProjects={backToList}
+            />
+          </>
         );
       case "team":
         return (

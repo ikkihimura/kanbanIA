@@ -11,7 +11,6 @@ import { Workspace } from "./Workspace";
 // sección (tienen sus propias pruebas).
 vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof commands>()),
-  getLastOpenedProject: vi.fn(),
   openProject: vi.fn(),
   setUnsavedChanges: vi.fn(),
   getStory: vi.fn(),
@@ -75,7 +74,56 @@ vi.mock("./ProjectList", () => ({
 }));
 vi.mock("../team/TeamView", () => ({ TeamView: () => <p>Vista de equipo</p> }));
 // La historia se abre en la pestaña «Mesa» (HU-032); el editor está en la pestaña «Historia».
-vi.mock("../runs/StoryTable", () => ({ StoryTable: () => <p>Mesa</p> }));
+vi.mock("../runs/StoryTable", () => ({
+  StoryTable: ({ storyId }: { storyId: string }) => <p>Mesa de {storyId}</p>,
+}));
+// La app arranca en el edificio (HU-034): desde ahí se entra al proyecto o a una historia.
+vi.mock("../building/BuildingView", () => ({
+  BuildingView: ({
+    mode,
+    onModeChange,
+    onOpenProject,
+    onOpenStory,
+    onGoToProjects,
+  }: {
+    mode: string;
+    onModeChange: (mode: "building" | "list") => void;
+    onOpenProject: (projectId: string) => void;
+    onOpenStory: (projectId: string, storyId: string) => void;
+    onGoToProjects: () => void;
+  }) => (
+    <div>
+      <p>Edificio en modo {mode}</p>
+      <button
+        type="button"
+        onClick={() => {
+          onModeChange("list");
+        }}
+      >
+        Ver como lista
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          onOpenProject("p1");
+        }}
+      >
+        Entrar en la planta
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          onOpenStory("p2", "s9");
+        }}
+      >
+        Abrir la habitación
+      </button>
+      <button type="button" onClick={onGoToProjects}>
+        Ir a Proyectos
+      </button>
+    </div>
+  ),
+}));
 vi.mock("../stories/StoryEditor", () => ({
   StoryEditor: ({ onBack }: { onBack: () => void }) => (
     <button
@@ -98,7 +146,6 @@ const project = {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocked.getLastOpenedProject.mockResolvedValue(project);
   mocked.openProject.mockResolvedValue(project);
   mocked.setUnsavedChanges.mockResolvedValue(undefined);
   mocked.getStory.mockRejectedValue(new Error("sin historia"));
@@ -107,6 +154,7 @@ beforeEach(() => {
 async function openSettings() {
   const user = userEvent.setup();
   render(<Workspace />);
+  await user.click(screen.getByRole("button", { name: "Entrar en la planta" }));
   await user.click(await screen.findByRole("tab", { name: "Configuración" }));
   return user;
 }
@@ -256,5 +304,107 @@ describe("Workspace: salir de la configuración con cambios sin guardar", () => 
     await user.click(screen.getByRole("button", { name: "← Proyectos" }));
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(screen.getByText("Lista de proyectos")).toBeVisible();
+  });
+});
+
+describe("Workspace: edificio (HU-034)", () => {
+  const nav = () => screen.getByRole("navigation", { name: "Secciones" });
+  const navItem = (name: string) => within(nav()).getByRole("button", { name });
+
+  it("la app arranca en el edificio, sin abrir ningún proyecto", () => {
+    render(<Workspace />);
+    expect(screen.getByText("Edificio en modo building")).toBeVisible();
+    expect(
+      within(nav())
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["Edificio", "Proyectos", "Equipo"]);
+    expect(navItem("Edificio")).toHaveAttribute("aria-current", "page");
+    expect(mocked.openProject).not.toHaveBeenCalled();
+  });
+
+  it("una planta abre su proyecto; «Edificio» vuelve", async () => {
+    const user = userEvent.setup();
+    render(<Workspace />);
+    await user.click(
+      screen.getByRole("button", { name: "Entrar en la planta" }),
+    );
+    expect(mocked.openProject).toHaveBeenCalledWith("p1");
+    expect(await screen.findByRole("tab", { name: "Tablero" })).toBeVisible();
+    expect(navItem("Proyectos")).toHaveAttribute("aria-current", "page");
+
+    await user.click(navItem("Edificio"));
+    expect(screen.getByText("Edificio en modo building")).toBeVisible();
+  });
+
+  it("una habitación abre la historia en su «Mesa»; «← Proyecto» lleva a su proyecto", async () => {
+    const user = userEvent.setup();
+    const other = { id: "p2", name: "Otro", revision: 1 } as unknown as Project;
+    mocked.openProject.mockResolvedValue(other);
+    render(<Workspace />);
+    await user.click(
+      screen.getByRole("button", { name: "Abrir la habitación" }),
+    );
+    expect(mocked.openProject).toHaveBeenCalledWith("p2");
+    expect(await screen.findByText("Mesa de s9")).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Mesa" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    await user.click(screen.getByRole("button", { name: "← Proyecto" }));
+    expect(await screen.findByRole("tab", { name: "Tablero" })).toBeVisible();
+  });
+
+  it("si el proyecto no se puede abrir, lo dice en la lista de proyectos", async () => {
+    const user = userEvent.setup();
+    mocked.openProject.mockRejectedValue(new Error("fallo"));
+    render(<Workspace />);
+    await user.click(
+      screen.getByRole("button", { name: "Abrir la habitación" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /No se pudo abrir el proyecto/,
+    );
+    expect(screen.getByText("Lista de proyectos")).toBeVisible();
+  });
+
+  it("con cambios sin guardar, ir al edificio pregunta antes", async () => {
+    const user = await openSettings();
+    await user.click(screen.getByRole("tab", { name: "Épicas" }));
+    await user.type(screen.getByLabelText("Borrador de épicas"), "E-nueva");
+
+    await user.click(navItem("Edificio"));
+    expect(
+      screen.getByRole("alertdialog", { name: "Cambios sin guardar" }),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Seguir editando" }));
+    expect(screen.getByLabelText("Borrador de épicas")).toHaveValue("E-nueva");
+
+    await user.click(navItem("Edificio"));
+    await user.click(screen.getByRole("button", { name: "Salir sin guardar" }));
+    expect(screen.getByText("Edificio en modo building")).toBeVisible();
+  });
+
+  it("recuerda «Lista» al salir del edificio y volver; desde Equipo, «Proyectos» va a la lista", async () => {
+    const user = userEvent.setup();
+    render(<Workspace />);
+    await user.click(screen.getByRole("button", { name: "Ver como lista" }));
+    expect(screen.getByText("Edificio en modo list")).toBeVisible();
+
+    await user.click(navItem("Equipo"));
+    expect(screen.getByText("Vista de equipo")).toBeVisible();
+    await user.click(navItem("Proyectos"));
+    expect(screen.getByText("Lista de proyectos")).toBeVisible();
+    await user.click(navItem("Edificio"));
+    expect(screen.getByText("Edificio en modo list")).toBeVisible();
+  });
+
+  it("el edificio vacío lleva a «Proyectos»", async () => {
+    const user = userEvent.setup();
+    render(<Workspace />);
+    await user.click(screen.getByRole("button", { name: "Ir a Proyectos" }));
+    expect(screen.getByText("Lista de proyectos")).toBeVisible();
+    expect(navItem("Proyectos")).toHaveAttribute("aria-current", "page");
   });
 });

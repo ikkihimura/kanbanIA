@@ -2,6 +2,7 @@ pub mod access;
 pub mod agent_activity;
 pub mod app_info;
 pub mod backup;
+pub mod building;
 pub mod claims;
 pub mod columns;
 pub mod epics;

@@ -50,7 +50,7 @@ impl RunState {
         }
     }
 
-    pub(super) fn parse(value: &str) -> Result<Self, CoreError> {
+    pub(crate) fn parse(value: &str) -> Result<Self, CoreError> {
         Self::ALL
             .into_iter()
             .find(|s| s.as_str() == value)
