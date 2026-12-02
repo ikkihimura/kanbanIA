@@ -214,7 +214,15 @@ impl Fake {
             };
         }
         if local_home {
-            let blackhole = proxies.len() == 8
+            // En Windows los nombres no distinguen mayúsculas (`HTTPS_PROXY` y `https_proxy`
+            // son la misma variable): se comparan los nombres en minúsculas sin repetidos.
+            let mut names: Vec<String> = proxies
+                .iter()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect();
+            names.sort();
+            names.dedup();
+            let blackhole = names == ["all_proxy", "http_proxy", "https_proxy", "no_proxy"]
                 && proxies
                     .iter()
                     .all(|(name, value)| match name.to_ascii_lowercase().as_str() {
