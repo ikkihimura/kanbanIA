@@ -9,6 +9,7 @@ import {
 import type { Agent } from "../../contracts/generated/Agent";
 import type { Column } from "../../contracts/generated/Column";
 import type { Epic } from "../../contracts/generated/Epic";
+import type { FloorRun } from "../../contracts/generated/FloorRun";
 import type { StoryClaim } from "../../contracts/generated/StoryClaim";
 import type { StorySummary } from "../../contracts/generated/StorySummary";
 import type { WaitingApproval } from "../../contracts/generated/WaitingApproval";
@@ -25,9 +26,18 @@ import {
 import { useAgentChanges } from "../../shared/ipc/useAgentChanges";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { formatTime } from "../../shared/ui/format";
+import {
+  plural,
+  runBadgeClass,
+  runPeople,
+  runStatus,
+  subagentsText,
+} from "../building/floorRun";
+import { useBuildingOverview } from "../building/useBuildingOverview";
 import { useUnexpiredClaims } from "../claims/useUnexpiredClaims";
 import { useRunChanges } from "../runs/useRunChanges";
 import { PRIORITY_LABEL } from "../stories/priorities";
+import { GenericFigure } from "../team/GenericFigure";
 import { PixelAvatar } from "../team/PixelAvatar";
 import { AcceptDialog } from "./AcceptDialog";
 import {
@@ -115,6 +125,17 @@ export function Board({ projectId, onOpenStory }: Props) {
     [projectId],
   );
   const waiting = useIpcResource(loadWaiting);
+  // Indicadores de intentos en marcha (HU-035): una capa aparte, con su propia lectura y sus
+  // propias relecturas. No toca `stories` ni `columns`, así que ni recarga el tablero ni
+  // cambia la lista a la que se liga la vista optimista; las tarjetas solo se vuelven a
+  // pintar (misma clave, mismo nodo), de modo que un arrastre en curso sigue.
+  const overview = useBuildingOverview();
+  const floor = overview.floors?.find((f) => f.projectId === projectId);
+  // Como mucho hay un intento en marcha por historia.
+  const runByStory = useMemo(
+    () => new Map((floor?.runs ?? []).map((run) => [run.storyId, run])),
+    [floor],
+  );
 
   const [filter, setFilter] = useState<BoardFilter>({ text: "", epicId: "" });
   const [laneMode, setLaneMode] = useState<LaneMode>("none");
@@ -506,6 +527,19 @@ export function Board({ projectId, onOpenStory }: Props) {
           tarjetas se muestran sin ellos.
         </p>
       )}
+      {overview.error !== null && (
+        <p className="field__hint">
+          No se pudieron cargar los intentos en marcha
+          {overview.floors === null
+            ? ": las tarjetas se muestran sin sus indicadores."
+            : ": los indicadores de las tarjetas pueden no estar al día."}
+        </p>
+      )}
+      {floor?.runsTruncated === true && (
+        <p className="field__hint">
+          Hay más intentos en marcha de los que se indican en las tarjetas.
+        </p>
+      )}
       {claims.state.status === "error" && (
         <p className="field__hint">
           No se pudieron cargar los reclamos de agentes: las tarjetas se
@@ -590,6 +624,8 @@ export function Board({ projectId, onOpenStory }: Props) {
                               (a) => a.id === story.agentId,
                             )}
                             claim={claimByStory.get(story.id)}
+                            run={runByStory.get(story.id)}
+                            team={agentList}
                             waitingApprovals={waitingByStory.get(story.id) ?? 0}
                             helpId={`${id}-help`}
                             disabled={busy}
@@ -686,6 +722,10 @@ interface CardProps {
   epic: Epic | undefined;
   agent: Agent | undefined;
   claim: StoryClaim | undefined;
+  /** Intento en marcha de la historia (HU-035), observado por la app; sin él no hay franja. */
+  run: FloorRun | undefined;
+  /** Equipo cargado, para los avatares del intento. */
+  team: Agent[];
   /** Peticiones de permiso pendientes en la base (HU-020), no lo que diga el agente. */
   waitingApprovals: number;
   helpId: string;
@@ -707,6 +747,8 @@ function BoardCard({
   epic,
   agent,
   claim,
+  run,
+  team,
   waitingApprovals,
   helpId,
   disabled,
@@ -722,6 +764,7 @@ function BoardCard({
   onDrop,
 }: CardProps) {
   const claimId = useId();
+  const runId = useId();
   const waitingId = useId();
   const waiting = waitingApprovals > 0;
   const blocked =
@@ -766,9 +809,10 @@ function BoardCard({
         type="button"
         className="card__open"
         ref={buttonRef}
-        // El permiso pendiente y el reclamo se anuncian al enfocar la tarjeta, antes de la
-        // ayuda de teclado.
+        // El intento en marcha, el permiso pendiente y el reclamo se anuncian al enfocar la
+        // tarjeta, antes de la ayuda de teclado.
         aria-describedby={[
+          run ? runId : null,
           waiting ? waitingId : null,
           claim ? claimId : null,
           helpId,
@@ -802,9 +846,12 @@ function BoardCard({
           {waitingApprovals > 1 && ` (${String(waitingApprovals)})`}
         </span>
       )}
+      {run && <CardRun id={runId} run={run} team={team} />}
+      {/* Un reclamo por MCP es lo que reporta un agente externo: la app no observa su
+          trabajo, así que no lleva avatares ni estado de ejecución. */}
       {claim && (
         <p className="card__meta card__claim" id={claimId}>
-          Reclamada por {claim.owner.agentName} · vence{" "}
+          Reclamada por MCP (reportado): {claim.owner.agentName} · vence{" "}
           {formatTime(claim.expiresAt)}
         </p>
       )}
@@ -844,5 +891,61 @@ function BoardCard({
         ))}
       </div>
     </li>
+  );
+}
+
+/**
+ * Franja del intento en marcha de una tarjeta (HU-035): quién participa y en qué estado está,
+ * según lo que observa la app. La frase completa va como texto (oculto a la vista, visible
+ * para lectores de pantalla y como descripción de la tarjeta); avatares e insignia la resumen.
+ */
+function CardRun({
+  id,
+  run,
+  team,
+}: {
+  id: string;
+  run: FloorRun;
+  team: Agent[];
+}) {
+  const people = runPeople(run, team);
+  const status = runStatus(run);
+  const working =
+    people.subagents.length + people.unknownSubagents + people.generic;
+  // Sin avatar propio: genéricos y subagentes del Equipo que ya no se encuentran.
+  const extra = people.unknownSubagents + people.generic;
+  const sentence =
+    `Intento #${String(run.runNumber)} ${status.toLowerCase()}: ${people.coordinator.name}` +
+    (working === 0
+      ? ""
+      : ` y ${plural(working, "subagente", "subagentes")} (${subagentsText(people) ?? ""})`);
+  return (
+    <p className="card__run" id={id} title={sentence}>
+      <span className="visually-hidden">{sentence}</span>
+      <span className="card__run-visual" aria-hidden="true">
+        <span className="card__run-label">Intento #{run.runNumber}</span>
+        {people.coordinator.agent !== null ? (
+          <PixelAvatar
+            spec={people.coordinator.agent.avatar}
+            name={people.coordinator.agent.name}
+            size={16}
+            decorative
+          />
+        ) : (
+          <GenericFigure size={16} />
+        )}
+        {people.subagents.map((agent) => (
+          <PixelAvatar
+            key={agent.id}
+            spec={agent.avatar}
+            name={agent.name}
+            size={16}
+            decorative
+          />
+        ))}
+        {extra > 0 && <span className="card__run-more">+{extra}</span>}
+        <span className={runBadgeClass(run)}>{status}</span>
+      </span>
+    </p>
   );
 }

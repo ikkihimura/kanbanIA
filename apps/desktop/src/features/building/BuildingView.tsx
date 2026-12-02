@@ -1,28 +1,25 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef } from "react";
 import type { Agent } from "../../contracts/generated/Agent";
 import type { BuildingFloor } from "../../contracts/generated/BuildingFloor";
 import type { FloorRun } from "../../contracts/generated/FloorRun";
-import {
-  describeError,
-  getBuilding,
-  listAgents,
-  onAgentChange,
-  onRunActivity,
-  onRunChange,
-} from "../../shared/ipc/commands";
+import { listAgents } from "../../shared/ipc/commands";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { formatDateTime } from "../../shared/ui/format";
 import { GenericFigure } from "../team/GenericFigure";
 import { PixelAvatar } from "../team/PixelAvatar";
+import {
+  agentLabel,
+  plural,
+  runBadgeClass,
+  runPeople,
+  runStatus,
+  subagentsText,
+  type RunPeople,
+} from "./floorRun";
+import { useBuildingOverview } from "./useBuildingOverview";
 
-/** Respaldo de los avisos: solo mientras hay intentos en marcha y la ventana se ve. */
-export const BUILDING_POLL_MS = 15_000;
-
-/**
- * Ventana única para agrupar los avisos (`run-change`, `agent-change`, `run-activity`): el
- * primero la abre y al cerrarla se relee una vez, lleguen los que lleguen por cualquier canal.
- */
-export const BUILDING_BATCH_MS = 500;
+// Las pruebas y quien monta la pantalla siguen importándolas de aquí.
+export { BUILDING_BATCH_MS, BUILDING_POLL_MS } from "./useBuildingOverview";
 
 export type BuildingMode = "building" | "list";
 
@@ -37,68 +34,8 @@ interface Props {
   onGoToProjects: () => void;
 }
 
-function plural(count: number, one: string, many: string): string {
-  return `${String(count)} ${count === 1 ? one : many}`;
-}
-
-/** Insignia del estado: verde si trabaja, ámbar si espera permiso, neutra si se cancela. */
-function runBadgeClass(run: FloorRun): string {
-  if (run.cancelRequested) return "badge";
-  return run.waitingApproval ? "badge badge--warn" : "badge badge--ok";
-}
-
-/**
- * Estado de un intento en marcha. «Espera permiso» sale solo de `waitingApproval` (una
- * petición vigente), no de `state`, que puede ir un paso por detrás.
- */
-function runStatus(run: FloorRun): string {
-  // Cancelación pedida que el supervisor aún no ha atendido: manda sobre lo demás.
-  if (run.cancelRequested) return "Cancelando";
-  if (run.waitingApproval) return "Espera permiso";
-  return run.state === "preparing" ? "Preparando" : "En ejecución";
-}
-
-interface RoomPeople {
-  coordinator: { name: string; agent: Agent | null };
-  /** Subagentes del Equipo que figuran trabajando, ya resueltos. */
-  subagents: Agent[];
-  /** Identificadores de subagentes del Equipo que no se encuentran en él. */
-  unknownSubagents: number;
-  generic: number;
-}
-
-function roomPeople(run: FloorRun, team: Agent[] | null): RoomPeople {
-  const find = (id: string) => team?.find((a) => a.id === id) ?? null;
-  const agent = find(run.agentId);
-  const subagents = run.workingSubagentIds
-    .map(find)
-    .filter((a): a is Agent => a !== null);
-  return {
-    coordinator: {
-      name: `${agent?.name ?? run.agentName} (A-${String(agent?.number ?? run.agentNumber)})`,
-      agent,
-    },
-    subagents,
-    unknownSubagents: run.workingSubagentIds.length - subagents.length,
-    generic: run.workingGenericSubagents,
-  };
-}
-
-const agentLabel = (agent: Agent) =>
-  `${agent.name} (A-${String(agent.number)})`;
-
-/** Subagentes que trabajan ahora, en texto («Beto (A-2), 1 del Equipo, 2 genéricos»). */
-function subagentsText(people: RoomPeople): string | null {
-  const parts = people.subagents.map(agentLabel);
-  if (people.unknownSubagents > 0)
-    parts.push(`${String(people.unknownSubagents)} del Equipo`);
-  if (people.generic > 0)
-    parts.push(plural(people.generic, "genérico", "genéricos"));
-  return parts.length === 0 ? null : parts.join(", ");
-}
-
 /** Todo lo que dice una habitación, en una frase (nombre accesible y texto de la lista). */
-function describeRun(run: FloorRun, people: RoomPeople): string {
+function describeRun(run: FloorRun, people: RunPeople): string {
   const subagents = subagentsText(people);
   return (
     `#${String(run.storyNumber)} ${run.storyTitle} · Intento #${String(run.runNumber)} · ` +
@@ -148,125 +85,7 @@ export function BuildingView({
   const id = useId();
   const agents = useIpcResource(listAgents);
 
-  // Última lectura buena del edificio; un error posterior no la borra.
-  const [floors, setFloors] = useState<BuildingFloor[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  // Planificador único de relecturas. Los tres avisos y el intervalo pasan por aquí:
-  // - una sola ventana de agrupación (`BUILDING_BATCH_MS`);
-  // - nunca más de una lectura en vuelo: si llega algo con una en curso, queda pendiente y se
-  //   relee una vez al terminar (ninguna respuesta se descarta);
-  // - con la ventana oculta no se lee: queda pendiente y se relee una vez al volver.
-  const scheduler = useRef({
-    alive: false,
-    inFlight: false,
-    pending: false,
-    timer: undefined as ReturnType<typeof setTimeout> | undefined,
-  });
-  const readNow = useCallback(() => {
-    const state = scheduler.current;
-    if (!state.alive) return;
-    if (state.inFlight) {
-      state.pending = true;
-      return;
-    }
-    read();
-
-    function read(): void {
-      state.inFlight = true;
-      state.pending = false;
-      getBuilding().then(
-        (data) => {
-          if (state.alive) {
-            setFloors(data.floors);
-            setError(null);
-          }
-          done();
-        },
-        (failure: unknown) => {
-          if (state.alive) setError(describeError(failure));
-          done();
-        },
-      );
-    }
-    function done(): void {
-      state.inFlight = false;
-      // Lo que llegó durante la lectura se atiende ahora, una sola vez. Con la ventana
-      // oculta sigue pendiente hasta `visibilitychange`.
-      if (
-        state.alive &&
-        state.pending &&
-        document.visibilityState === "visible"
-      )
-        read();
-    }
-  }, []);
-  /** Relectura por un aviso o por el intervalo: agrupada y solo con la ventana visible. */
-  const requestRead = useCallback(() => {
-    const state = scheduler.current;
-    if (!state.alive || state.timer !== undefined) return;
-    state.timer = setTimeout(() => {
-      state.timer = undefined;
-      if (document.visibilityState !== "visible") state.pending = true;
-      else readNow();
-    }, BUILDING_BATCH_MS);
-  }, [readNow]);
-  /** Relectura pedida por la persona («Actualizar», «Reintentar»): sin esperar la ventana. */
-  const refresh = useCallback(() => {
-    const state = scheduler.current;
-    if (state.timer !== undefined) {
-      clearTimeout(state.timer);
-      state.timer = undefined;
-    }
-    readNow();
-  }, [readNow]);
-
-  useEffect(() => {
-    const state = scheduler.current;
-    state.alive = true;
-    readNow();
-
-    const stops: (() => void)[] = [];
-    const listen = (subscription: Promise<() => void>) => {
-      void subscription.then(
-        (stop) => {
-          if (state.alive) stops.push(stop);
-          else stop();
-        },
-        () => {
-          // Sin eventos la app sigue funcionando: quedan el intervalo y «Actualizar».
-        },
-      );
-    };
-    // Los avisos no llevan datos útiles aquí: de cualquier proyecto o intento, solo piden releer.
-    listen(onRunChange(requestRead));
-    listen(onAgentChange(requestRead));
-    listen(onRunActivity(requestRead));
-
-    const onVisibility = () => {
-      if (document.visibilityState === "visible" && state.pending) readNow();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      state.alive = false;
-      if (state.timer !== undefined) clearTimeout(state.timer);
-      state.timer = undefined;
-      state.inFlight = false;
-      state.pending = false;
-      document.removeEventListener("visibilitychange", onVisibility);
-      for (const stop of stops) stop();
-    };
-  }, [readNow, requestRead]);
-
-  // Respaldo de los avisos, solo mientras hay intentos en marcha.
-  const running = floors?.some((f) => f.runs.length > 0) ?? false;
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(requestRead, BUILDING_POLL_MS);
-    return () => {
-      clearInterval(timer);
-    };
-  }, [running, requestRead]);
+  const { floors, error, refresh } = useBuildingOverview();
 
   // Al entrar en la pantalla el foco va a su título, como en el resto de vistas.
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -495,7 +314,7 @@ function Floor({
               <li key={run.runId}>
                 <Room
                   run={run}
-                  people={roomPeople(run, team)}
+                  people={runPeople(run, team)}
                   onOpen={() => {
                     onOpenStory(floor.projectId, run.storyId);
                   }}
@@ -519,7 +338,7 @@ function Room({
   onOpen,
 }: {
   run: FloorRun;
-  people: RoomPeople;
+  people: RunPeople;
   onOpen: () => void;
 }) {
   const { coordinator } = people;
@@ -619,7 +438,7 @@ function FloorTable({ floors, team, onOpenProject, onOpenStory }: FloorsProps) {
                           onOpenStory(floor.projectId, run.storyId);
                         }}
                       >
-                        {describeRun(run, roomPeople(run, team))}
+                        {describeRun(run, runPeople(run, team))}
                       </button>
                     </li>
                   ))}

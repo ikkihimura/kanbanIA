@@ -8,12 +8,17 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Agent } from "../../contracts/generated/Agent";
+import type { BuildingFloor } from "../../contracts/generated/BuildingFloor";
+import type { FloorRun } from "../../contracts/generated/FloorRun";
+import type { RunActivityChange } from "../../contracts/generated/RunActivityChange";
 import type { RunChange } from "../../contracts/generated/RunChange";
 import type { StoryClaim } from "../../contracts/generated/StoryClaim";
 import type { StoryDetail } from "../../contracts/generated/StoryDetail";
 import type { StorySummary } from "../../contracts/generated/StorySummary";
 import * as commands from "../../shared/ipc/commands";
 import { emitAgentChange, fakeAgentChanges } from "../../test/agentChanges";
+import { BUILDING_BATCH_MS } from "../building/useBuildingOverview";
 import { RUN_CHANGE_BATCH_MS } from "../runs/useRunChanges";
 import { Board } from "./Board";
 import { applyMove } from "./boardModel";
@@ -32,6 +37,8 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   listWaitingApprovals: vi.fn(),
   onAgentChange: vi.fn(),
   onRunChange: vi.fn(),
+  onRunActivity: vi.fn(),
+  getBuilding: vi.fn(),
 }));
 
 const mocked = vi.mocked(commands);
@@ -96,6 +103,9 @@ beforeEach(() => {
     });
   });
   mocked.listWaitingApprovals.mockResolvedValue([]);
+  // Indicadores de intentos (HU-035): por defecto, ningún intento en marcha.
+  mocked.getBuilding.mockResolvedValue({ floors: [] });
+  mocked.onRunActivity.mockResolvedValue(() => undefined);
   server = [
     card("s1", "todo", 0, {
       title: "Login",
@@ -163,12 +173,12 @@ describe("Board", () => {
       hour: "2-digit",
       minute: "2-digit",
     });
-    const text = `Reclamada por Jean Claude · vence ${hour}`;
+    const text = `Reclamada por MCP (reportado): Jean Claude · vence ${hour}`;
     const item = login.closest("li");
     if (!item) throw new Error("sin tarjeta");
     expect(await within(item).findByText(text)).toBeInTheDocument();
     // Se anuncia al enfocar la tarjeta, no solo se ve.
-    expect(login).toHaveAccessibleDescription(new RegExp(`^${text}`));
+    expect(login).toHaveAccessibleDescription(expect.stringContaining(text));
     expect(mocked.listActiveClaims).toHaveBeenCalledWith("p1");
 
     const api = screen.getByRole("button", { name: /^#2 API/ }).closest("li");
@@ -288,7 +298,7 @@ describe("Board", () => {
     fireEvent.keyDown(api, { key: "ArrowUp", altKey: true });
 
     expect(
-      await screen.findByText(/Reclamada por Jean Claude/),
+      await screen.findByText(/Reclamada por MCP \(reportado\): Jean Claude/),
     ).toBeInTheDocument();
     expect(mocked.listActiveClaims).toHaveBeenCalledTimes(2);
   });
@@ -329,7 +339,7 @@ describe("Board", () => {
     ).toBe(login);
     expect(screen.getByText("Bloqueada: Sin red")).toBeInTheDocument();
     expect(
-      await screen.findByText(/Reclamada por Jean Claude/),
+      await screen.findByText(/Reclamada por MCP \(reportado\): Jean Claude/),
     ).toBeInTheDocument();
     expect(mocked.listStories).toHaveBeenCalledTimes(2);
     expect(mocked.listActiveClaims).toHaveBeenCalledTimes(2);
@@ -709,5 +719,417 @@ describe("Board", () => {
     console.info(
       `[medición] tablero con 300 tarjetas: ${elapsed.toFixed(0)} ms en jsdom`,
     );
+  });
+});
+
+describe("Board: indicadores de intentos en marcha (HU-035)", () => {
+  const activityHandlers = new Set<(change: RunActivityChange) => void>();
+
+  function teamAgent(id: string, number: number, name: string): Agent {
+    return {
+      id,
+      number,
+      name,
+      role: "Rol",
+      provider: "",
+      model: "",
+      capabilities: [],
+      avatar: {
+        head: 2,
+        skin: 6,
+        eyes: 4,
+        mouth: 3,
+        hair: 6,
+        hairColor: 7,
+        accessory: 5,
+        background: 3,
+      },
+      specialty: "",
+      instructions: "",
+      assignedStories: 0,
+      revision: 1,
+    };
+  }
+
+  function floorRun(storyId: string, fields: Partial<FloorRun> = {}): FloorRun {
+    return {
+      runId: `r-${storyId}`,
+      runNumber: 2,
+      state: "running",
+      storyId,
+      storyNumber: Number(storyId.replace(/\D/g, "")),
+      storyTitle: "Título",
+      agentId: "a1",
+      agentNumber: 1,
+      agentName: "Nombre del intento",
+      waitingApproval: false,
+      cancelRequested: false,
+      workingSubagentIds: [],
+      workingGenericSubagents: 0,
+      ...fields,
+    };
+  }
+
+  function floorOf(
+    projectId: string,
+    runs: FloorRun[],
+    fields: Partial<BuildingFloor> = {},
+  ): BuildingFloor {
+    return {
+      projectId,
+      projectName: projectId,
+      runs,
+      runsTruncated: false,
+      waitingApprovals: 0,
+      pendingDeliveries: 0,
+      lastActivityAt: null,
+      ...fields,
+    };
+  }
+
+  const building = (...runs: FloorRun[]) => ({
+    floors: [
+      // Otro proyecto con una historia del mismo id: no debe mezclarse.
+      floorOf("p9", [floorRun("s4", { runNumber: 99 })]),
+      floorOf("p1", runs),
+    ],
+  });
+
+  function item(number: number): HTMLElement {
+    const found = screen
+      .getByRole("button", { name: new RegExp(`^#${String(number)} `) })
+      .closest("li");
+    if (!found) throw new Error("sin tarjeta");
+    return found;
+  }
+
+  const strip = (number: number) => item(number).querySelector(".card__run");
+
+  async function settle(): Promise<void> {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+
+  async function advance(ms: number): Promise<void> {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  function emitActivity(): void {
+    act(() => {
+      for (const handler of activityHandlers)
+        handler({ runId: "r-s1", storyId: "s1" });
+    });
+  }
+
+  function emitRunChange(): void {
+    act(() => {
+      for (const handler of runHandlers)
+        handler({ runIds: ["r-s1"], storyIds: ["s1"] });
+    });
+  }
+
+  beforeEach(() => {
+    activityHandlers.clear();
+    mocked.onRunActivity.mockImplementation((handler) => {
+      activityHandlers.add(handler);
+      return Promise.resolve(() => {
+        activityHandlers.delete(handler);
+      });
+    });
+    mocked.listAgents.mockResolvedValue([
+      teamAgent("a1", 1, "Ada"),
+      teamAgent("a2", 2, "Beto"),
+    ]);
+  });
+
+  it("la tarjeta con intento muestra participantes, estado e intento; las demás, nada", async () => {
+    mocked.getBuilding.mockResolvedValue(
+      building(
+        floorRun("s1", {
+          workingSubagentIds: ["a2", "ya-no-esta"],
+          workingGenericSubagents: 2,
+        }),
+        floorRun("s2", {
+          runNumber: 5,
+          agentId: "borrado",
+          agentNumber: 9,
+          agentName: "Zoe",
+        }),
+      ),
+    );
+    const { container } = render(
+      <Board projectId="p1" onOpenStory={vi.fn()} />,
+    );
+    const login = await screen.findByRole("button", { name: /^#1 Login/ });
+    await waitFor(() => {
+      expect(strip(1)).not.toBeNull();
+    });
+
+    // Coordinador del Equipo, un subagente del Equipo, y el resto contado.
+    const first = strip(1);
+    if (!first) throw new Error("sin franja");
+    const sentence =
+      "Intento #2 en ejecución: Ada (A-1) y 4 subagentes (Beto (A-2), 1 del Equipo, 2 genéricos)";
+    await within(item(1)).findByText(sentence);
+    expect(first.querySelectorAll(".pixel-avatar")).toHaveLength(2);
+    expect(within(item(1)).queryByTestId("generic-figure")).toBeNull();
+    expect(within(item(1)).getByText("Intento #2")).toBeInTheDocument();
+    expect(within(item(1)).getByText("+3")).toBeInTheDocument();
+    expect(within(item(1)).getByText("En ejecución")).toHaveClass(
+      "badge",
+      "badge--ok",
+    );
+    // La frase completa es texto accesible y se anuncia al enfocar la tarjeta, lo primero.
+    expect(login).toHaveAccessibleDescription(
+      expect.stringMatching(
+        /^Intento #2 en ejecución: Ada \(A-1\) y 4 subagentes/,
+      ),
+    );
+    expect(first.querySelector("[aria-hidden='true']")).toContainElement(
+      within(item(1)).getByText("En ejecución"),
+    );
+
+    // Coordinador que no está en el Equipo: silueta, nunca el avatar de otro.
+    const second = strip(2);
+    if (!second) throw new Error("sin franja");
+    expect(
+      within(item(2)).getByText("Intento #5 en ejecución: Zoe (A-9)"),
+    ).toBeInTheDocument();
+    expect(second.querySelector(".pixel-avatar")).toBeNull();
+    expect(within(item(2)).getByTestId("generic-figure")).toBeInTheDocument();
+    expect(within(item(2)).queryByText(/^\+/)).toBeNull();
+
+    // Sin intento en marcha: ni franja ni personajes ni estados (tampoco los de otro proyecto).
+    for (const number of [3, 4]) {
+      expect(strip(number)).toBeNull();
+      expect(item(number)).not.toHaveTextContent(/Intento #/);
+      expect(item(number).querySelector(".pixel-avatar")).toBeNull();
+    }
+    expect(screen.queryByText(/Intento #99/)).toBeNull();
+    expect(container.querySelector("[style]")).toBeNull();
+  });
+
+  it("el estado sigue la regla del edificio: Cancelando > Espera permiso > Preparando > En ejecución", async () => {
+    mocked.getBuilding.mockResolvedValue(
+      building(
+        floorRun("s1", {
+          cancelRequested: true,
+          waitingApproval: true,
+          state: "preparing",
+        }),
+        floorRun("s2", { waitingApproval: true, state: "running" }),
+        floorRun("s3", { state: "preparing" }),
+        // El estado dice «esperando», pero ya no hay petición vigente: manda el booleano.
+        floorRun("s4", { state: "waiting_approval", waitingApproval: false }),
+      ),
+    );
+    renderBoard();
+    await screen.findByRole("button", { name: /^#1 Login/ });
+    await waitFor(() => {
+      expect(strip(4)).not.toBeNull();
+    });
+    const badge = (number: number) =>
+      item(number).querySelector(".card__run .badge");
+    expect(badge(1)).toHaveTextContent("Cancelando");
+    expect(badge(1)).not.toHaveClass("badge--ok");
+    expect(badge(1)).not.toHaveClass("badge--warn");
+    expect(badge(2)).toHaveTextContent("Espera permiso");
+    expect(badge(2)).toHaveClass("badge--warn");
+    expect(badge(3)).toHaveTextContent("Preparando");
+    expect(badge(4)).toHaveTextContent("En ejecución");
+    expect(
+      within(item(1)).getByText(/^Intento #2 cancelando: Ada \(A-1\)$/),
+    ).toBeInTheDocument();
+    expect(
+      within(item(2)).getByText(/^Intento #2 espera permiso: Ada \(A-1\)$/),
+    ).toBeInTheDocument();
+  });
+
+  it("un aviso actualiza los indicadores sin recargar el tablero ni volver a montar las tarjetas", async () => {
+    vi.useFakeTimers();
+    mocked.getBuilding.mockResolvedValue(building(floorRun("s1")));
+    renderBoard();
+    await settle();
+    expect(strip(1)).toHaveTextContent("En ejecución");
+    const before = [1, 2, 3, 4].map(item);
+    const buttons = before.map((li) => li.querySelector(".card__open"));
+    const loads = {
+      stories: mocked.listStories.mock.calls.length,
+      columns: mocked.listColumns.mock.calls.length,
+    };
+
+    // Por `run-activity`: cambian los subagentes que trabajan.
+    mocked.getBuilding.mockResolvedValue(
+      building(floorRun("s1", { workingGenericSubagents: 3 })),
+    );
+    emitActivity();
+    await advance(BUILDING_BATCH_MS);
+    expect(within(item(1)).getByText("+3")).toBeInTheDocument();
+
+    // Por `run-change`: el intento de #1 espera permiso y empieza otro en #2.
+    mocked.getBuilding.mockResolvedValue(
+      building(floorRun("s1", { waitingApproval: true }), floorRun("s2")),
+    );
+    emitRunChange();
+    await advance(BUILDING_BATCH_MS);
+    expect(strip(1)).toHaveTextContent("Espera permiso");
+    expect(strip(2)).toHaveTextContent("En ejecución");
+
+    // El intento termina: la franja desaparece.
+    mocked.getBuilding.mockResolvedValue(building(floorRun("s2")));
+    emitRunChange();
+    await advance(BUILDING_BATCH_MS);
+    expect(strip(1)).toBeNull();
+
+    // El tablero no se recargó y las tarjetas son los mismos nodos.
+    expect(mocked.listStories).toHaveBeenCalledTimes(loads.stories);
+    expect(mocked.listColumns).toHaveBeenCalledTimes(loads.columns);
+    [1, 2, 3, 4].forEach((number, index) => {
+      expect(item(number)).toBe(before[index]);
+      expect(item(number).querySelector(".card__open")).toBe(buttons[index]);
+    });
+  });
+
+  it("una actualización de indicadores no interrumpe un arrastre en curso", async () => {
+    vi.useFakeTimers();
+    mocked.moveStory.mockImplementation((input) => {
+      server = applyMove(server, input.id, input.toColumnId, input.toIndex);
+      return Promise.resolve(onServer(input.id));
+    });
+    mocked.getBuilding.mockResolvedValue(building(floorRun("s2")));
+    renderBoard();
+    await settle();
+    const api = item(2);
+    const pantalla = item(3);
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(api, { dataTransfer });
+    expect(api).toHaveClass("card--dragging");
+
+    // Con la tarjeta en el aire cambian sus indicadores y los de la tarjeta de destino.
+    mocked.getBuilding.mockResolvedValue(
+      building(
+        floorRun("s2", { waitingApproval: true, workingGenericSubagents: 1 }),
+        floorRun("s3"),
+      ),
+    );
+    emitActivity();
+    await advance(BUILDING_BATCH_MS);
+    expect(strip(2)).toHaveTextContent("Espera permiso");
+    expect(strip(3)).toHaveTextContent("En ejecución");
+    // Misma tarjeta, todavía en arrastre.
+    expect(item(2)).toBe(api);
+    expect(item(3)).toBe(pantalla);
+    expect(api).toHaveClass("card--dragging");
+    expect(mocked.moveStory).not.toHaveBeenCalled();
+
+    fireEvent.dragOver(pantalla, { dataTransfer });
+    expect(pantalla).toHaveClass("card--drop-before");
+    fireEvent.drop(pantalla, { dataTransfer });
+    expect(mocked.moveStory).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "s2", toColumnId: "doing", toIndex: 0 }),
+    );
+    await settle();
+    expect(cardIn("En curso", 2)).toBeInTheDocument();
+    // La tarjeta movida conserva su indicador.
+    expect(strip(2)).toHaveTextContent("Espera permiso");
+  });
+
+  it("si no se pueden leer los intentos, el tablero funciona sin indicadores", async () => {
+    mocked.getBuilding.mockRejectedValue(new Error("fallo"));
+    mocked.moveStory.mockImplementation((input) => {
+      server = applyMove(server, input.id, input.toColumnId, input.toIndex);
+      return Promise.resolve(onServer(input.id));
+    });
+    const { container } = render(
+      <Board projectId="p1" onOpenStory={vi.fn()} />,
+    );
+    const api = await screen.findByRole("button", { name: /^#2 API/ });
+    expect(
+      await screen.findByText(
+        /No se pudieron cargar los intentos en marcha: las tarjetas se muestran sin sus indicadores\./,
+      ),
+    ).toBeInTheDocument();
+    expect(container.querySelector(".card__run")).toBeNull();
+    // Ni un error que tape el tablero ni una alerta: las tarjetas siguen ahí y se mueven.
+    expect(screen.getByRole("alert")).toBeEmptyDOMElement();
+    expect(screen.getAllByRole("button", { name: /^#\d / })).toHaveLength(4);
+    fireEvent.keyDown(api, { key: "ArrowRight", altKey: true });
+    await waitFor(() => {
+      expect(cardIn("En curso", 2)).toBeInTheDocument();
+    });
+    expect(mocked.moveStory).toHaveBeenCalledTimes(1);
+  });
+
+  it("si falla una relectura, conserva los indicadores y avisa de que pueden no estar al día", async () => {
+    vi.useFakeTimers();
+    mocked.getBuilding.mockResolvedValue(building(floorRun("s1")));
+    renderBoard();
+    await settle();
+    mocked.getBuilding.mockRejectedValueOnce(new Error("fallo"));
+    emitRunChange();
+    await advance(BUILDING_BATCH_MS);
+    expect(strip(1)).toHaveTextContent("En ejecución");
+    expect(
+      screen.getByText(
+        /los indicadores de las tarjetas pueden no estar al día/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("un reclamo por MCP es «reportado», sin avatares ni estado; con un intento a la vez se ven los dos", async () => {
+    mocked.listActiveClaims.mockResolvedValue([
+      claimOf("s1", "2099-11-12T10:30:00Z"),
+      claimOf("s2", "2099-11-12T10:30:00Z"),
+    ]);
+    mocked.getBuilding.mockResolvedValue(
+      building(floorRun("s1", { waitingApproval: true })),
+    );
+    renderBoard();
+    const login = await screen.findByRole("button", { name: /^#1 Login/ });
+    await waitFor(() => {
+      expect(strip(1)).not.toBeNull();
+    });
+
+    // Solo reclamo: rótulo «reportado» con el agente; nada que parezca un intento observado.
+    const reported = await within(item(2)).findByText(
+      /^Reclamada por MCP \(reportado\): Jean Claude · vence /,
+    );
+    expect(reported.querySelector("svg")).toBeNull();
+    expect(strip(2)).toBeNull();
+    expect(item(2)).not.toHaveTextContent(
+      /Intento #|En ejecución|Espera permiso|Preparando|Cancelando/,
+    );
+    expect(
+      item(2).querySelector(".pixel-avatar, [data-testid='generic-figure']"),
+    ).toBeNull();
+
+    // Reclamo e intento a la vez: cada uno con su rótulo, en elementos distintos.
+    const claim = within(item(1)).getByText(/^Reclamada por MCP \(reportado\)/);
+    const run = strip(1);
+    expect(run).toHaveTextContent("Intento #2");
+    expect(run).toHaveTextContent("Espera permiso");
+    expect(run).not.toContainElement(claim);
+    expect(run).not.toHaveTextContent(/Reclamada|reportado/);
+    expect(claim).not.toHaveTextContent(/Intento|Espera permiso/);
+    expect(login).toHaveAccessibleDescription(
+      expect.stringMatching(
+        /^Intento #2 espera permiso: Ada \(A-1\).*Reclamada por MCP \(reportado\): Jean Claude/,
+      ),
+    );
+  });
+
+  it("avisa si hay más intentos en marcha de los que caben en la lectura", async () => {
+    mocked.getBuilding.mockResolvedValue({
+      floors: [floorOf("p1", [floorRun("s1")], { runsTruncated: true })],
+    });
+    renderBoard();
+    expect(
+      await screen.findByText(
+        "Hay más intentos en marcha de los que se indican en las tarjetas.",
+      ),
+    ).toBeInTheDocument();
   });
 });

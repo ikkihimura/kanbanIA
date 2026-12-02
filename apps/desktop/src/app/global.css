@@ -2371,3 +2371,29 @@ fieldset.run-start__scenarios legend {
   text-align: left;
   overflow-wrap: anywhere;
 }
+
+/* ---------- indicadores de intentos en el tablero (HU-035) ---------- */
+
+.card__run {
+  margin: 0;
+  max-width: 100%;
+}
+
+.card__run-visual {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: 0.8125rem;
+}
+
+.card__run-label,
+.card__run-more {
+  font-family: var(--font-mono);
+  color: var(--color-muted);
+}
+
+.card__run .badge {
+  padding: 0 6px;
+  font-size: 0.75rem;
+}
