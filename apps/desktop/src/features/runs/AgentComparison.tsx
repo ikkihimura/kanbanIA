@@ -91,8 +91,12 @@ export const AGENT_COMPARISON: readonly Row[] = [
   {
     topic: "Tokens y coste",
     values: {
-      claudeCode: said(`No se guardan en el intento (${NOT_AVAILABLE}).`),
-      codex: said(`No se guardan en el intento (${NOT_AVAILABLE}).`),
+      claudeCode: said(
+        "Informa tokens y un coste estimado, que se guardan en el intento; el tope de gasto se aplica.",
+      ),
+      codex: said(
+        `Informa tokens, pero no coste (${NOT_AVAILABLE}): el tope de gasto no se aplica.`,
+      ),
     },
   },
   {

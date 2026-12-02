@@ -3,6 +3,7 @@ import type { RunState } from "../../contracts/generated/RunState";
 import type { RunSummary } from "../../contracts/generated/RunSummary";
 import {
   cancelRun,
+  getRunSettings,
   getStoryRelations,
   listAgents,
   listStoryRuns,
@@ -76,6 +77,8 @@ export function RunsPanel({
   );
   const relations = useIpcResource(loadRelations);
   const agents = useIpcResource(listAgents);
+  // Solo para proponer el tope de gasto por defecto al preparar un intento (HU-038).
+  const settings = useIpcResource(getRunSettings);
 
   const [selected, setSelected] = useState<{
     runId: string;
@@ -251,6 +254,12 @@ export function RunsPanel({
               : undefined
           }
           agents={agents.state.status === "ready" ? agents.state.data : null}
+          defaultCostLimitUsdMicros={
+            settings.state.status === "ready"
+              ? settings.state.data.defaultCostLimitUsdMicros
+              : undefined
+          }
+          defaultCostLimitFailed={settings.state.status === "error"}
           activeRun={activeRun}
           onShowRun={(runId) => {
             setSelected((current) => ({
@@ -416,8 +425,14 @@ export function RunsPanel({
                   <dd>{formatTokens(run.usage.inputTokens)}</dd>
                   <dt>Tokens de salida</dt>
                   <dd>{formatTokens(run.usage.outputTokens)}</dd>
-                  <dt>Coste</dt>
+                  <dt>Coste estimado</dt>
                   <dd>{formatCost(run.usage.costUsdMicros)}</dd>
+                  {run.costLimitUsdMicros !== null && (
+                    <>
+                      <dt>Tope de gasto</dt>
+                      <dd>{formatCost(run.costLimitUsdMicros)}</dd>
+                    </>
+                  )}
                 </dl>
                 {canStartRun(run) && (
                   <p className="field__hint">

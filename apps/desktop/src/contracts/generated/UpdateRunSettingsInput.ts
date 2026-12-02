@@ -17,4 +17,10 @@ nodePath: string | null, approvalNotifications: boolean,
 /**
  * Días de retención (HU-025). Ausente o `null` → se conserva el valor vigente.
  */
-retentionDays?: number | null, };
+retentionDays?: number | null, 
+/**
+ * Tope de gasto por defecto (HU-038). Tres casos, para poder quitarlo: campo **ausente** →
+ * se conserva el vigente; `null` → sin tope; un número → ese tope (0,01–1 000 USD en
+ * millonésimas de dólar; fuera de rango → `validation` en `defaultCostLimitUsdMicros`).
+ */
+defaultCostLimitUsdMicros?: number | null, };

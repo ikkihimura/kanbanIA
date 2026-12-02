@@ -16,9 +16,16 @@ import { useMutation } from "../../shared/ipc/useMutation";
 import { FieldError } from "../../shared/ui/FieldError";
 import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 import {
+  COST_LIMIT_ERROR,
+  COST_LIMIT_HINT,
+  costLimitText,
+  parseCostLimit,
+} from "./costLimit";
+import {
   ACP_AGENT_NAME,
   describeAgentIdentity,
   describeCapabilities,
+  formatCost,
 } from "./runFormat";
 
 /** Iguales que los límites del núcleo (`run_settings`); el núcleo vuelve a validarlos. */
@@ -30,6 +37,7 @@ type Field =
   | "maxConcurrency"
   | "timeoutMinutes"
   | "retentionDays"
+  | "defaultCostLimitUsdMicros"
   | "claudeAcpPath"
   | "codexAcpPath"
   | "nodePath";
@@ -104,6 +112,8 @@ function isRunSettings(value: unknown): value is RunSettings {
     (typeof v.nodePath === "string" || v.nodePath === null) &&
     typeof v.approvalNotifications === "boolean" &&
     typeof v.retentionDays === "number" &&
+    (typeof v.defaultCostLimitUsdMicros === "number" ||
+      v.defaultCostLimitUsdMicros === null) &&
     typeof v.revision === "number"
   );
 }
@@ -164,6 +174,10 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
   const [nodePath, setNodePath] = useState(initial.nodePath ?? "");
   const [notify, setNotify] = useState(initial.approvalNotifications);
   const [retention, setRetention] = useState(String(initial.retentionDays));
+  // Tope de gasto por defecto en dólares, como texto (coma o punto); vacío = sin tope.
+  const [costLimit, setCostLimit] = useState(
+    costLimitText(initial.defaultCostLimitUsdMicros),
+  );
   const [localErrors, setLocalErrors] = useState<
     Partial<Record<Field, UiError>>
   >({});
@@ -178,7 +192,8 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
     codexPath !== (base.codexAcpPath ?? "") ||
     nodePath !== (base.nodePath ?? "") ||
     notify !== base.approvalNotifications ||
-    retention !== String(base.retentionDays);
+    retention !== String(base.retentionDays) ||
+    costLimit.trim() !== costLimitText(base.defaultCostLimitUsdMicros);
   useUnsavedChangesGuard(dirty);
 
   const touch = () => {
@@ -191,6 +206,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
     const maxConcurrency = parseInRange(concurrency, CONCURRENCY_LIMITS);
     const timeoutMinutes = parseInRange(timeout, TIMEOUT_LIMITS);
     const retentionDays = parseInRange(retention, RETENTION_LIMITS);
+    const defaultCostLimit = parseCostLimit(costLimit);
     const errors: Partial<Record<Field, UiError>> = {};
     if (maxConcurrency === null)
       errors.maxConcurrency = {
@@ -210,12 +226,19 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
         field: "retentionDays",
         message: `Escribe un número entero de días entre ${String(RETENTION_LIMITS.min)} y ${String(RETENTION_LIMITS.max)}.`,
       };
+    if (!defaultCostLimit.ok)
+      errors.defaultCostLimitUsdMicros = {
+        code: "validation",
+        field: "defaultCostLimitUsdMicros",
+        message: COST_LIMIT_ERROR,
+      };
     setLocalErrors(errors);
     setMessage("");
     if (
       maxConcurrency === null ||
       timeoutMinutes === null ||
-      retentionDays === null
+      retentionDays === null ||
+      !defaultCostLimit.ok
     )
       return;
 
@@ -234,6 +257,8 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
       approvalNotifications: notify,
       // Se envía siempre (ausente = no cambia, pero así guarda lo que se ve).
       retentionDays,
+      // Siempre se envía: `null` quita el tope (ausente lo conservaría).
+      defaultCostLimitUsdMicros: defaultCostLimit.micros,
     });
     if (result.ok) {
       setBase(result.value);
@@ -245,6 +270,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
       setNodePath(result.value.nodePath ?? "");
       setNotify(result.value.approvalNotifications);
       setRetention(String(result.value.retentionDays));
+      setCostLimit(costLimitText(result.value.defaultCostLimitUsdMicros));
       setMessage("Configuración guardada.");
     } else if (
       result.error.code === "conflict" &&
@@ -263,12 +289,14 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
   const concurrencyError = fieldError("maxConcurrency");
   const timeoutError = fieldError("timeoutMinutes");
   const retentionError = fieldError("retentionDays");
+  const costLimitError = fieldError("defaultCostLimitUsdMicros");
   const generalError =
     serverError &&
     serverError.code !== "conflict" &&
     serverError.field !== "maxConcurrency" &&
     serverError.field !== "timeoutMinutes" &&
     serverError.field !== "retentionDays" &&
+    serverError.field !== "defaultCostLimitUsdMicros" &&
     serverError.field !== "claudeAcpPath" &&
     serverError.field !== "codexAcpPath" &&
     serverError.field !== "nodePath"
@@ -345,6 +373,35 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
           ejecución usa el valor vigente al salir de la cola.
         </span>
         <FieldError id={`${id}-timeout-error`} error={timeoutError} />
+      </div>
+
+      <div className="field">
+        <label htmlFor={`${id}-cost-limit`}>
+          Tope de gasto por defecto (USD)
+        </label>
+        <input
+          id={`${id}-cost-limit`}
+          type="text"
+          inputMode="decimal"
+          autoComplete="off"
+          value={costLimit}
+          aria-invalid={costLimitError ? true : undefined}
+          aria-describedby={describe(
+            `${id}-cost-limit-hint`,
+            costLimitError,
+            `${id}-cost-limit-error`,
+          )}
+          onChange={(event) => {
+            setCostLimit(event.target.value);
+            touch();
+          }}
+        />
+        <span id={`${id}-cost-limit-hint`} className="field__hint">
+          {COST_LIMIT_HINT} Es el valor que se propone al preparar un intento;
+          no cambia los intentos ya preparados. Al alcanzarlo, el intento se
+          cancela y queda «Fallido».
+        </span>
+        <FieldError id={`${id}-cost-limit-error`} error={costLimitError} />
       </div>
 
       <div className="field">
@@ -484,6 +541,10 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
             La configuración cambió mientras la editabas. Ahora es:{" "}
             {conflict.maxConcurrency} a la vez, {conflict.timeoutMinutes} min,
             limpieza a partir de {conflict.retentionDays} días,{" "}
+            {conflict.defaultCostLimitUsdMicros === null
+              ? "sin tope de gasto por defecto"
+              : `tope de gasto por defecto de ${formatCost(conflict.defaultCostLimitUsdMicros)}`}
+            ,{" "}
             {conflict.claudeAcpPath === null
               ? "sin adaptador de Claude Code"
               : `adaptador de Claude Code ${conflict.claudeAcpPath}`}

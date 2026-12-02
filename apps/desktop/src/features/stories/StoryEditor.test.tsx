@@ -861,11 +861,17 @@ describe("StoryEditor · intentos (HU-017)", () => {
     updatedAt: "2026-11-12T10:00:00Z",
     endedAt: null,
     endReason: null,
-    usage: { inputTokens: null, outputTokens: null, costUsdMicros: null },
+    usage: {
+      inputTokens: null,
+      outputTokens: null,
+      costUsdMicros: null,
+      cachedInputTokens: null,
+    },
     lastSequence: 1,
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    costLimitUsdMicros: null,
   };
   const frozen: RunDetail = {
     run: queued,

@@ -233,6 +233,9 @@ pub(super) enum ApprovalCloseCause {
     CancelRequested,
     /// Al abrir los datos: peticiones abiertas de intentos ya terminados (copias restauradas).
     Orphaned,
+    /// El supervisor está deteniendo el turno por su cuenta (tope de gasto, tiempo máximo o
+    /// cierre de la app, HU-038): el agente recibe `cancelled`.
+    TurnStopping,
 }
 
 impl ApprovalCloseCause {
@@ -241,6 +244,10 @@ impl ApprovalCloseCause {
             Self::RunEnded => "El intento terminó antes de aplicar una decisión.",
             Self::CancelRequested => "Se pidió cancelar el intento.",
             Self::Orphaned => "El intento ya no está activo.",
+            Self::TurnStopping => {
+                "Se está deteniendo el turno del agente (tope de gasto, tiempo máximo o cierre de \
+                 la app)."
+            }
         }
     }
 }
@@ -814,6 +821,39 @@ pub async fn cancel_approval(
         "La sesión del agente respondió «cancelado» (se canceló el turno o terminó).",
     )
     .await
+}
+
+/// El supervisor va a detener el turno del agente por su cuenta (HU-038: tope de gasto, tiempo
+/// máximo o cierre de la app), sin petición de cancelación de una persona. Cierra como
+/// `cancelled` las peticiones pendientes **y** las decididas sin entregar del intento, en una
+/// transacción `BEGIN IMMEDIATE`: desde aquí `decide_approval` da `approval_closed` y
+/// `resolve_approval` devuelve `Closed`, así que ninguna decisión consta como entregada
+/// después de que el agente reciba `cancelled`. Si quedaba en `waiting_approval`, vuelve a
+/// `running` (lo cierra después `finish_run`). Un intento ya terminado no cambia.
+///
+/// Errores: token de otro almacén → `forbidden`; intento inexistente → `not_found`.
+pub async fn close_run_approvals(
+    store: &Store,
+    token: &SupervisorToken,
+    run_id: &str,
+) -> Result<RunSummary, CoreError> {
+    ensure_token(store, token)?;
+    validate_id("runId", run_id)?;
+    let (run_id, clock) = (run_id.to_owned(), store.clone());
+    store
+        .write(move |conn| {
+            Box::pin(async move {
+                let now = clock.now_ms();
+                let run = require_run_any(conn, &run_id).await?;
+                if !run.state.is_terminal() {
+                    close_open_approvals(conn, &run.id, ApprovalCloseCause::TurnStopping, now)
+                        .await?;
+                    resume_if_none_pending(conn, &run.id, now).await?;
+                }
+                require_run_any(conn, &run.id).await
+            })
+        })
+        .await
 }
 
 async fn close_from_session(

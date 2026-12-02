@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::framing::{LineReader, ReadLine, write_message};
@@ -20,6 +21,7 @@ use super::permission::{
     MAX_PENDING_PERMISSIONS, MAX_SCOPE_CHARS, PermissionAnswer, PermissionAsk, PermissionBridge,
     PermissionEvent, PermissionPolicy, PermissionReply,
 };
+use super::usage::{CostReading, ReportedUsage, cost_of_update, tokens_of_prompt_result};
 use super::{
     AcpFailure, AcpLimits, AcpProfile, AcpStop, ISOLATION_NOTE, PROTOCOL_VERSION, SessionIsolation,
     SubagentDefinition, claude_code_session_meta,
@@ -105,6 +107,8 @@ enum Wait {
     Cancel,
     Deadline,
     PhaseTimeout,
+    /// El coste informado alcanzó el tope de gasto (HU-038).
+    CostLimit,
     Failed(AcpFailure),
 }
 
@@ -138,6 +142,14 @@ pub struct AcpClient {
     roster_due: Option<Instant>,
     /// Subagentes que la app define para la sesión (HU-031; solo con el perfil de Claude Code).
     subagents: Vec<SubagentDefinition>,
+    /// Tope de gasto del intento en millonésimas de dólar (HU-038).
+    cost_limit: Option<i64>,
+    /// El coste informado alcanzó el tope: el turno se detiene una sola vez.
+    cost_limit_hit: bool,
+    /// El agente informó un coste fuera de rango (no se registra, pero supera cualquier tope).
+    cost_excessive: bool,
+    /// Últimos totales de uso que informó el agente (HU-038), para quien los registra.
+    usage: watch::Sender<ReportedUsage>,
 }
 
 impl std::fmt::Debug for AcpClient {
@@ -168,7 +180,51 @@ impl AcpClient {
             turn_ending_reply: false,
             roster_due: None,
             subagents: Vec::new(),
+            cost_limit: None,
+            cost_limit_hit: false,
+            cost_excessive: false,
+            usage: watch::channel(ReportedUsage::default()).0,
         }
+    }
+
+    /// Tope de gasto del intento en millonésimas de dólar (HU-038). Si el coste estimado que
+    /// informa el agente lo alcanza, el turno se cancela ([`AcpStop::CostLimitReached`]). Con
+    /// Claude Code se pide además al SDK (`maxBudgetUsd`).
+    #[must_use]
+    pub fn with_cost_limit(mut self, cost_limit_usd_micros: Option<i64>) -> Self {
+        self.cost_limit = cost_limit_usd_micros.filter(|micros| *micros > 0);
+        self
+    }
+
+    /// Totales de uso que va informando el agente (HU-038): el coste en cada `usage_update` que
+    /// lo cambie y los tokens al terminar el turno. Datos reportados, no verificados.
+    pub fn usage_reports(&self) -> watch::Receiver<ReportedUsage> {
+        self.usage.subscribe()
+    }
+
+    /// El coste informado alcanzó el tope de gasto.
+    fn over_cost_limit(&self) -> bool {
+        match self.cost_limit {
+            None => false,
+            Some(_) if self.cost_excessive => true,
+            Some(limit) => self
+                .usage
+                .borrow()
+                .cost_usd_micros
+                .is_some_and(|cost| cost >= limit),
+        }
+    }
+
+    /// Guarda los tokens de una respuesta a `session/prompt` (lo que no venga no cambia).
+    fn note_tokens(&self, result: &Value) {
+        let tokens = tokens_of_prompt_result(result);
+        self.usage.send_if_modified(|usage| {
+            let before = *usage;
+            usage.input_tokens = tokens.input_tokens.or(usage.input_tokens);
+            usage.output_tokens = tokens.output_tokens.or(usage.output_tokens);
+            usage.cached_input_tokens = tokens.cached_input_tokens.or(usage.cached_input_tokens);
+            *usage != before
+        });
     }
 
     /// Política de permisos (por defecto, rechazar sin preguntar).
@@ -288,7 +344,7 @@ impl AcpClient {
                 }
             }
             SessionIsolation::ClaudeCodeSettings => {
-                let Some(meta) = claude_code_session_meta(&self.subagents) else {
+                let Some(meta) = claude_code_session_meta(&self.subagents, self.cost_limit) else {
                     self.system(
                         "Las definiciones de subagentes del intento no son válidas: no se abre \
                          la sesión.",
@@ -298,6 +354,13 @@ impl AcpClient {
                 };
                 params["_meta"] = meta;
                 self.system(ISOLATION_NOTE).await;
+                if self.cost_limit.is_some() {
+                    self.system(
+                        "La app pidió al agente que no supere el tope de gasto del intento \
+                         (maxBudgetUsd).",
+                    )
+                    .await;
+                }
                 if !self.subagents.is_empty() {
                     // Los nombres los genera el núcleo (ASCII corto); nada del texto del Equipo.
                     let handles: Vec<&str> =
@@ -447,7 +510,10 @@ impl AcpClient {
         self.sync_participants().await;
         let waited = self.await_response(id, None, deadline, Some(cancel)).await;
         let result = match waited {
-            Ok(Ok(result)) => self.stop_reason(&result).await,
+            Ok(Ok(result)) => {
+                self.note_tokens(&result);
+                self.stop_reason(&result).await
+            }
             Ok(Err(error)) => {
                 self.note_rpc_error("session/prompt", &error).await;
                 Err(AcpStop::Failed(if error.code == AUTH_REQUIRED {
@@ -458,8 +524,33 @@ impl AcpClient {
             }
             Err(Wait::Cancel) => Err(self.cancel_turn(id, &session_id, AcpStop::Cancelled).await),
             Err(Wait::Deadline) => Err(self.cancel_turn(id, &session_id, AcpStop::TimedOut).await),
+            Err(Wait::CostLimit) => {
+                self.system(
+                    "El coste estimado que informa el agente alcanzó el tope de gasto del \
+                     intento: se cancela el turno.",
+                )
+                .await;
+                Err(self
+                    .cancel_turn(id, &session_id, AcpStop::CostLimitReached)
+                    .await)
+            }
             Err(Wait::PhaseTimeout) => Err(AcpStop::Failed(AcpFailure::RequestFailed)),
             Err(Wait::Failed(failure)) => Err(AcpStop::Failed(failure)),
+        };
+        // El agente cortó el turno (error o `max_turn_requests`, como hace el SDK de Claude
+        // Code al superar `maxBudgetUsd`) con el coste ya por encima del tope (HU-038).
+        let result = match result {
+            Err(AcpStop::Failed(AcpFailure::TurnFailed | AcpFailure::LimitReached))
+                if self.over_cost_limit() =>
+            {
+                self.system(
+                    "El agente terminó el turno con el coste estimado por encima del tope de \
+                     gasto del intento.",
+                )
+                .await;
+                Err(AcpStop::CostLimitReached)
+            }
+            other => other,
         };
         let mut out = Vec::new();
         self.normalizer.flush(&mut out);
@@ -471,6 +562,76 @@ impl AcpClient {
         result
     }
 
+    /// Aplica las decisiones que ya estén en `answers`.
+    async fn apply_delivered(&mut self) {
+        let mut delivered = Vec::new();
+        if let Some(bridge) = self.permissions.as_mut() {
+            while let Ok(answer) = bridge.answers.try_recv() {
+                delivered.push(answer);
+            }
+        }
+        for answer in delivered {
+            self.on_answer(answer).await;
+        }
+    }
+
+    /// Pide a quien decide que cierre las peticiones del intento y espera su confirmación
+    /// (como mucho `AcpLimits::stop_ack_wait`, o la espera de apagado si es menor y la app se
+    /// cierra);
+    /// después aplica lo que quedó entregado. Sin puente (rechazar sin preguntar), nada.
+    async fn stop_permissions(&mut self) {
+        if self.permissions.is_none() {
+            return;
+        }
+        self.apply_delivered().await;
+        let Some(events) = self.permissions.as_ref().map(|b| b.events.clone()) else {
+            return;
+        };
+        let (ack, confirmed) = tokio::sync::oneshot::channel();
+        if events
+            .try_send(PermissionEvent::TurnStopping { ack })
+            .is_err()
+        {
+            self.system(
+                "No se pudo pedir a la app que cerrara las peticiones de permiso antes de \
+                 cancelar el turno: se cerrarán al terminar el intento.",
+            )
+            .await;
+            return;
+        }
+        self.system("Se cierran las peticiones de permiso antes de cancelar el turno.")
+            .await;
+        let fast = self
+            .fast_cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst));
+        let wait = if fast {
+            self.limits
+                .stop_ack_wait
+                .min(self.limits.shutdown_cancel_wait)
+        } else {
+            self.limits.stop_ack_wait
+        };
+        match tokio::time::timeout(wait, confirmed).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                self.system(
+                    "La app no pudo cerrar las peticiones de permiso: se cerrarán al terminar el \
+                     intento.",
+                )
+                .await;
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.system(
+                    "La app no confirmó a tiempo el cierre de las peticiones de permiso: se \
+                     cancela el turno igualmente y se cerrarán al terminar el intento.",
+                )
+                .await;
+            }
+        }
+        self.apply_delivered().await;
+    }
+
     /// `session/cancel` y espera acotada de la respuesta a `session/prompt`. Devuelve `cause`.
     async fn cancel_turn(&mut self, id: u64, session_id: &str, cause: AcpStop) -> AcpStop {
         self.cancelling = true;
@@ -480,6 +641,14 @@ impl AcpClient {
         let mut out = Vec::new();
         self.normalizer.flush(&mut out);
         self.emit(out).await;
+        // HU-038: antes de `session/cancel`, quien decide deja de entregar, cierra en el núcleo
+        // las peticiones abiertas (también las decididas sin entregar) y lo confirma. Como
+        // confirma después de terminar la entrega en curso, toda decisión que el núcleo haya
+        // marcado como entregada ya está en `answers` al confirmar: se aplica aquí, así que lo
+        // que consta como entregado es lo que recibe el agente (una decisión entregada precede
+        // a la cancelación). Si la confirmación no llega a tiempo, se sigue igual y `finish_run`
+        // cierra el resto (deuda documentada).
+        self.stop_permissions().await;
         let notification =
             jsonrpc::notification("session/cancel", json!({ "sessionId": session_id }));
         if self.send(&notification).await.is_err() {
@@ -508,6 +677,7 @@ impl AcpClient {
             .await
         {
             Ok(Ok(result)) => {
+                self.note_tokens(&result);
                 let reason = result
                     .get("stopReason")
                     .and_then(Value::as_str)
@@ -524,7 +694,7 @@ impl AcpClient {
                     self.system("El agente confirmó la cancelación.").await;
                 }
             }
-            Err(Wait::Deadline | Wait::PhaseTimeout | Wait::Cancel) => {
+            Err(Wait::Deadline | Wait::PhaseTimeout | Wait::Cancel | Wait::CostLimit) => {
                 self.system(
                     "El agente no respondió a la cancelación a tiempo: se termina el proceso.",
                 )
@@ -587,6 +757,7 @@ impl AcpClient {
             Ok(result) => Ok(result),
             Err(Wait::Cancel) => Err(AcpStop::Cancelled),
             Err(Wait::Deadline) => Err(AcpStop::TimedOut),
+            Err(Wait::CostLimit) => Err(AcpStop::CostLimitReached),
             Err(Wait::PhaseTimeout) => {
                 self.system(&format!(
                     "El agente no respondió a «{method}» en {} s.",
@@ -695,6 +866,15 @@ impl AcpClient {
                 Incoming::Notification { method, params } => {
                     if let Some(failure) = self.on_notification(&method, &params).await {
                         return Err(Wait::Failed(failure));
+                    }
+                    // HU-038: una sola vez, y nunca mientras ya se cancela el turno.
+                    if cancel.is_some()
+                        && !self.cancelling
+                        && !self.cost_limit_hit
+                        && self.over_cost_limit()
+                    {
+                        self.cost_limit_hit = true;
+                        return Err(Wait::CostLimit);
                     }
                 }
             }
@@ -1026,15 +1206,17 @@ impl AcpClient {
                     "Se ignoran actualizaciones de una sesión que no es la del intento.".into(),
                     &mut out,
                 );
-            } else if let Some(update) = params.get("update")
-                && let Effect::ModeChanged(mode) = self.normalizer.update(update, &mut out)
-                && let Some(required) = &self.required_mode
-                && &mode != required
-            {
-                out.push(Out::System(format!(
-                    "El agente cambió por su cuenta al modo «{mode}»: se detiene el turno (la política exige «{required}»)."
-                )));
-                failure = Some(AcpFailure::ModeUnavailable);
+            } else if let Some(update) = params.get("update") {
+                self.note_cost(update, &mut out);
+                if let Effect::ModeChanged(mode) = self.normalizer.update(update, &mut out)
+                    && let Some(required) = &self.required_mode
+                    && &mode != required
+                {
+                    out.push(Out::System(format!(
+                        "El agente cambió por su cuenta al modo «{mode}»: se detiene el turno (la política exige «{required}»)."
+                    )));
+                    failure = Some(AcpFailure::ModeUnavailable);
+                }
             }
         } else {
             let name = ascii_name(method);
@@ -1048,6 +1230,41 @@ impl AcpClient {
         }
         self.emit(out).await;
         failure
+    }
+
+    /// Coste de un `usage_update` de la sesión (HU-038): en dólares, se guarda; en otra moneda
+    /// se ignora y se anota una vez.
+    fn note_cost(&mut self, update: &Value, out: &mut Vec<Out>) {
+        if update.get("sessionUpdate").and_then(Value::as_str) != Some("usage_update") {
+            return;
+        }
+        match cost_of_update(update) {
+            CostReading::Absent => {}
+            CostReading::Usd(micros) => {
+                self.usage.send_if_modified(|usage| {
+                    let changed = usage.cost_usd_micros != Some(micros);
+                    usage.cost_usd_micros = Some(micros);
+                    changed
+                });
+            }
+            CostReading::Excessive => {
+                self.cost_excessive = true;
+                self.normalizer.note(
+                    "usage:excessive".into(),
+                    "El agente informó un coste fuera de rango: no se registra en el intento y \
+                     cuenta como por encima de cualquier tope de gasto."
+                        .into(),
+                    out,
+                );
+            }
+            CostReading::OtherCurrency => self.normalizer.note(
+                "usage:currency".into(),
+                "El agente informó el coste en otra moneda (o sin moneda): no se registra en el \
+                 intento ni cuenta para el tope de gasto."
+                    .into(),
+                out,
+            ),
+        }
     }
 
     async fn note_rpc_error(&mut self, method: &str, error: &RpcError) {

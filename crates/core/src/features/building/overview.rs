@@ -6,7 +6,7 @@ use ts_rs::TS;
 
 use crate::error::CoreError;
 use crate::features::agent_work::pending_delivery;
-use crate::features::runs::{RunState, waiting_approval};
+use crate::features::runs::{RunState, RunUsage, waiting_approval};
 use crate::platform::clock::iso_from_ms;
 use crate::platform::storage::Store;
 
@@ -70,6 +70,14 @@ pub struct FloorRun {
     /// Una persona pidió cancelarlo (o se archivó o aceptó su historia) y el supervisor aún no
     /// ha detenido el proceso: sigue en marcha, pero «cancelando».
     pub cancel_requested: bool,
+    /// Uso y coste informados hasta ahora (HU-038): totales acumulados del intento, `null` lo
+    /// que el agente no ha informado (nunca 0). El coste es la estimación del agente.
+    #[serde(default)]
+    pub usage: RunUsage,
+    /// Tope de gasto del intento en millonésimas de dólar (HU-038); `null` = sin tope.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub cost_limit_usd_micros: Option<i64>,
     /// Agentes del Equipo que figuran trabajando ahora como subagentes de este intento, según
     /// lo que reporta el agente (HU-030/031). El núcleo lo deja vacío: lo rellena el host con
     /// la foto de participantes del intento. Nunca incluye identidades no asociadas.
@@ -120,6 +128,11 @@ struct FloorRunRow {
     agent_name: String,
     waiting_approval: bool,
     cancel_requested: bool,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cost_usd_micros: Option<i64>,
+    cached_input_tokens: Option<i64>,
+    cost_limit_usd_micros: Option<i64>,
 }
 
 /// El edificio completo: todos los proyectos, con sus intentos en marcha y lo que espera a
@@ -174,7 +187,9 @@ async fn load(conn: &mut SqliteConnection, now: i64) -> Result<BuildingOverview,
     //    planta no baila mientras sus intentos avanzan.
     let rows: Vec<FloorRunRow> = sqlx::query_as(concat!(
         "SELECT project_id, run_id, run_number, state, story_id, story_number, story_title, \
-                agent_id, agent_number, agent_name, waiting_approval, cancel_requested \
+                agent_id, agent_number, agent_name, waiting_approval, cancel_requested, \
+                input_tokens, output_tokens, cost_usd_micros, cached_input_tokens, \
+                cost_limit_usd_micros \
          FROM (SELECT r.project_id, r.id AS run_id, r.number AS run_number, r.state, \
                       r.story_id, s.number AS story_number, s.title AS story_title, \
                       r.agent_id, a.number AS agent_number, a.name AS agent_name, \
@@ -182,6 +197,8 @@ async fn load(conn: &mut SqliteConnection, now: i64) -> Result<BuildingOverview,
         waiting_approval!(),
         ") AS waiting_approval, \
                       r.cancel_requested_at_ms IS NOT NULL AS cancel_requested, \
+                      r.input_tokens, r.output_tokens, r.cost_usd_micros, \
+                      r.cached_input_tokens, r.cost_limit_usd_micros, \
                       ROW_NUMBER() OVER (PARTITION BY r.project_id \
                                          ORDER BY r.created_at_ms DESC, r.id DESC) AS place \
                FROM runs r \
@@ -213,6 +230,13 @@ async fn load(conn: &mut SqliteConnection, now: i64) -> Result<BuildingOverview,
                 agent_name: row.agent_name,
                 waiting_approval: row.waiting_approval,
                 cancel_requested: row.cancel_requested,
+                usage: RunUsage {
+                    input_tokens: row.input_tokens,
+                    output_tokens: row.output_tokens,
+                    cost_usd_micros: row.cost_usd_micros,
+                    cached_input_tokens: row.cached_input_tokens,
+                },
+                cost_limit_usd_micros: row.cost_limit_usd_micros,
                 working_subagent_ids: Vec::new(),
                 working_generic_subagents: 0,
             });

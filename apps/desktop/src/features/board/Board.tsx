@@ -35,6 +35,7 @@ import {
 } from "../building/floorRun";
 import { useBuildingOverview } from "../building/useBuildingOverview";
 import { useUnexpiredClaims } from "../claims/useUnexpiredClaims";
+import { describeCost, formatCost } from "../runs/runFormat";
 import { useRunChanges } from "../runs/useRunChanges";
 import { PRIORITY_LABEL } from "../stories/priorities";
 import { GenericFigure } from "../team/GenericFigure";
@@ -918,7 +919,8 @@ function CardRun({
     `Intento #${String(run.runNumber)} ${status.toLowerCase()}: ${people.coordinator.name}` +
     (working === 0
       ? ""
-      : ` y ${plural(working, "subagente", "subagentes")} (${subagentsText(people) ?? ""})`);
+      : ` y ${plural(working, "subagente", "subagentes")} (${subagentsText(people) ?? ""})`) +
+    `. Coste estimado: ${describeCost(run.usage.costUsdMicros, run.costLimitUsdMicros)}`;
   return (
     <p className="card__run" id={id} title={sentence}>
       <span className="visually-hidden">{sentence}</span>
@@ -945,6 +947,13 @@ function CardRun({
         ))}
         {extra > 0 && <span className="card__run-more">+{extra}</span>}
         <span className={runBadgeClass(run)}>{status}</span>
+        {/* Solo si el agente lo informó: «no disponible» alargaría la tarjeta y ya está en la
+            frase completa (texto accesible y `title`). */}
+        {run.usage.costUsdMicros !== null && (
+          <span className="card__run-more">
+            {formatCost(run.usage.costUsdMicros)}
+          </span>
+        )}
       </span>
     </p>
   );

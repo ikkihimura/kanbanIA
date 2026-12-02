@@ -47,6 +47,7 @@ mod participants;
 mod permission;
 mod probe;
 mod profile;
+mod usage;
 
 use std::time::Duration;
 
@@ -71,6 +72,7 @@ pub use profile::{
     clear_codex_plugin_cache, codex_env, codex_home_config, ensure_codex_home,
     has_repository_config, is_subagent_handle,
 };
+pub use usage::ReportedUsage;
 
 /// Versión de ACP que habla este cliente.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -86,6 +88,10 @@ pub struct AcpLimits {
     pub shutdown_cancel_wait: Duration,
     /// Tras un fin normal: espera a que el adaptador termine solo al cerrar su stdin.
     pub close_wait: Duration,
+    /// Antes de `session/cancel`: espera de la confirmación de quien decide de que cerró las
+    /// peticiones de permiso (HU-038). Con la app cerrándose, como mucho
+    /// `shutdown_cancel_wait`.
+    pub stop_ack_wait: Duration,
     /// Escribir un mensaje en el stdin del agente (también compite con la cancelación y el
     /// tiempo máximo de la fase en curso).
     pub write_timeout: Duration,
@@ -98,6 +104,7 @@ impl Default for AcpLimits {
             cancel_wait: Duration::from_secs(10),
             shutdown_cancel_wait: Duration::from_secs(2),
             close_wait: Duration::from_secs(5),
+            stop_ack_wait: Duration::from_secs(2),
             write_timeout: Duration::from_secs(5),
         }
     }
@@ -135,5 +142,9 @@ pub enum AcpStop {
     Cancelled,
     /// Se agotó el tiempo máximo del intento.
     TimedOut,
+    /// HU-038: el coste estimado que informó el agente alcanzó el tope de gasto del intento (la
+    /// app canceló el turno como en [`AcpStop::Cancelled`], o el agente lo terminó con error o
+    /// `max_turn_requests` ya por encima del tope).
+    CostLimitReached,
     Failed(AcpFailure),
 }

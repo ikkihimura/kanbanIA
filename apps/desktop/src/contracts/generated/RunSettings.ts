@@ -36,4 +36,9 @@ approvalNotifications: boolean,
  * Antigüedad en días a partir de la cual la limpieza propone un intento terminado
  * (1..3650; por defecto 30). Nunca borra nada sola (HU-025).
  */
-retentionDays: number, revision: number, };
+retentionDays: number, 
+/**
+ * Tope de gasto que la app propone al preparar un intento, en millonésimas de dólar
+ * (HU-038; 0,01–1 000 USD). `null` = sin tope. No cambia los intentos ya creados.
+ */
+defaultCostLimitUsdMicros: number | null, revision: number, };

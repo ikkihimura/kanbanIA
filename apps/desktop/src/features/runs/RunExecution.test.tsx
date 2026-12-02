@@ -82,7 +82,12 @@ async function emitRunChange(...changes: RunChange[]): Promise<void> {
 
 // --- datos ---
 
-const NO_USAGE = { inputTokens: null, outputTokens: null, costUsdMicros: null };
+const NO_USAGE = {
+  inputTokens: null,
+  outputTokens: null,
+  costUsdMicros: null,
+  cachedInputTokens: null,
+};
 const HEAD_A = "0123456789abcdef0123456789abcdef01234567";
 const HEAD_B = "fedcba9876543210fedcba9876543210fedcba98";
 const BRANCH = "kanbania/h7-i1-0a1b2c3d";
@@ -106,6 +111,7 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    costLimitUsdMicros: null,
     ...overrides,
   };
 }
@@ -208,6 +214,7 @@ function settings(overrides: Partial<RunSettings> = {}): RunSettings {
     nodePath: null,
     approvalNotifications: false,
     retentionDays: 30,
+    defaultCostLimitUsdMicros: null,
     revision: 1,
     ...overrides,
   };
@@ -1391,6 +1398,7 @@ describe("Sistema → Ejecuciones", () => {
       nodePath: null,
       approvalNotifications: false,
       retentionDays: 30,
+      defaultCostLimitUsdMicros: null,
     });
     expect(
       await screen.findByText("✓ Configuración guardada."),
@@ -1426,7 +1434,7 @@ describe("Sistema → Ejecuciones", () => {
     await user.click(screen.getByRole("button", { name: "Guardar" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "La configuración cambió mientras la editabas. Ahora es: 4 a la vez, 60 min, limpieza a partir de 30 días, sin adaptador de Claude Code, sin adaptador de Codex, sin ruta de node y sin notificaciones de permisos.",
+      "La configuración cambió mientras la editabas. Ahora es: 4 a la vez, 60 min, limpieza a partir de 30 días, sin tope de gasto por defecto, sin adaptador de Claude Code, sin adaptador de Codex, sin ruta de node y sin notificaciones de permisos.",
     );
     // Lo escrito se conserva.
     expect(concurrency).toHaveValue(1);
@@ -1441,6 +1449,7 @@ describe("Sistema → Ejecuciones", () => {
       nodePath: null,
       approvalNotifications: false,
       retentionDays: 30,
+      defaultCostLimitUsdMicros: null,
     });
     expect(
       await screen.findByText("✓ Configuración guardada."),
@@ -1566,13 +1575,13 @@ describe("Iniciar con Claude Code (ACP)", () => {
 
   it("si no se puede leer la configuración, lo dice y permite volver a leerla", async () => {
     const user = userEvent.setup();
-    mocked.getRunSettings
-      .mockRejectedValueOnce({
-        code: "storage_unavailable",
-        message: "El almacenamiento no está disponible.",
-        recoverable: true,
-      } satisfies ErrorPayload)
-      .mockResolvedValue(settings({ claudeAcpPath: ACP_PATH }));
+    // La configuración se lee más de una vez (formulario de preparar y de iniciar): falla
+    // siempre hasta que se pide volver a leerla.
+    mocked.getRunSettings.mockRejectedValue({
+      code: "storage_unavailable",
+      message: "El almacenamiento no está disponible.",
+      recoverable: true,
+    } satisfies ErrorPayload);
     renderPanel();
 
     const region = await openDetail(user);
@@ -1584,6 +1593,9 @@ describe("Iniciar con Claude Code (ACP)", () => {
         /Claude Code y Codex no disponibles: no se pudo leer la configuración \(El almacenamiento no está disponible\.\)/,
       );
     });
+    mocked.getRunSettings.mockResolvedValue(
+      settings({ claudeAcpPath: ACP_PATH }),
+    );
     await user.click(
       within(region).getByRole("button", {
         name: "Volver a leer la configuración",
@@ -1958,6 +1970,7 @@ describe("Sistema → Ejecuciones: adaptador de Claude Code", () => {
       nodePath: null,
       approvalNotifications: false,
       retentionDays: 30,
+      defaultCostLimitUsdMicros: null,
     });
     await screen.findByText("✓ Configuración guardada.");
 
@@ -2461,7 +2474,7 @@ describe("Iniciar con Codex (ACP)", () => {
       "Su turno se detiene: Codex no admite «rechazar y continuar» al escribir archivos.",
     );
     expect(row("Tokens y coste")).toBe(
-      "No se guardan en el intento (no disponible).No se guardan en el intento (no disponible).",
+      "Informa tokens y un coste estimado, que se guardan en el intento; el tope de gasto se aplica.Informa tokens, pero no coste (no disponible): el tope de gasto no se aplica.",
     );
     expect(row("Retomar una sesión")).toBe(
       "No disponible en la app.No disponible en la app.",
@@ -2600,6 +2613,7 @@ describe("Sistema → Ejecuciones: Codex", () => {
       nodePath: null,
       approvalNotifications: false,
       retentionDays: 30,
+      defaultCostLimitUsdMicros: null,
     });
     expect(
       await screen.findByText("✓ Configuración guardada."),
@@ -2758,6 +2772,221 @@ describe("comandos de inicio de sesión de Codex", () => {
     // PowerShell: comillas simples; una ' se escribe ''.
     expect(codexLoginCommandPowerShell("C:\\Users\\o'brien\\$x")).toBe(
       "$env:CODEX_HOME='C:\\Users\\o''brien\\$x'; codex login",
+    );
+  });
+});
+
+describe("HU-038: tope de gasto por defecto en Sistema → Ejecuciones", () => {
+  const LABEL = "Tope de gasto por defecto (USD)";
+  const save = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(screen.getByRole("button", { name: "Guardar" }));
+  const sent = () => mocked.updateRunSettings.mock.calls.at(-1)?.[0];
+
+  it("vacío = sin tope; explica que es una estimación y que Codex no lo informa", async () => {
+    mocked.getRunSettings.mockResolvedValue(settings());
+    render(<RunSettingsPanel />);
+    const field = await screen.findByLabelText(LABEL);
+    expect(field).toHaveValue("");
+    expect(field).toHaveAccessibleDescription(
+      /vacío = sin tope.*coste estimado que informa el agente \(no es una factura\).*Codex no informa coste: con Codex el tope no se aplica/,
+    );
+  });
+
+  it("valida 0,01–1000 junto al campo, acepta coma o punto y envía millonésimas", async () => {
+    const user = userEvent.setup();
+    mocked.getRunSettings.mockResolvedValue(settings());
+    mocked.updateRunSettings.mockResolvedValue(
+      settings({ defaultCostLimitUsdMicros: 2_500_000, revision: 2 }),
+    );
+    render(<RunSettingsPanel />);
+    const field = await screen.findByLabelText(LABEL);
+
+    for (const text of ["0,001", "1000.5", "dos"]) {
+      await user.clear(field);
+      await user.type(field, text);
+      await save(user);
+      expect(field).toHaveAttribute("aria-invalid", "true");
+      expect(field).toHaveAccessibleDescription(
+        /Escribe un importe en dólares entre 0,01 y 1000/,
+      );
+    }
+    expect(mocked.updateRunSettings).not.toHaveBeenCalled();
+
+    await user.clear(field);
+    await user.type(field, "2.5");
+    expect(field).not.toHaveAttribute("aria-invalid");
+    await save(user);
+    await screen.findByText("✓ Configuración guardada.");
+    expect(sent()).toHaveProperty("defaultCostLimitUsdMicros", 2_500_000);
+    // Queda como lo guardó el núcleo.
+    expect(field).toHaveValue("2,50");
+  });
+
+  it("muestra el tope guardado y vaciarlo envía `null` (quitar), no lo omite", async () => {
+    const user = userEvent.setup();
+    mocked.getRunSettings.mockResolvedValue(
+      settings({ defaultCostLimitUsdMicros: 15_000 }),
+    );
+    mocked.updateRunSettings.mockResolvedValue(settings({ revision: 2 }));
+    render(<RunSettingsPanel />);
+    const field = await screen.findByLabelText(LABEL);
+    expect(field).toHaveValue("0,015");
+
+    await user.clear(field);
+    await save(user);
+    await screen.findByText("✓ Configuración guardada.");
+    const input = sent();
+    expect(input).toHaveProperty("defaultCostLimitUsdMicros", null);
+    expect(field).toHaveValue("");
+  });
+
+  it("el rechazo del núcleo en `defaultCostLimitUsdMicros` aparece en el campo", async () => {
+    const user = userEvent.setup();
+    mocked.getRunSettings.mockResolvedValue(settings());
+    mocked.updateRunSettings.mockRejectedValue(
+      validation("defaultCostLimitUsdMicros", "Fuera de rango."),
+    );
+    render(<RunSettingsPanel />);
+    const field = await screen.findByLabelText(LABEL);
+    await user.type(field, "3");
+    await save(user);
+    await waitFor(() => {
+      expect(field).toHaveAccessibleDescription(/Fuera de rango\./);
+    });
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByText(/No se pudo guardar/)).toBeNull();
+  });
+});
+
+describe("HU-038: tope de gasto al iniciar y uso en el detalle", () => {
+  const LIMITED = () => summary({ costLimitUsdMicros: 2_500_000 });
+
+  async function openWith(run: RunSummary) {
+    const user = userEvent.setup();
+    mocked.listStoryRuns.mockResolvedValue([run]);
+    mocked.getRun.mockResolvedValue(detail(run));
+    mocked.getRunSettings.mockResolvedValue(
+      settings({ claudeAcpPath: ACP_PATH, codexAcpPath: CODEX_PATH }),
+    );
+    mocked.getCodexHomeStatus.mockResolvedValue({
+      path: CODEX_HOME,
+      signedIn: true,
+    });
+    renderPanel();
+    const region = await openDetail(user);
+    return { user, region };
+  }
+
+  it("con Codex avisa de que el tope no se aplicará; con el proceso de prueba, de que no se usa", async () => {
+    const { user, region } = await openWith(LIMITED());
+    // Por defecto, el proceso de prueba.
+    expect(
+      await within(region).findByText(
+        "El proceso de prueba no gasta: el tope de gasto de este intento no se usa.",
+      ),
+    ).toBeInTheDocument();
+
+    const codex = await within(region).findByRole("radio", {
+      name: "Codex (ACP)",
+    });
+    await waitFor(() => {
+      expect(codex).toBeEnabled();
+    });
+    await user.click(codex);
+    expect(
+      within(region).getByText(
+        "Codex no informa coste: el tope no se aplicará.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(region).queryByText(/no gasta/)).toBeNull();
+
+    await user.click(
+      within(region).getByRole("radio", { name: "Claude Code (ACP)" }),
+    );
+    expect(
+      within(region).getByText(
+        /^Tope de gasto de este intento: 2,50 USD del coste estimado que informa el agente\. Al alcanzarlo, el intento se cancela\.$/,
+      ),
+    ).toBeInTheDocument();
+    expect(within(region).queryByText(/Codex no informa coste/)).toBeNull();
+  });
+
+  it("sin tope no hay ningún aviso de tope al elegir ejecutor", async () => {
+    const { user, region } = await openWith(summary());
+    const codex = await within(region).findByRole("radio", {
+      name: "Codex (ACP)",
+    });
+    await waitFor(() => {
+      expect(codex).toBeEnabled();
+    });
+    await user.click(codex);
+    expect(within(region).queryByText(/el tope no se aplicará/)).toBeNull();
+    expect(
+      within(region).queryByText(/Tope de gasto de este intento/),
+    ).toBeNull();
+  });
+
+  function usageFacts(region: HTMLElement): Record<string, string> {
+    const heading = within(region).getByRole("heading", {
+      name: "Uso informado por el agente",
+    });
+    // La lista de datos que sigue al título y a su explicación.
+    let node = heading.nextElementSibling;
+    while (node && node.tagName !== "DL") node = node.nextElementSibling;
+    if (!(node instanceof HTMLElement)) throw new Error("sin lista de uso");
+    const dl = node;
+    const terms = within(dl).getAllByRole("term");
+    const values = within(dl).getAllByRole("definition");
+    return Object.fromEntries(
+      terms.map((term, index) => [
+        term.textContent,
+        values[index]?.textContent ?? "",
+      ]),
+    );
+  }
+
+  it("lo no informado es «no disponible», nunca 0; el intento sin tope lo dice", async () => {
+    const { region } = await openWith(summary());
+    const facts = usageFacts(region);
+    expect(facts).toEqual({
+      "Tokens de entrada": "no disponible",
+      "Tokens de salida": "no disponible",
+      "Tokens de caché": "no disponible",
+      "Coste estimado": "no disponible",
+      "Tope de gasto": "sin tope",
+    });
+    expect(
+      within(region).getByText(
+        /El coste es una estimación del agente, no lo que se factura: con una suscripción no se paga aparte\./,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("muestra entrada, salida, caché, coste estimado y tope; un cero informado es un cero", async () => {
+    const { region } = await openWith(
+      summary({
+        state: "failed",
+        endedAt: "2026-11-12T10:10:00Z",
+        endReason:
+          "Alcanzó el tope de gasto de 2,50 USD (coste estimado que informa el agente).",
+        costLimitUsdMicros: 2_500_000,
+        usage: {
+          inputTokens: 12345,
+          outputTokens: 0,
+          cachedInputTokens: 678,
+          costUsdMicros: 2_610_000,
+        },
+      }),
+    );
+    const facts = usageFacts(region);
+    expect(facts["Tokens de entrada"]).toBe("12.345");
+    expect(facts["Tokens de salida"]).toBe("0");
+    expect(facts["Tokens de caché"]).toBe("678");
+    expect(facts["Coste estimado"]).toMatch(/^2,61 USD$/);
+    expect(facts["Tope de gasto"]).toMatch(/^2,50 USD$/);
+    // El motivo lo redacta el núcleo: se muestra tal cual.
+    expect(region).toHaveTextContent(
+      "Alcanzó el tope de gasto de 2,50 USD (coste estimado que informa el agente).",
     );
   });
 });

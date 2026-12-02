@@ -5,6 +5,7 @@ import type { Agent } from "../../contracts/generated/Agent";
 import type { AgentRef } from "../../contracts/generated/AgentRef";
 import type { ErrorPayload } from "../../contracts/generated/ErrorPayload";
 import type { RunDetail } from "../../contracts/generated/RunDetail";
+import type { RunSettings } from "../../contracts/generated/RunSettings";
 import type { RunSummary } from "../../contracts/generated/RunSummary";
 import type { StoryRelations } from "../../contracts/generated/StoryRelations";
 import * as commands from "../../shared/ipc/commands";
@@ -19,6 +20,7 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   getRun: vi.fn(),
   getStoryRelations: vi.fn(),
   listAgents: vi.fn(),
+  getRunSettings: vi.fn(),
 }));
 
 const mocked = vi.mocked(commands);
@@ -80,7 +82,12 @@ function relations(assigned: AgentRef | null): StoryRelations {
   };
 }
 
-const NO_USAGE = { inputTokens: null, outputTokens: null, costUsdMicros: null };
+const NO_USAGE = {
+  inputTokens: null,
+  outputTokens: null,
+  costUsdMicros: null,
+  cachedInputTokens: null,
+};
 
 function summary(overrides: Partial<RunSummary> = {}): RunSummary {
   return {
@@ -101,6 +108,7 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    costLimitUsdMicros: null,
     ...overrides,
   };
 }
@@ -165,6 +173,7 @@ function detail(overrides: Partial<RunDetail> = {}): RunDetail {
           inputTokens: 1200,
           outputTokens: null,
           costUsdMicros: null,
+          cachedInputTokens: null,
         },
       },
       {
@@ -191,6 +200,20 @@ function validation(field: string, message: string): ErrorPayload {
   return { code: "validation", message, recoverable: true, field };
 }
 
+function runSettings(defaultCostLimitUsdMicros: number | null): RunSettings {
+  return {
+    maxConcurrency: 2,
+    timeoutMinutes: 30,
+    claudeAcpPath: null,
+    codexAcpPath: null,
+    nodePath: null,
+    approvalNotifications: false,
+    retentionDays: 30,
+    defaultCostLimitUsdMicros,
+    revision: 1,
+  };
+}
+
 function renderPanel(props: Partial<Parameters<typeof RunsPanel>[0]> = {}) {
   const onDirtyChange = vi.fn();
   const view = render(
@@ -214,6 +237,8 @@ beforeEach(() => {
     agent("a2", 4, "Robo"),
   ]);
   mocked.getRun.mockResolvedValue(detail());
+  // Tope de gasto por defecto (HU-038): ninguno, salvo que la prueba diga otra cosa.
+  mocked.getRunSettings.mockResolvedValue(runSettings(null));
 });
 
 describe("RunsPanel", () => {
@@ -295,6 +320,7 @@ describe("RunsPanel", () => {
           inputTokens: 12345,
           outputTokens: null,
           costUsdMicros: 1_500_000,
+          cachedInputTokens: null,
         },
       }),
     ]);
@@ -314,7 +340,7 @@ describe("RunsPanel", () => {
     expect(unknown).not.toHaveTextContent(/\b0\b(?![:\d])/);
 
     expect(known).toHaveTextContent("12.345");
-    expect(known).toHaveTextContent(/1,50\s*US\$/);
+    expect(known).toHaveTextContent(/1,50 USD/);
     // Solo la salida falta.
     expect(facts(known).filter((t) => t === "no disponible")).toHaveLength(1);
   });
@@ -363,6 +389,7 @@ describe("RunsPanel", () => {
       projectId: "p1",
       storyId: "s1",
       note: "Empieza por los tests",
+      costLimitUsdMicros: null,
     });
     expect(input).not.toHaveProperty("agentId");
     expect(
@@ -607,7 +634,7 @@ describe("RunsPanel", () => {
     expect(rows.map((r) => r.textContent)).toEqual([
       expect.stringMatching(/^1\. .*Estado → En cola$/),
       expect.stringMatching(
-        /^2\. .*Uso reportado \(tokens de entrada: 1200; tokens de salida: no disponible; coste: no disponible\)$/,
+        /^2\. .*Uso reportado \(tokens de entrada: 1200; tokens de salida: no disponible; tokens de caché: no disponible; coste estimado: no disponible\)$/,
       ),
       expect.stringMatching(
         /^3\. .*Estado → Cancelado: Cancelado por una persona\.$/,
@@ -852,6 +879,7 @@ describe("HU-031: subagentes del Equipo al preparar un intento", () => {
       projectId: "p1",
       storyId: "s1",
       subagentIds: ["a2", "a4"],
+      costLimitUsdMicros: null,
     });
     // Tras preparar, el formulario queda limpio.
     await waitFor(() => {
@@ -1106,5 +1134,194 @@ describe("HU-031: subagentes en el detalle del intento", () => {
     );
     await screen.findByRole("heading", { name: "Detalle del intento #1" });
     expect(screen.queryByText("Subagentes definidos")).not.toBeInTheDocument();
+  });
+});
+
+describe("HU-038: tope de gasto al preparar un intento", () => {
+  const LABEL = "Tope de gasto (USD)";
+  const prepare = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(screen.getByRole("button", { name: "Preparar intento" }));
+  const sent = () => mocked.createRun.mock.calls.at(-1)?.[0];
+
+  beforeEach(() => {
+    mocked.createRun.mockResolvedValue(summary({ id: "r9", number: 1 }));
+  });
+
+  it("sin tope por defecto el campo está vacío y se envía `null`", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    const field = await screen.findByLabelText(LABEL);
+    await waitFor(() => {
+      expect(field).toBeEnabled();
+    });
+    expect(field).toHaveValue("");
+    expect(field).toHaveAccessibleDescription(
+      /vacío = sin tope.*coste estimado que informa el agente.*Codex no informa coste/,
+    );
+    await prepare(user);
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(1);
+    });
+    expect(sent()).toHaveProperty("costLimitUsdMicros", null);
+  });
+
+  it("se rellena con el tope por defecto de «Sistema» y eso es lo que se envía", async () => {
+    const user = userEvent.setup();
+    mocked.getRunSettings.mockResolvedValue(runSettings(2_500_000));
+    const { onDirtyChange } = renderPanel();
+    const field = await screen.findByLabelText(LABEL);
+    await waitFor(() => {
+      expect(field).toHaveValue("2,50");
+    });
+    // El valor propuesto no es un borrador.
+    expect(onDirtyChange).not.toHaveBeenCalledWith(true);
+    await prepare(user);
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(1);
+    });
+    expect(sent()).toHaveProperty("costLimitUsdMicros", 2_500_000);
+  });
+
+  it("se puede cambiar (coma o punto) o vaciar: se envía lo que se ve", async () => {
+    const user = userEvent.setup();
+    mocked.getRunSettings.mockResolvedValue(runSettings(2_500_000));
+    const { onDirtyChange } = renderPanel();
+    const field = await screen.findByLabelText(LABEL);
+    await waitFor(() => {
+      expect(field).toHaveValue("2,50");
+    });
+
+    await user.clear(field);
+    await user.type(field, "0.75");
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await prepare(user);
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(1);
+    });
+    expect(sent()).toHaveProperty("costLimitUsdMicros", 750_000);
+    // Tras preparar vuelve al valor por defecto.
+    await waitFor(() => {
+      expect(screen.getByLabelText(LABEL)).toHaveValue("2,50");
+    });
+
+    await user.clear(screen.getByLabelText(LABEL));
+    await prepare(user);
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(2);
+    });
+    expect(sent()).toHaveProperty("costLimitUsdMicros", null);
+  });
+
+  it("un importe no válido se señala junto al campo y no se envía", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    const field = await screen.findByLabelText(LABEL);
+    await waitFor(() => {
+      expect(field).toBeEnabled();
+    });
+    for (const text of ["0,001", "1000,01", "abc"]) {
+      await user.clear(field);
+      await user.type(field, text);
+      await prepare(user);
+      expect(field).toHaveAttribute("aria-invalid", "true");
+      expect(field).toHaveAccessibleDescription(
+        /Escribe un importe en dólares entre 0,01 y 1000/,
+      );
+    }
+    expect(mocked.createRun).not.toHaveBeenCalled();
+    // Al corregirlo, el error desaparece.
+    await user.clear(field);
+    await user.type(field, "1");
+    expect(field).not.toHaveAttribute("aria-invalid");
+    await prepare(user);
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(1);
+    });
+    expect(sent()).toHaveProperty("costLimitUsdMicros", 1_000_000);
+  });
+
+  it("el rechazo del núcleo en `costLimitUsdMicros` aparece en el campo", async () => {
+    const user = userEvent.setup();
+    mocked.createRun.mockRejectedValue(
+      validation(
+        "costLimitUsdMicros",
+        "El tope de gasto debe estar entre 0,01 y 1000 USD.",
+      ),
+    );
+    renderPanel();
+    const field = await screen.findByLabelText(LABEL);
+    await waitFor(() => {
+      expect(field).toBeEnabled();
+    });
+    await user.type(field, "5");
+    await prepare(user);
+    await waitFor(() => {
+      expect(field).toHaveAccessibleDescription(
+        /El tope de gasto debe estar entre 0,01 y 1000 USD\./,
+      );
+    });
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByText(/No se pudo preparar el intento/)).toBeNull();
+  });
+
+  it("mientras se lee la configuración no se puede preparar; si falla, se avisa y se prepara sin tope", async () => {
+    const user = userEvent.setup();
+    let fail: (reason: unknown) => void = () => undefined;
+    mocked.getRunSettings.mockReturnValue(
+      new Promise<RunSettings>((_resolve, reject) => {
+        fail = reject;
+      }),
+    );
+    renderPanel();
+    const field = await screen.findByLabelText(LABEL);
+    expect(field).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Preparar intento" }),
+    ).toBeDisabled();
+
+    fail({
+      code: "storage_unavailable",
+      message: "El almacenamiento no está disponible.",
+      recoverable: true,
+    } satisfies ErrorPayload);
+    await waitFor(() => {
+      expect(field).toBeEnabled();
+    });
+    expect(field).toHaveAccessibleDescription(
+      /No se pudo leer el tope por defecto de «Sistema»/,
+    );
+    await prepare(user);
+    await waitFor(() => {
+      expect(mocked.createRun).toHaveBeenCalledTimes(1);
+    });
+    expect(sent()).toHaveProperty("costLimitUsdMicros", null);
+  });
+
+  it("la lista dice «Coste estimado» y el tope del intento si lo tiene", async () => {
+    mocked.listStoryRuns.mockResolvedValue([
+      summary({
+        id: "r1",
+        number: 1,
+        state: "completed",
+        costLimitUsdMicros: 2_500_000,
+        usage: {
+          inputTokens: 10,
+          outputTokens: 20,
+          cachedInputTokens: 30,
+          costUsdMicros: 4_200,
+        },
+      }),
+    ]);
+    renderPanel();
+    const item = within(
+      await screen.findByRole("list", { name: /^Intentos/ }),
+    ).getByRole("listitem");
+    const terms = within(item)
+      .getAllByRole("term")
+      .map((dt) => dt.textContent);
+    expect(terms).toContain("Coste estimado");
+    expect(terms).toContain("Tope de gasto");
+    expect(item).toHaveTextContent(/0,0042 USD/);
+    expect(item).toHaveTextContent(/2,50 USD/);
   });
 });

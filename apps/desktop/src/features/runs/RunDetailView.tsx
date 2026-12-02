@@ -29,6 +29,7 @@ import {
   describeRunEvent,
   executorLabel,
   formatCost,
+  formatCostLimit,
   formatTokens,
   isActiveRun,
   isCancelPending,
@@ -338,6 +339,7 @@ function DetailBody({
             runId={run.id}
             runNumber={run.number}
             repositories={snapshot.repositories}
+            costLimitUsdMicros={run.costLimitUsdMicros}
             focusRef={startFocusRef}
             onStarted={onStarted}
             onStale={onChanged}
@@ -544,14 +546,24 @@ function DetailBody({
         <MarkdownPreview source={snapshot.instructions} />
       </div>
 
-      <h4 className="relations__title">Uso</h4>
+      <h4 className="relations__title">Uso informado por el agente</h4>
+      <p className="field__hint">
+        Totales acumulados que informa el agente, sin comprobar. Lo que no ha
+        informado figura como «{NOT_AVAILABLE}», que no es lo mismo que cero. El
+        coste es una estimación del agente, no lo que se factura: con una
+        suscripción no se paga aparte.
+      </p>
       <dl className="facts facts--compact">
         <dt>Tokens de entrada</dt>
         <dd>{formatTokens(run.usage.inputTokens)}</dd>
         <dt>Tokens de salida</dt>
         <dd>{formatTokens(run.usage.outputTokens)}</dd>
-        <dt>Coste</dt>
+        <dt>Tokens de caché</dt>
+        <dd>{formatTokens(run.usage.cachedInputTokens)}</dd>
+        <dt>Coste estimado</dt>
         <dd>{formatCost(run.usage.costUsdMicros)}</dd>
+        <dt>Tope de gasto</dt>
+        <dd>{formatCostLimit(run.costLimitUsdMicros)}</dd>
       </dl>
 
       <h4 className="relations__title">Eventos</h4>

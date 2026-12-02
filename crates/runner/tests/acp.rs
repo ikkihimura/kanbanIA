@@ -14,17 +14,18 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kanbania_core::error::ErrorCode;
 use kanbania_core::features::columns::{ColumnCategory, list_columns};
 use kanbania_core::features::projects::{CreateProjectInput, Project, create_project};
 use kanbania_core::features::relations::{SetStoryAgentInput, set_story_agent};
 use kanbania_core::features::repositories::{LinkRepositoryInput, link_repository};
 use kanbania_core::features::runs::{
     APPROVAL_TTL_MS, AcpAgent, AcpSessionInfo, ApprovalDecision, ApprovalState, CancelRunInput,
-    CreateRunInput, DecideApprovalInput, RunActivityChange, RunActivityKind, RunApproval,
-    RunDetail, RunEvent, RunExecutor, RunOutputKind, RunOutputLine, RunOutputStream,
-    RunParticipantState, RunParticipantsView, RunState, RunSummary, StartRunInput, SupervisorToken,
-    UpdateRunSettingsInput, cancel_run, create_run, decide_approval, get_run, get_run_settings,
-    prompt_digest, start_run, update_run_settings,
+    CostLimitChange, CreateRunInput, DecideApprovalInput, RunActivityChange, RunActivityKind,
+    RunApproval, RunDetail, RunEvent, RunExecutor, RunOutputKind, RunOutputLine, RunOutputStream,
+    RunParticipantState, RunParticipantsView, RunState, RunSummary, RunUsage, StartRunInput,
+    SupervisorToken, UpdateRunSettingsInput, cancel_run, create_run, decide_approval, get_run,
+    get_run_settings, prompt_digest, start_run, update_run_settings,
 };
 use kanbania_core::features::stories::{CreateStoryInput, Priority, create_story};
 use kanbania_core::features::team::{
@@ -42,8 +43,8 @@ use kanbania_runner::acp::{
 use kanbania_runner::output::{AgentKind, OutputLog, read_tail};
 use kanbania_runner::process::{ProcessSpec, RunningProcess, cancel_pair};
 use kanbania_runner::supervisor::{
-    ActivitySink, ApprovalNotice, ApprovalNotifier, Supervisor, SupervisorConfig, read_run_output,
-    read_run_participants,
+    ActivitySink, ApprovalNotice, ApprovalNotifier, DeliveryHook, Supervisor, SupervisorConfig,
+    read_run_output, read_run_participants,
 };
 
 const UI: &str = "ui";
@@ -223,6 +224,7 @@ impl Env {
                 node_path: None,
                 retention_days: None,
                 approval_notifications,
+                default_cost_limit_usd_micros: CostLimitChange::Keep,
             },
         )
         .await
@@ -245,6 +247,7 @@ impl Env {
                 node_path,
                 approval_notifications: current.approval_notifications,
                 retention_days: None,
+                default_cost_limit_usd_micros: CostLimitChange::Keep,
             },
         )
         .await
@@ -304,6 +307,7 @@ impl Env {
             cancel_wait: Duration::from_secs(2),
             shutdown_cancel_wait: Duration::from_secs(1),
             close_wait: Duration::from_secs(2),
+            stop_ack_wait: Duration::from_secs(10),
             write_timeout: Duration::from_secs(10),
         };
         config
@@ -334,6 +338,19 @@ impl Env {
         executor: RunExecutor,
         note: Option<String>,
         subagent_ids: Vec<String>,
+    ) -> RunSummary {
+        self.queued_full(supervisor, executor, note, subagent_ids, None)
+            .await
+    }
+
+    /// Igual, con un tope de gasto en el intento (HU-038).
+    async fn queued_full(
+        &self,
+        supervisor: &Supervisor,
+        executor: RunExecutor,
+        note: Option<String>,
+        subagent_ids: Vec<String>,
+        cost_limit_usd_micros: Option<i64>,
     ) -> RunSummary {
         let story = create_story(
             &self.store,
@@ -368,6 +385,7 @@ impl Env {
                 agent_id: None,
                 note,
                 subagent_ids,
+                cost_limit_usd_micros,
             },
         )
         .await
@@ -1295,6 +1313,98 @@ async fn real_supervised_run_uses_team_subagents() {
     );
     assert!(!lines.iter().any(|l| l.stream == RunOutputStream::Agent
         && (l.text.contains("INTRUSO") || l.text.contains("intruso"))));
+}
+
+/// HU-038 con Claude Code real: un intento con tope (por defecto el mínimo, 0,01 USD) registra el uso y el
+/// coste que informa el agente y se corta al alcanzar el tope (`maxBudgetUsd` del SDK o la
+/// cancelación de la app). Consume una sesión de la suscripción: solo con `KANBANIA_ACP_REAL` y
+/// autorización del propietario; nunca en CI. Con `KANBANIA_REAL_KEEP=1` conserva la carpeta.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Claude Code: solo con KANBANIA_ACP_REAL y autorización"]
+async fn real_supervised_run_records_usage_and_respects_the_cost_limit() {
+    let Some(adapter) = std::env::var_os("KANBANIA_ACP_REAL").map(PathBuf::from) else {
+        println!("KANBANIA_ACP_REAL no está definida: no se ejecuta nada.");
+        return;
+    };
+    assert!(adapter.is_absolute());
+    // Tope en micro-USD: `KANBANIA_REAL_COST_LIMIT_MICROS` o el mínimo (0,01 USD).
+    let limit: i64 = std::env::var("KANBANIA_REAL_COST_LIMIT_MICROS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    let env = Env::new().await;
+    env.set_adapter(Some(adapter.to_str().unwrap().to_owned()))
+        .await;
+    env.commit_file("a.txt", "El archivo A habla de manzanas.\n");
+    env.commit_file("b.txt", "El archivo B habla de naranjas.\n");
+    let mut config = env.config(&[]);
+    config.acp_limits = AcpLimits::default();
+    let supervisor = env.supervisor(config).await;
+    let note = "Lee a.txt, después b.txt y después el README, de uno en uno (una herramienta por \
+                mensaje), y resume cada archivo en una frase. No edites ni crees archivos y no \
+                ejecutes comandos.";
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeAcp,
+            Some(note.into()),
+            Vec::new(),
+            Some(limit),
+        )
+        .await;
+    let started = Instant::now();
+    let detail = loop {
+        let detail = env.detail(&run).await;
+        if matches!(detail.run.state, RunState::WaitingApproval) {
+            env.decide_pending(&run, ApprovalDecision::Reject).await;
+            supervisor.wake();
+        }
+        if detail.run.state.is_terminal() {
+            break detail;
+        }
+        assert!(started.elapsed() < Duration::from_secs(300), "sin terminar");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    supervisor.shutdown().await;
+    let system = env.texts(&run, RunOutputStream::System);
+    let usage_lines: Vec<String> = env
+        .output(&run)
+        .into_iter()
+        .filter(|l| l.kind == Some(RunOutputKind::Usage))
+        .map(|l| l.text)
+        .collect();
+    println!(
+        "OBSERVADO: estado {:?}; motivo {:?}; uso {:?}; tope {:?}",
+        detail.run.state, detail.run.end_reason, detail.run.usage, detail.run.cost_limit_usd_micros
+    );
+    println!("USO (salida): {usage_lines:?}");
+    println!("SYS: {system:?}");
+    if std::env::var_os("KANBANIA_REAL_KEEP").is_some() {
+        println!("DATOS: {}", env.data_dir.display());
+        let Env { _dir, store, .. } = env;
+        store.close().await;
+        let _ = _dir.keep();
+    }
+    // El coste estimado que informa Claude Code queda en el intento.
+    let cost = detail
+        .run
+        .usage
+        .cost_usd_micros
+        .expect("sin coste registrado");
+    assert!(cost > 0, "{:?}", detail.run.usage);
+    // Con el tope alcanzado, el intento falla con el motivo del núcleo.
+    if cost >= limit {
+        assert_eq!(detail.run.state, RunState::Failed, "{:?}", detail.run);
+        assert!(
+            detail
+                .run
+                .end_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("Alcanzó el tope de gasto de ")),
+            "{:?}",
+            detail.run.end_reason
+        );
+    }
 }
 
 /// HU-031: los subagentes elegidos del Equipo se definen en la sesión de Claude Code (solo con
@@ -2811,4 +2921,458 @@ async fn an_npm_adapter_without_node_needs_the_node_path() {
         "La ruta de node configurada ya no existe o no es ejecutable (p. ej. tras cambiar de \
          versión con nvm): actualízala en Sistema → Ejecuciones.",
     );
+}
+
+// --- HU-038: uso y coste ---
+
+/// Ejecuta un escenario con un tope de gasto en el intento hasta un estado terminal.
+async fn scenario_with_limit(
+    env: &Env,
+    executor: RunExecutor,
+    args: &[&str],
+    limit: Option<i64>,
+) -> (RunSummary, RunDetail) {
+    let supervisor = env.supervisor(env.config(args)).await;
+    let run = env
+        .queued_full(&supervisor, executor, None, Vec::new(), limit)
+        .await;
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    (run, detail)
+}
+
+fn usage_events(detail: &RunDetail) -> Vec<RunUsage> {
+    detail
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            RunEvent::UsageReported(usage) => Some(usage.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reported_usage_and_cost_are_recorded_in_the_run() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let (run, detail) = scenario_with_limit(
+        &env,
+        RunExecutor::ClaudeAcp,
+        &["usage", "--log", log.to_str().unwrap()],
+        None,
+    )
+    .await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    // CA-1: coste acumulado en dólares (el de otra moneda se ignora) y tokens del turno
+    // (`inputTokens` sin la caché; caché = lectura + escritura).
+    assert_eq!(
+        detail.run.usage,
+        RunUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(45),
+            cost_usd_micros: Some(250_000),
+            cached_input_tokens: Some(1_030),
+        }
+    );
+    assert_eq!(detail.run.cost_limit_usd_micros, None);
+    let events = usage_events(&detail);
+    assert!(!events.is_empty());
+    // Los totales registrados nunca bajan y nada se registra dos veces igual.
+    let costs: Vec<i64> = events.iter().filter_map(|u| u.cost_usd_micros).collect();
+    assert!(costs.windows(2).all(|w| w[0] < w[1]), "{costs:?}");
+    assert_eq!(costs.last(), Some(&250_000));
+    // La línea de uso de la salida se mantiene (una por `usage_update`).
+    assert_eq!(env.agent_lines(&run, RunOutputKind::Usage).len(), 4);
+    let system = env.texts(&run, RunOutputStream::System);
+    assert_eq!(
+        system
+            .iter()
+            .filter(|l| l.contains("coste en otra moneda"))
+            .count(),
+        1,
+        "{system:?}"
+    );
+    assert!(
+        !system.iter().any(|l| l.contains("maxBudgetUsd")),
+        "{system:?}"
+    );
+    assert!(
+        !system.iter().any(|l| l.contains("No se pudo registrar")),
+        "{system:?}"
+    );
+    // Sin tope, la app no pide presupuesto al agente.
+    assert!(
+        !received(&log).iter().any(|l| l.starts_with("maxBudgetUsd")),
+        "{:?}",
+        received(&log)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reaching_the_cost_limit_cancels_the_turn_and_kills_the_tree() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let pids = env.base.join("pids del hijo.txt");
+    let (run, detail) = scenario_with_limit(
+        &env,
+        RunExecutor::ClaudeAcp,
+        &[
+            "cost_limit",
+            "--log",
+            log.to_str().unwrap(),
+            "--pids",
+            pids.to_str().unwrap(),
+        ],
+        Some(1_000_000),
+    )
+    .await;
+    // CA-2: motivo del núcleo con el tope del intento, nunca texto del agente.
+    assert_failed(
+        &detail,
+        "Alcanzó el tope de gasto de 1,00 USD (coste estimado que informa el agente).",
+    );
+    assert_eq!(detail.run.cost_limit_usd_micros, Some(1_000_000));
+    assert_eq!(detail.run.usage.cost_usd_micros, Some(1_500_000));
+    // El tope se pidió también al SDK de Claude Code, en dólares.
+    let lines = received(&log);
+    assert!(lines.contains(&"maxBudgetUsd: 1.0".to_owned()), "{lines:?}");
+    // La app canceló el turno como una cancelación (`session/cancel`) y, sin respuesta,
+    // terminó el árbol.
+    assert!(
+        lines.contains(&"cancelación recibida".to_owned()),
+        "{lines:?}"
+    );
+    let system = env.texts(&run, RunOutputStream::System);
+    assert!(
+        system
+            .iter()
+            .any(|l| l.contains("alcanzó el tope de gasto del intento: se cancela el turno")),
+        "{system:?}"
+    );
+    assert!(
+        system
+            .iter()
+            .any(|l| l.contains("no respondió a la cancelación a tiempo")),
+        "{system:?}"
+    );
+    #[cfg(unix)]
+    {
+        let pid: i32 = std::fs::read_to_string(&pids)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!alive_after_grace(pid).await, "el hijo {pid} sigue vivo");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_below_the_reported_cost_is_not_reached() {
+    let env = Env::new().await;
+    // 0,30 USD > 0,25 USD informados: el turno termina normalmente.
+    let (_, detail) =
+        scenario_with_limit(&env, RunExecutor::ClaudeAcp, &["usage"], Some(300_000)).await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert_eq!(detail.run.usage.cost_usd_micros, Some(250_000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_reports_tokens_but_no_cost_so_its_limit_does_not_apply() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let (run, detail) = scenario_with_limit(
+        &env,
+        RunExecutor::CodexAcp,
+        &["usage", "--log", log.to_str().unwrap()],
+        Some(10_000),
+    )
+    .await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert_eq!(
+        detail.run.usage,
+        RunUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(45),
+            cost_usd_micros: None,
+            cached_input_tokens: Some(1_030),
+        }
+    );
+    let system = env.texts(&run, RunOutputStream::System);
+    assert_eq!(
+        system
+            .iter()
+            .filter(|l| *l == "Este agente no informa coste: el tope de gasto no se aplica.")
+            .count(),
+        1,
+        "{system:?}"
+    );
+    // Codex no recibe `_meta` (el agente falso lo exige): tampoco `maxBudgetUsd`.
+    assert!(!received(&log).iter().any(|l| l.starts_with("maxBudgetUsd")));
+}
+
+const COST_LIMIT_REASON: &str =
+    "Alcanzó el tope de gasto de 1,00 USD (coste estimado que informa el agente).";
+
+/// Revisión de seguridad (C1): al detener el turno por el tope, el supervisor cierra en el
+/// núcleo las peticiones de permiso **antes** de `session/cancel`; una decisión de una persona
+/// mientras el agente aún no ha respondido a la cancelación → `approval_closed`, y nada consta
+/// como entregado. El agente falso retiene su respuesta hasta que la prueba lo suelta (`--hold`):
+/// sin umbrales de tiempo.
+#[tokio::test(flavor = "multi_thread")]
+async fn reaching_the_cost_limit_closes_pending_approvals_before_cancelling() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let hold = env.base.join("soltar la cancelación");
+    let mut config = env.config(&[
+        "approval_cost_limit",
+        "--log",
+        log.to_str().unwrap(),
+        "--hold",
+        hold.to_str().unwrap(),
+    ]);
+    config.acp_limits.cancel_wait = Duration::from_secs(120);
+    let supervisor = env.supervisor(config).await;
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeAcp,
+            None,
+            Vec::new(),
+            Some(1_000_000),
+        )
+        .await;
+    let started = Instant::now();
+    let closed = loop {
+        let detail = env.detail(&run).await;
+        if let Some(approval) = detail
+            .approvals
+            .iter()
+            .find(|a| a.state == ApprovalState::Cancelled)
+        {
+            // El agente aún retiene la cancelación: el intento sigue activo.
+            assert!(!detail.run.state.is_terminal(), "{:?}", detail.run);
+            break approval.clone();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "la petición no se cerró: {:?}",
+            detail.approvals
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!closed.delivered);
+    let late = decide_approval(
+        &env.store,
+        &Actor::Human,
+        &DecideApprovalInput {
+            request_id: rid(),
+            project_id: env.project.id.clone(),
+            approval_id: closed.id.clone(),
+            decision: ApprovalDecision::AllowOnce,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(late.code(), ErrorCode::ApprovalClosed);
+    supervisor.wake();
+    let worktree = env.worktree(&run).await;
+    std::fs::write(&hold, "").unwrap();
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    assert_failed(&detail, COST_LIMIT_REASON);
+    assert_eq!(detail.approvals.len(), 1, "{:?}", detail.approvals);
+    assert_eq!(detail.approvals[0].state, ApprovalState::Cancelled);
+    assert!(!detail.approvals[0].delivered);
+    let lines = received(&log);
+    assert!(
+        lines.contains(&"permiso: cancelled".to_owned()),
+        "{lines:?}"
+    );
+    assert!(!worktree.join("nota.txt").exists());
+    // El agente recibió `session/cancel` después del cierre en el núcleo (misma hora del
+    // sistema en los dos procesos).
+    let cancel_ms: i64 = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("session/cancel a "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let closed_ms = iso_ms(detail.approvals[0].decided_at.as_deref().unwrap());
+    assert!(closed_ms <= cancel_ms, "{closed_ms} > {cancel_ms}");
+}
+
+/// `AAAA-MM-DDTHH:MM:SS.sssZ` (formato de `iso_from_ms!`) → ms Unix.
+fn iso_ms(iso: &str) -> i64 {
+    let n = |range: std::ops::Range<usize>| iso[range].parse::<i64>().unwrap();
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    // Días desde 1970-01-01 (algoritmo «days from civil»).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds = n(11..13) * 3600 + n(14..16) * 60 + n(17..19);
+    (days * 86_400 + seconds) * 1000 + n(20..23)
+}
+
+#[test]
+fn iso_ms_matches_known_instants() {
+    assert_eq!(iso_ms("1970-01-01T00:00:00.000Z"), 0);
+    assert_eq!(iso_ms("2000-03-01T00:00:01.250Z"), 951_868_801_250);
+}
+
+/// Revisión de seguridad (R1): el núcleo marca una decisión «permitir» como entregada y el
+/// broker la retiene (gancho de prueba) justo cuando el cliente detiene el turno por el tope.
+/// El cliente espera la confirmación del cierre antes de `session/cancel`, así que la decisión
+/// entregada llega al agente: lo que consta como entregado es exactamente lo que recibió. El
+/// gancho se suelta cuando el cliente ya ha vaciado su cola y espera la confirmación (sin
+/// depender de tiempos).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_delivered_while_the_turn_stops_is_what_the_agent_receives() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let trigger = env.base.join("informar el coste");
+    let mut config = env.config(&[
+        "approval_race",
+        "--log",
+        log.to_str().unwrap(),
+        "--trigger",
+        trigger.to_str().unwrap(),
+    ]);
+    config.acp_limits.stop_ack_wait = Duration::from_secs(120);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (hook_entered, hook_release) = (entered.clone(), release.clone());
+    config.delivery_hook = Some(DeliveryHook(Arc::new(move || {
+        let (entered, release) = (hook_entered.clone(), hook_release.clone());
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+        })
+    })));
+    let supervisor = env.supervisor(config).await;
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeAcp,
+            None,
+            Vec::new(),
+            Some(1_000_000),
+        )
+        .await;
+    env.decide_pending(&run, ApprovalDecision::AllowOnce).await;
+    supervisor.wake();
+    tokio::time::timeout(Duration::from_secs(60), entered.notified())
+        .await
+        .unwrap();
+    // El núcleo ya la dio por entregada; el broker la retiene antes de enviarla.
+    let held = env.detail(&run).await.approvals;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].state, ApprovalState::Allowed);
+    assert!(held[0].delivered);
+    std::fs::write(&trigger, "").unwrap();
+    let started = Instant::now();
+    while !env
+        .texts(&run, RunOutputStream::System)
+        .iter()
+        .any(|l| l == "Se cierran las peticiones de permiso antes de cancelar el turno.")
+    {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    release.notify_one();
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    assert_failed(&detail, COST_LIMIT_REASON);
+    assert_eq!(detail.approvals.len(), 1);
+    assert_eq!(detail.approvals[0].state, ApprovalState::Allowed);
+    assert!(detail.approvals[0].delivered);
+    let lines = received(&log);
+    let allowed = lines.iter().position(|l| l == "permiso: permitir-1");
+    let cancelled = lines.iter().position(|l| l == "session/cancel");
+    assert!(
+        matches!((allowed, cancelled), (Some(a), Some(c)) if a < c),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.contains(&"permiso: cancelled".to_owned()),
+        "{lines:?}"
+    );
+}
+
+/// Un coste por encima del tope seguido de un error del agente o de `max_turn_requests` (lo que
+/// hace el SDK de Claude Code al superar `maxBudgetUsd`) también es «tope alcanzado».
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_cut_by_the_agent_over_the_limit_is_a_cost_limit() {
+    for scenario in ["cost_limit_error", "cost_limit_max_turns"] {
+        let env = Env::new().await;
+        let (run, detail) =
+            scenario_with_limit(&env, RunExecutor::ClaudeAcp, &[scenario], Some(1_000_000)).await;
+        assert_failed(&detail, COST_LIMIT_REASON);
+        assert_eq!(
+            detail.run.usage.cost_usd_micros,
+            Some(1_500_000),
+            "{scenario}"
+        );
+        // La respuesta del agente se consumió durante la cancelación (no quedó colgada).
+        let system = env.texts(&run, RunOutputStream::System);
+        assert!(
+            system.iter().any(|l| l.contains("El agente respondió")
+                || l.contains("max_turn_requests")
+                || l.contains("budget exhausted")),
+            "{scenario}: {system:?}"
+        );
+        // Sin tope, el mismo final es el fallo de siempre.
+        let env = Env::new().await;
+        let (_, detail) =
+            scenario_with_limit(&env, RunExecutor::ClaudeAcp, &[scenario], None).await;
+        assert_eq!(detail.run.state, RunState::Failed, "{scenario}");
+        assert_ne!(detail.run.end_reason.as_deref(), Some(COST_LIMIT_REASON));
+        assert_eq!(detail.run.usage.cost_usd_micros, Some(1_500_000));
+    }
+}
+
+/// Un coste informado mientras se negocia la sesión (antes de `session/prompt`): sin tope se
+/// registra y el turno sigue; con un tope menor, la sesión se corta como tope alcanzado.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cost_reported_during_negotiation_is_recorded_or_stops_the_run() {
+    let env = Env::new().await;
+    let (_, detail) =
+        scenario_with_limit(&env, RunExecutor::ClaudeAcp, &["cost_in_negotiation"], None).await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert_eq!(detail.run.usage.cost_usd_micros, Some(50_000));
+
+    let env = Env::new().await;
+    let (_, detail) = scenario_with_limit(
+        &env,
+        RunExecutor::ClaudeAcp,
+        &["cost_in_negotiation"],
+        Some(10_000),
+    )
+    .await;
+    assert_failed(
+        &detail,
+        "Alcanzó el tope de gasto de 0,01 USD (coste estimado que informa el agente).",
+    );
+    assert_eq!(detail.run.usage.cost_usd_micros, Some(50_000));
+}
+
+/// P2: muchos `usage_update` seguidos no generan una escritura por cada uno (como mucho una
+/// cada ~2 s más la final); el total final es el último informado.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_usage_updates_is_recorded_in_a_few_writes() {
+    let env = Env::new().await;
+    let (run, detail) =
+        scenario_with_limit(&env, RunExecutor::ClaudeAcp, &["usage_burst"], None).await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert_eq!(detail.run.usage.cost_usd_micros, Some(300_000));
+    assert_eq!(detail.run.usage.input_tokens, Some(10));
+    let events = usage_events(&detail);
+    assert!(!events.is_empty());
+    // 300 actualizaciones: con una escritura por cada una habría 300 eventos.
+    assert!(events.len() < 30, "{} eventos de uso", events.len());
+    assert_eq!(env.agent_lines(&run, RunOutputKind::Usage).len(), 300);
 }

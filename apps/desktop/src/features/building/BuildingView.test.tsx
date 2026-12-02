@@ -75,6 +75,13 @@ function floorRun(fields: Partial<FloorRun> = {}): FloorRun {
     cancelRequested: false,
     workingSubagentIds: [],
     workingGenericSubagents: 0,
+    usage: {
+      inputTokens: null,
+      outputTokens: null,
+      costUsdMicros: null,
+      cachedInputTokens: null,
+    },
+    costLimitUsdMicros: null,
     ...fields,
   };
 }
@@ -269,7 +276,7 @@ describe("Edificio: plantas", () => {
     expect(within(first).getByText("En ejecución")).toBeVisible();
     expect(
       within(first).getByRole("button", {
-        name: "#7 Listar recetas · Intento #1 · En ejecución · coordinador Ada (A-1) · subagentes trabajando: Beto (A-2), 2 genéricos. Abrir su mesa",
+        name: "#7 Listar recetas · Intento #1 · En ejecución · coordinador Ada (A-1) · subagentes trabajando: Beto (A-2), 2 genéricos · coste estimado: no disponible (sin tope). Abrir su mesa",
       }),
     ).toBeVisible();
 
@@ -548,8 +555,8 @@ describe("Edificio: muchos proyectos y lista", () => {
         .getAllByRole("listitem")
         .map((item) => item.textContent),
     ).toEqual([
-      "#7 Listar recetas · Intento #1 · En ejecución · coordinador Ada (A-1) · subagentes trabajando: Beto (A-2), 2 genéricos",
-      "#8 Exportar CSV · Intento #3 · Espera permiso · coordinador Zoe (A-9)",
+      "#7 Listar recetas · Intento #1 · En ejecución · coordinador Ada (A-1) · subagentes trabajando: Beto (A-2), 2 genéricos · coste estimado: no disponible (sin tope)",
+      "#8 Exportar CSV · Intento #3 · Espera permiso · coordinador Zoe (A-9) · coste estimado: no disponible (sin tope)",
     ]);
 
     // Los mismos destinos que el dibujo.
@@ -813,5 +820,54 @@ describe("Edificio: relecturas", () => {
       screen.getByRole("button", { name: "Reintentar leer el Equipo" }),
     );
     expect(await screen.findByText("Ada (A-1)")).toBeVisible();
+  });
+});
+
+describe("Edificio: coste estimado de los intentos en marcha (HU-038)", () => {
+  const COSTLY = floor("p1", "Recetario", {
+    runs: [
+      floorRun({
+        costLimitUsdMicros: 2_500_000,
+        usage: {
+          inputTokens: 100,
+          outputTokens: 50,
+          cachedInputTokens: null,
+          costUsdMicros: 420_000,
+        },
+      }),
+      floorRun({ runId: "r2", storyId: "s2", storyNumber: 8 }),
+    ],
+  });
+
+  it("cada habitación dice su coste estimado; sin informar, «no disponible», nunca 0", async () => {
+    setup([COSTLY]);
+    const rooms = within(
+      await screen.findByRole("list", { name: /Intentos en marcha/ }),
+    ).getAllByRole("listitem");
+    const [known, unknown] = rooms;
+    if (!known || !unknown) throw new Error("faltan habitaciones");
+    expect(
+      within(known).getByText(/^Coste estimado: 0,42 USD de 2,50 USD$/),
+    ).toBeVisible();
+    expect(
+      within(unknown).getByText("Coste estimado: no disponible (sin tope)"),
+    ).toBeVisible();
+    expect(unknown).not.toHaveTextContent(/0,00/);
+    expect(
+      within(known).getByRole("button", {
+        name: /coste estimado: 0,42 USD de 2,50 USD\. Abrir su mesa$/,
+      }),
+    ).toBeVisible();
+  });
+
+  it("la vista de lista lleva el mismo dato", async () => {
+    setup([COSTLY], "list");
+    const items = within(await screen.findByRole("table")).getAllByRole(
+      "listitem",
+    );
+    expect(items[0]).toHaveTextContent(/coste estimado: 0,42 USD de 2,50 USD$/);
+    expect(items[1]).toHaveTextContent(
+      /coste estimado: no disponible \(sin tope\)$/,
+    );
   });
 });

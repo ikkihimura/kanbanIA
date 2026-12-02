@@ -766,6 +766,13 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
       cancelRequested: false,
       workingSubagentIds: [],
       workingGenericSubagents: 0,
+      usage: {
+        inputTokens: null,
+        outputTokens: null,
+        costUsdMicros: null,
+        cachedInputTokens: null,
+      },
+      costLimitUsdMicros: null,
       ...fields,
     };
   }
@@ -872,7 +879,7 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
     const first = strip(1);
     if (!first) throw new Error("sin franja");
     const sentence =
-      "Intento #2 en ejecución: Ada (A-1) y 4 subagentes (Beto (A-2), 1 del Equipo, 2 genéricos)";
+      "Intento #2 en ejecución: Ada (A-1) y 4 subagentes (Beto (A-2), 1 del Equipo, 2 genéricos). Coste estimado: no disponible (sin tope)";
     await within(item(1)).findByText(sentence);
     expect(first.querySelectorAll(".pixel-avatar")).toHaveLength(2);
     expect(within(item(1)).queryByTestId("generic-figure")).toBeNull();
@@ -896,7 +903,9 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
     const second = strip(2);
     if (!second) throw new Error("sin franja");
     expect(
-      within(item(2)).getByText("Intento #5 en ejecución: Zoe (A-9)"),
+      within(item(2)).getByText(
+        "Intento #5 en ejecución: Zoe (A-9). Coste estimado: no disponible (sin tope)",
+      ),
     ).toBeInTheDocument();
     expect(second.querySelector(".pixel-avatar")).toBeNull();
     expect(within(item(2)).getByTestId("generic-figure")).toBeInTheDocument();
@@ -941,10 +950,14 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
     expect(badge(3)).toHaveTextContent("Preparando");
     expect(badge(4)).toHaveTextContent("En ejecución");
     expect(
-      within(item(1)).getByText(/^Intento #2 cancelando: Ada \(A-1\)$/),
+      within(item(1)).getByText(
+        /^Intento #2 cancelando: Ada \(A-1\)\. Coste estimado/,
+      ),
     ).toBeInTheDocument();
     expect(
-      within(item(2)).getByText(/^Intento #2 espera permiso: Ada \(A-1\)$/),
+      within(item(2)).getByText(
+        /^Intento #2 espera permiso: Ada \(A-1\)\. Coste estimado/,
+      ),
     ).toBeInTheDocument();
   });
 
@@ -1131,5 +1144,91 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
         "Hay más intentos en marcha de los que se indican en las tarjetas.",
       ),
     ).toBeInTheDocument();
+  });
+});
+
+describe("Board: coste estimado en la franja del intento (HU-038)", () => {
+  const run = (usage: Partial<FloorRun["usage"]>, limit: number | null) =>
+    ({
+      runId: "r-s1",
+      runNumber: 2,
+      state: "running",
+      storyId: "s1",
+      storyNumber: 1,
+      storyTitle: "Login",
+      agentId: "a1",
+      agentNumber: 1,
+      agentName: "Jean Claude",
+      waitingApproval: false,
+      cancelRequested: false,
+      workingSubagentIds: [],
+      workingGenericSubagents: 0,
+      usage: {
+        inputTokens: null,
+        outputTokens: null,
+        costUsdMicros: null,
+        cachedInputTokens: null,
+        ...usage,
+      },
+      costLimitUsdMicros: limit,
+    }) satisfies FloorRun;
+  const floors = (floorRun: FloorRun): { floors: BuildingFloor[] } => ({
+    floors: [
+      {
+        projectId: "p1",
+        projectName: "p1",
+        runs: [floorRun],
+        runsTruncated: false,
+        waitingApprovals: 0,
+        pendingDeliveries: 0,
+        lastActivityAt: null,
+      },
+    ],
+  });
+  const strip = async () => {
+    const login = await screen.findByRole("button", { name: /^#1 Login/ });
+    await waitFor(() => {
+      expect(login.closest("li")?.querySelector(".card__run")).not.toBeNull();
+    });
+    const found = login.closest("li")?.querySelector(".card__run");
+    if (!found) throw new Error("sin franja");
+    return { login, strip: found as HTMLElement };
+  };
+
+  it("con coste informado lo muestra, con su tope en el texto accesible", async () => {
+    mocked.getBuilding.mockResolvedValue(
+      floors(run({ costUsdMicros: 420_000 }, 2_500_000)),
+    );
+    renderBoard();
+    const { login, strip: found } = await strip();
+    expect(within(found).getByText(/^0,42 USD$/)).toBeInTheDocument();
+    expect(login).toHaveAccessibleDescription(
+      expect.stringMatching(/Coste estimado: 0,42 USD de 2,50 USD/),
+    );
+    expect(found).toHaveAttribute(
+      "title",
+      expect.stringMatching(/Coste estimado: 0,42 USD de 2,50 USD/),
+    );
+  });
+
+  it("sin coste informado no alarga la tarjeta ni enseña un cero: «no disponible» va en el texto accesible", async () => {
+    mocked.getBuilding.mockResolvedValue(floors(run({}, null)));
+    renderBoard();
+    const { login, strip: found } = await strip();
+    expect(found.querySelector("[aria-hidden='true']")).not.toHaveTextContent(
+      /USD|no disponible|\b0\b/,
+    );
+    expect(login).toHaveAccessibleDescription(
+      expect.stringContaining("Coste estimado: no disponible (sin tope)"),
+    );
+  });
+
+  it("un coste de cero informado sí es un cero", async () => {
+    mocked.getBuilding.mockResolvedValue(
+      floors(run({ costUsdMicros: 0 }, null)),
+    );
+    renderBoard();
+    const { strip: found } = await strip();
+    expect(within(found).getByText(/^0,00 USD$/)).toBeInTheDocument();
   });
 });

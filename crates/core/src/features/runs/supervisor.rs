@@ -146,6 +146,9 @@ pub struct Dispatch {
     pub executor: DispatchExecutor,
     /// Tiempo máximo leído de la configuración al despachar.
     pub timeout_minutes: i64,
+    /// Tope de gasto del intento (HU-038) en millonésimas de dólar, fijado al crearlo; `None`
+    /// = sin tope. El supervisor lo compara con el coste estimado que informa el agente.
+    pub cost_limit_usd_micros: Option<i64>,
 }
 
 /// Resultado de [`begin_dispatch`].
@@ -328,6 +331,10 @@ pub enum RunOutcome {
     Cancelled,
     /// No se pudo preparar o lanzar → `failed` con un motivo del núcleo.
     Failed(RunFailure),
+    /// HU-038: el coste estimado que informó el agente alcanzó el tope de gasto del intento y el
+    /// supervisor detuvo el turno (o el agente lo cortó por su presupuesto) → `failed` («Alcanzó
+    /// el tope de gasto de N USD…»). El tope lo lee el núcleo del intento, nunca del agente.
+    CostLimitReached,
 }
 
 /// Por qué se interrumpen los intentos no verificables.
@@ -552,7 +559,48 @@ async fn prepare(
         base_commit: plan.base_commit,
         executor,
         timeout_minutes: settings.timeout_minutes,
+        cost_limit_usd_micros: run.cost_limit_usd_micros,
     })))
+}
+
+/// Motivo de `RunOutcome::CostLimitReached`, con el tope del intento.
+fn cost_limit_reason(limit: Option<i64>) -> String {
+    match limit {
+        Some(micros) => format!(
+            "Alcanzó el tope de gasto de {} USD (coste estimado que informa el agente).",
+            format_usd(micros)
+        ),
+        None => "Alcanzó el tope de gasto (coste estimado que informa el agente).".to_owned(),
+    }
+}
+
+/// Millonésimas de dólar en texto con coma decimal: dos decimales, o los necesarios (hasta
+/// seis) si el importe tiene fracciones de céntimo.
+fn format_usd(micros: i64) -> String {
+    let micros = micros.max(0);
+    let (units, fraction) = (micros / 1_000_000, micros % 1_000_000);
+    let digits = format!("{fraction:06}");
+    let trimmed = digits.trim_end_matches('0');
+    let decimals = if trimmed.len() <= 2 {
+        &digits[..2]
+    } else {
+        trimmed
+    };
+    format!("{units},{decimals}")
+}
+
+/// Estado vigente de un intento (solo lectura), para que el supervisor se resincronice antes de
+/// registrar un evento de la fuente (`record_run_event`, HU-038: uso y coste) o tras un
+/// `conflict`. Intento inexistente → `not_found`.
+pub async fn supervised_run(
+    store: &Store,
+    token: &SupervisorToken,
+    run_id: &str,
+) -> Result<RunSummary, CoreError> {
+    token.check(store)?;
+    validate_id("runId", run_id)?;
+    let mut conn = store.reader().acquire().await?;
+    require_run_any(&mut conn, run_id).await
 }
 
 /// Errores que desaparecen al reintentar: base ocupada o bloqueada (`SQLITE_BUSY`,
@@ -788,6 +836,10 @@ pub async fn finish_run(
                         (RunState::Cancelled, reason)
                     }
                     RunOutcome::Failed(failure) => (RunState::Failed, failure.reason().to_owned()),
+                    RunOutcome::CostLimitReached => (
+                        RunState::Failed,
+                        cost_limit_reason(run.cost_limit_usd_micros),
+                    ),
                 };
                 transition(conn, &run, to, Some(&reason), now).await?;
                 require_run_any(conn, &run.id).await
@@ -901,4 +953,19 @@ pub async fn void_start_requests(
 
 pub(super) fn ensure_token(store: &Store, token: &SupervisorToken) -> Result<(), CoreError> {
     token.check(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_usd;
+
+    #[test]
+    fn usd_amounts_use_a_decimal_comma() {
+        assert_eq!(format_usd(10_000), "0,01");
+        assert_eq!(format_usd(5_000_000), "5,00");
+        assert_eq!(format_usd(1_000_000_000), "1000,00");
+        assert_eq!(format_usd(1_250_000), "1,25");
+        assert_eq!(format_usd(15_000), "0,015");
+        assert_eq!(format_usd(1), "0,000001");
+    }
 }

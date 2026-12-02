@@ -1340,3 +1340,121 @@ fn retention_through_ipc() {
     let plan = invoke(&app, "get_retention_plan", json!({})).unwrap();
     assert_eq!(plan["retentionDays"], 90);
 }
+
+/// HU-038: tope de gasto por IPC. El tope por defecto de la configuración se pone, se
+/// conserva si el campo no viene y se quita con `null`; el del intento se fija al crearlo y
+/// sale en el resumen y en el detalle. Fuera de rango → `validation` en su campo.
+#[test]
+fn cost_limit_through_ipc() {
+    let data = tempfile::tempdir().unwrap();
+    let app = build_app(data.path());
+    let settings = invoke(&app, "get_run_settings", json!({})).unwrap();
+    assert_eq!(settings["defaultCostLimitUsdMicros"], Value::Null);
+    let input = |limit: Option<Value>, revision: &Value| {
+        let mut input = json!({
+            "expectedRevision": revision,
+            "maxConcurrency": 2,
+            "timeoutMinutes": 30,
+            "claudeAcpPath": null,
+            "codexAcpPath": null,
+            "nodePath": null,
+            "approvalNotifications": false,
+        });
+        if let Some(limit) = limit {
+            input["defaultCostLimitUsdMicros"] = limit;
+        }
+        json!({ "input": input })
+    };
+    let rejected = invoke(
+        &app,
+        "update_run_settings",
+        input(Some(json!(9_999)), &settings["revision"]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (rejected["code"].as_str(), rejected["field"].as_str()),
+        (Some("validation"), Some("defaultCostLimitUsdMicros"))
+    );
+    let set = invoke(
+        &app,
+        "update_run_settings",
+        input(Some(json!(5_000_000)), &settings["revision"]),
+    )
+    .unwrap();
+    assert_eq!(set["defaultCostLimitUsdMicros"], 5_000_000);
+    let kept = invoke(&app, "update_run_settings", input(None, &set["revision"])).unwrap();
+    assert_eq!(kept["defaultCostLimitUsdMicros"], 5_000_000);
+    let cleared = invoke(
+        &app,
+        "update_run_settings",
+        input(Some(Value::Null), &kept["revision"]),
+    )
+    .unwrap();
+    assert_eq!(cleared["defaultCostLimitUsdMicros"], Value::Null);
+
+    let pid = invoke(
+        &app,
+        "create_project",
+        json!({ "input": { "requestId": "p", "name": "P" } }),
+    )
+    .unwrap()["id"]
+        .clone();
+    let agent = invoke(
+        &app,
+        "create_agent",
+        json!({ "input": {
+            "requestId": "a", "name": "Bot", "role": "", "provider": "", "model": "m1",
+            "capabilities": [],
+            "avatar": { "head": 0, "skin": 0, "eyes": 0, "mouth": 0, "hair": 0,
+                        "hairColor": 0, "accessory": 0, "background": 0 },
+        } }),
+    )
+    .unwrap();
+    let sid = invoke(
+        &app,
+        "create_story",
+        json!({ "input": { "requestId": "s", "projectId": pid, "title": "Historia" } }),
+    )
+    .unwrap()["id"]
+        .clone();
+    invoke(
+        &app,
+        "set_story_agent",
+        json!({ "input": { "projectId": pid, "storyId": sid, "agentId": agent["id"] } }),
+    )
+    .unwrap();
+    let out_of_range = invoke(
+        &app,
+        "create_run",
+        json!({ "input": {
+            "requestId": "r0", "projectId": pid, "storyId": sid, "costLimitUsdMicros": 0,
+        } }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (
+            out_of_range["code"].as_str(),
+            out_of_range["field"].as_str(),
+            out_of_range["requestId"].as_str()
+        ),
+        (Some("validation"), Some("costLimitUsdMicros"), Some("r0"))
+    );
+    let run = invoke(
+        &app,
+        "create_run",
+        json!({ "input": {
+            "requestId": "r1", "projectId": pid, "storyId": sid, "costLimitUsdMicros": 2_500_000,
+        } }),
+    )
+    .unwrap();
+    assert_eq!(run["costLimitUsdMicros"], 2_500_000);
+    assert_eq!(run["usage"]["cachedInputTokens"], Value::Null);
+    let detail = invoke(
+        &app,
+        "get_run",
+        json!({ "projectId": pid, "runId": run["id"] }),
+    )
+    .unwrap();
+    assert_eq!(detail["run"]["costLimitUsdMicros"], 2_500_000);
+    tauri::async_runtime::block_on(app.state::<StorageSlot>().close());
+}

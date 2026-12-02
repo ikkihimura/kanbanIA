@@ -18,7 +18,15 @@
 //! `max_tokens`, `cancelled_unasked`, `cancelled_after_cancelled_answer`, `mode_change`, `config_mode_change`, `flood`, `child`,
 //! `slow_init`, `hang_init`, `permission_on_cancel`, `unknown_id`, `other_session`,
 //! `mode_no_session`, `auth_other_error`, `approval`, `approval_withdraw`, `read_app_data`,
-//! `subagents`.
+//! `subagents`, `usage`, `cost_limit`, `cost_limit_error`, `cost_limit_max_turns`,
+//! `cost_in_negotiation`, `usage_burst`, `approval_cost_limit` (HU-038; `--hold <archivo>`),
+//! `approval_race` (HU-038; `--trigger <archivo>`).
+//!
+//! HU-038: si `session/new` trae `_meta.claudeCode.options.maxBudgetUsd` (número positivo; la
+//! única clave admitida además del aislamiento y `agents`), lo anota en `--log` como
+//! `maxBudgetUsd: <valor>`. `usage` informa coste creciente en USD (no en la variante Codex),
+//! uno en otra moneda y tokens en la respuesta al prompt; `cost_limit` informa 1,50 USD y no
+//! responde a la cancelación.
 //!
 //! Variante **tipo Codex** (HU-021): se activa sola si el entorno trae `CODEX_HOME` (lo fija el
 //! supervisor para Codex). Comprueba el entorno de Codex (`CODEX_HOME` carpeta absoluta,
@@ -121,6 +129,8 @@ pub fn run(args: &[String]) -> i32 {
         pids: option("--pids"),
         log: option("--log"),
         prompt_file: option("--prompt-file"),
+        hold: option("--hold"),
+        trigger: option("--trigger"),
         codex,
         subagents: Vec::new(),
     };
@@ -138,6 +148,11 @@ struct Fake {
     pids: Option<String>,
     log: Option<String>,
     prompt_file: Option<String>,
+    /// `approval_cost_limit` (HU-038): no responde a la cancelación hasta que exista este
+    /// archivo.
+    hold: Option<String>,
+    /// `approval_race` (HU-038): no informa el coste hasta que exista este archivo.
+    trigger: Option<String>,
     /// Variante tipo Codex (ver la documentación del módulo).
     codex: bool,
     /// Subagentes que la app definió en `session/new` (HU-031), por nombre.
@@ -385,6 +400,17 @@ impl Fake {
             let agents = meta["claudeCode"]["options"]
                 .as_object_mut()
                 .and_then(|options| options.remove("agents"));
+            // HU-038: tope de gasto del intento (solo si lo tiene), un número positivo.
+            let budget = meta["claudeCode"]["options"]
+                .as_object_mut()
+                .and_then(|options| options.remove("maxBudgetUsd"));
+            let budget_ok = match &budget {
+                None => true,
+                Some(value) => value.as_f64().is_some_and(|usd| usd > 0.0),
+            };
+            if let Some(budget) = &budget {
+                self.note(&format!("maxBudgetUsd: {budget}"));
+            }
             let agents_ok = match &agents {
                 None => true,
                 Some(Value::Object(agents)) => {
@@ -409,7 +435,7 @@ impl Fake {
                     .collect();
                 self.note(&format!("subagentes: {}", described.join(" | ")));
             }
-            agents_ok && meta == kanbania_runner::acp::claude_code_isolation_meta()
+            agents_ok && budget_ok && meta == kanbania_runner::acp::claude_code_isolation_meta()
         };
         if !cwd_ok || params["mcpServers"] != json!([]) || !meta_ok {
             eprintln!("FAKE: session/new inesperado");
@@ -434,6 +460,12 @@ impl Fake {
         eprintln!("[session/create] sesión de prueba");
         // Diagnóstico con datos de la cuenta, como el adaptador real: el runner los oculta.
         eprintln!("[auth] cuenta {FAKE_EMAIL} clave sk-ant-api03-PRUEBA0000");
+        if self.is("cost_in_negotiation") {
+            // HU-038: coste informado antes de responder a `session/new` (en plena negociación).
+            update(
+                json!({"sessionUpdate":"usage_update","used":10,"size":200000,"cost":{"amount":0.05,"currency":"USD"}}),
+            );
+        }
         if self.is("auth") {
             send(
                 &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Authentication required"}}),
@@ -585,6 +617,43 @@ impl Fake {
             "permissions_turn" if self.codex => self.permissions_turn(id),
             "approval_withdraw" => self.approval_withdraw(id),
             "subagents" => self.subagents(id),
+            "usage" => self.usage(id),
+            "cost_limit" => self.cost_limit(),
+            "cost_limit_error" => {
+                // Como el SDK de Claude Code al superar `maxBudgetUsd`: coste por encima del
+                // tope y error a `session/prompt` sin esperar a la cancelación.
+                update(
+                    json!({"sessionUpdate":"usage_update","used":9000,"size":200000,"cost":{"amount":1.5,"currency":"USD"}}),
+                );
+                send(
+                    &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"budget exhausted"}}),
+                );
+                None
+            }
+            "cost_limit_max_turns" => {
+                update(
+                    json!({"sessionUpdate":"usage_update","used":9000,"size":200000,"cost":{"amount":1.5,"currency":"USD"}}),
+                );
+                end(id, "max_turn_requests")
+            }
+            "cost_in_negotiation" => {
+                message_chunk("m1", "Hecho.");
+                end(id, "end_turn")
+            }
+            "usage_burst" => {
+                for n in 1..=300 {
+                    update(
+                        json!({"sessionUpdate":"usage_update","used":n,"size":200000,"cost":{"amount":f64::from(n) / 1000.0,"currency":"USD"}}),
+                    );
+                }
+                send(
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{
+                    "inputTokens":10,"outputTokens":5}}}),
+                );
+                None
+            }
+            "approval_cost_limit" => self.approval_cost_limit(id),
+            "approval_race" => self.approval_race(id),
             "subagents_unattributed" => {
                 // El mismo `_meta` de Claude Code desde un agente cuyo perfil no lo atribuye.
                 update(
@@ -1085,6 +1154,175 @@ impl Fake {
         }
     }
 
+    /// HU-038: coste acumulado creciente (como `claude-agent-acp`, antes de la respuesta; la
+    /// variante Codex no informa coste), uno en otra moneda, uno solo de contexto, y tokens en
+    /// la respuesta a `session/prompt` (`inputTokens` sin la caché).
+    fn usage(&mut self, id: &Value) -> Option<i32> {
+        message_chunk("m1", "Trabajando…");
+        update(json!({"sessionUpdate":"usage_update","used":1000,"size":200000}));
+        if !self.codex {
+            update(
+                json!({"sessionUpdate":"usage_update","used":1500,"size":200000,"cost":{"amount":0.10,"currency":"USD"}}),
+            );
+            update(
+                json!({"sessionUpdate":"usage_update","used":1600,"size":200000,"cost":{"amount":9.0,"currency":"EUR"}}),
+            );
+            update(
+                json!({"sessionUpdate":"usage_update","used":2000,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}),
+            );
+        }
+        send(
+            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{
+            "inputTokens":120,"outputTokens":45,"cachedReadTokens":1000,"cachedWriteTokens":30,
+            "totalTokens":1195}}}),
+        );
+        None
+    }
+
+    /// HU-038: lanza un hijo (pid en `--pids`), informa un coste que supera cualquier tope de
+    /// las pruebas (1,50 USD) y, cuando la app cancela, no responde nunca: la app debe terminar
+    /// el árbol. Anota `cancelación recibida` en `--log`.
+    fn cost_limit(&mut self) -> Option<i32> {
+        if let Some(path) = &self.pids {
+            let spawned = std::env::current_exe().and_then(|exe| {
+                std::process::Command::new(exe)
+                    .arg(SLEEP_CHILD)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+            });
+            let Ok(spawned) = spawned else {
+                eprintln!("FAKE: no se pudo lanzar el hijo");
+                return Some(1);
+            };
+            let tmp = format!("{path}.tmp");
+            if std::fs::write(&tmp, format!("{}\n", spawned.id())).is_err()
+                || std::fs::rename(&tmp, path).is_err()
+            {
+                eprintln!("FAKE: no se pudo escribir el pid del hijo");
+                return Some(1);
+            }
+        }
+        message_chunk("m1", "Gastando…");
+        update(
+            json!({"sessionUpdate":"usage_update","used":1000,"size":200000,"cost":{"amount":0.02,"currency":"USD"}}),
+        );
+        update(
+            json!({"sessionUpdate":"usage_update","used":9000,"size":200000,"cost":{"amount":1.5,"currency":"USD"}}),
+        );
+        loop {
+            let message = self.recv()?;
+            if message["method"] == "session/cancel" {
+                self.note("cancelación recibida");
+                std::thread::sleep(Duration::from_secs(600));
+                return Some(0);
+            }
+        }
+    }
+
+    /// HU-038: pide permiso y, sin esperar la respuesta, informa un coste de 1,50 USD. Cuando
+    /// la app cancela, anota la respuesta al permiso (`permiso: …`) y no responde a la
+    /// cancelación hasta que exista el archivo de `--hold` (como mucho 120 s).
+    fn approval_cost_limit(&mut self, id: &Value) -> Option<i32> {
+        send(
+            &json!({"jsonrpc":"2.0","id":"permiso-tope","method":"session/request_permission","params":{
+                "sessionId": SESSION_ID,
+                "toolCall": {"toolCallId":"h9","title":"Crear nota.txt","kind":"execute","status":"pending",
+                    "rawInput": {"command":"touch nota.txt"}},
+                "options": [
+                    {"optionId":"permitir-1","name":"Permitir","kind":"allow_once"},
+                    {"optionId":"rechazar-1","name":"Rechazar","kind":"reject_once"}
+                ]
+            }}),
+        );
+        update(
+            json!({"sessionUpdate":"usage_update","used":9000,"size":200000,"cost":{"amount":1.5,"currency":"USD"}}),
+        );
+        let (mut answered, mut cancelled) = (false, false);
+        loop {
+            let message = self.recv()?;
+            if message["id"] == "permiso-tope" {
+                let outcome = &message["result"]["outcome"];
+                let choice = if outcome["outcome"] == "cancelled" {
+                    "cancelled"
+                } else {
+                    outcome["optionId"].as_str().unwrap_or("?")
+                };
+                self.note(&format!("permiso: {choice}"));
+                answered = true;
+            }
+            if message["method"] == "session/cancel" {
+                self.note("cancelación recibida");
+                self.note(&format!("session/cancel a {}", unix_ms()));
+                cancelled = true;
+            }
+            if answered && cancelled {
+                let hold = self.hold.clone();
+                for _ in 0..2400 {
+                    if hold
+                        .as_deref()
+                        .is_none_or(|path| std::path::Path::new(path).exists())
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                return end(id, "cancelled");
+            }
+        }
+    }
+
+    /// HU-038: pide permiso, espera a que exista el archivo de `--trigger` (como mucho 120 s) e
+    /// informa entonces un coste de 1,50 USD. Anota la respuesta al permiso y la cancelación en
+    /// el orden en que llegan, y termina el turno como cancelado.
+    fn approval_race(&mut self, id: &Value) -> Option<i32> {
+        send(
+            &json!({"jsonrpc":"2.0","id":"permiso-carrera","method":"session/request_permission","params":{
+                "sessionId": SESSION_ID,
+                "toolCall": {"toolCallId":"h10","title":"Crear nota.txt","kind":"execute","status":"pending",
+                    "rawInput": {"command":"touch nota.txt"}},
+                "options": [
+                    {"optionId":"permitir-1","name":"Permitir","kind":"allow_once"},
+                    {"optionId":"rechazar-1","name":"Rechazar","kind":"reject_once"}
+                ]
+            }}),
+        );
+        let trigger = self.trigger.clone();
+        for _ in 0..2400 {
+            if trigger
+                .as_deref()
+                .is_none_or(|path| std::path::Path::new(path).exists())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        update(
+            json!({"sessionUpdate":"usage_update","used":9000,"size":200000,"cost":{"amount":1.5,"currency":"USD"}}),
+        );
+        let (mut answered, mut cancelled) = (false, false);
+        loop {
+            let message = self.recv()?;
+            if message["id"] == "permiso-carrera" {
+                let outcome = &message["result"]["outcome"];
+                let choice = if outcome["outcome"] == "cancelled" {
+                    "cancelled"
+                } else {
+                    outcome["optionId"].as_str().unwrap_or("?")
+                };
+                self.note(&format!("permiso: {choice}"));
+                answered = true;
+            }
+            if message["method"] == "session/cancel" {
+                cancelled = true;
+            }
+            if answered && cancelled {
+                return end(id, "cancelled");
+            }
+        }
+    }
+
     fn child(&mut self, id: &Value) -> Option<i32> {
         let spawned = std::env::current_exe().and_then(|exe| {
             std::process::Command::new(exe)
@@ -1116,6 +1354,13 @@ fn raw(line: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{line}");
     let _ = stdout.flush();
+}
+
+/// Hora del sistema en ms Unix (para comparar el orden con la base de la app).
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
 }
 
 fn send(message: &Value) {

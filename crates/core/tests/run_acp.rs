@@ -160,6 +160,7 @@ impl Board {
                 agent_id: None,
                 note: None,
                 subagent_ids: Vec::new(),
+                cost_limit_usd_micros: None,
             },
         )
         .await
@@ -237,6 +238,7 @@ impl Board {
                 node_path: None,
                 retention_days: None,
                 approval_notifications: false,
+                default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             },
         )
         .await
@@ -831,6 +833,8 @@ async fn adapter_path_is_checked_on_disk_before_saving() {
                     node_path: None,
                     retention_days: None,
                     approval_notifications: false,
+                    default_cost_limit_usd_micros:
+                        kanbania_core::features::runs::CostLimitChange::Keep,
                 },
             )
             .await
@@ -1328,6 +1332,7 @@ async fn copied_text_cannot_forge_the_content_marks() {
                     .into(),
             ),
             subagent_ids: Vec::new(),
+            cost_limit_usd_micros: None,
         },
     )
     .await
@@ -1388,6 +1393,7 @@ async fn an_unchanged_adapter_path_is_not_checked_again() {
             node_path: None,
             retention_days: None,
             approval_notifications: false,
+            default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         },
     )
     .await
@@ -1416,6 +1422,7 @@ async fn an_unchanged_adapter_path_is_not_checked_again() {
             node_path: None,
             retention_days: None,
             approval_notifications: false,
+            default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         },
     )
     .await;
@@ -1482,6 +1489,7 @@ async fn codex_executor_uses_its_own_adapter_path() {
         node_path: None,
         retention_days: None,
         approval_notifications: false,
+        default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
     };
     let (code, field, _) = error(update_run_settings(&b.store, &Actor::Human, &input).await);
     assert_eq!(
@@ -1655,6 +1663,7 @@ async fn the_same_team_agent_runs_with_either_adapter() {
             node_path: None,
             retention_days: None,
             approval_notifications: false,
+            default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         },
     )
     .await
@@ -1672,6 +1681,7 @@ async fn the_same_team_agent_runs_with_either_adapter() {
                 agent_id: None,
                 note: None,
                 subagent_ids: Vec::new(),
+                cost_limit_usd_micros: None,
             },
         )
         .await
@@ -1760,6 +1770,7 @@ async fn a_stale_codex_path_change_is_a_conflict() {
         node_path: None,
         retention_days: None,
         approval_notifications: false,
+        default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
     };
     update_run_settings(&b.store, &Actor::Human, &input)
         .await
@@ -1812,6 +1823,8 @@ async fn node_path_is_validated_saved_and_dispatched() {
                     node_path: path,
                     retention_days: None,
                     approval_notifications: false,
+                    default_cost_limit_usd_micros:
+                        kanbania_core::features::runs::CostLimitChange::Keep,
                 },
             )
             .await
@@ -2017,6 +2030,7 @@ impl Board {
             agent_id: None,
             note: None,
             subagent_ids: subagents.iter().map(|a| a.id.clone()).collect(),
+            cost_limit_usd_micros: None,
         }
     }
 
@@ -2202,6 +2216,7 @@ async fn codex_never_receives_subagent_definitions() {
             node_path: None,
             retention_days: None,
             approval_notifications: false,
+            default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         },
     )
     .await

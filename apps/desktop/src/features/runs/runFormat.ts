@@ -231,23 +231,55 @@ export function formatTokens(value: number | null): string {
   return value === null ? NOT_AVAILABLE : integer.format(value);
 }
 
+// Como el núcleo en sus motivos («2,50 USD»): número con coma decimal y « USD», sin el
+// formato de moneda de `Intl` (que escribiría «US$») ni separador de miles.
 const usd = new Intl.NumberFormat("es", {
-  style: "currency",
-  currency: "USD",
   minimumFractionDigits: 2,
-  maximumFractionDigits: 6,
+  maximumFractionDigits: 2,
+  useGrouping: false,
+});
+/** Por debajo de un céntimo, dos decimales lo dejarían en «0,00». */
+const usdSmall = new Intl.NumberFormat("es", {
+  minimumFractionDigits: 4,
+  maximumFractionDigits: 4,
+  useGrouping: false,
 });
 
-/** Coste en dólares a partir de millonésimas; `null` = no informado. */
+/**
+ * Coste en dólares a partir de millonésimas, con 2 decimales (4 si no llega a un céntimo);
+ * `null` = no informado, que no es lo mismo que 0.
+ */
 export function formatCost(micros: number | null): string {
-  return micros === null ? NOT_AVAILABLE : usd.format(micros / 1_000_000);
+  if (micros === null) return NOT_AVAILABLE;
+  const small = micros > 0 && micros < 10_000;
+  return `${(small ? usdSmall : usd).format(micros / 1_000_000)} USD`;
+}
+
+/** Tope de gasto de un intento; `null` = no tiene. */
+export function formatCostLimit(micros: number | null): string {
+  return micros === null ? "sin tope" : formatCost(micros);
+}
+
+/**
+ * Coste estimado frente a su tope, en una frase corta: «0,42 USD de 2,50 USD», «no disponible
+ * (sin tope)».
+ */
+export function describeCost(
+  costUsdMicros: number | null,
+  costLimitUsdMicros: number | null,
+): string {
+  const cost = formatCost(costUsdMicros);
+  return costLimitUsdMicros === null
+    ? `${cost} (sin tope)`
+    : `${cost} de ${formatCost(costLimitUsdMicros)}`;
 }
 
 export function describeUsage(usage: RunUsage): string {
   return (
     `tokens de entrada: ${formatTokens(usage.inputTokens)}; ` +
     `tokens de salida: ${formatTokens(usage.outputTokens)}; ` +
-    `coste: ${formatCost(usage.costUsdMicros)}`
+    `tokens de caché: ${formatTokens(usage.cachedInputTokens)}; ` +
+    `coste estimado: ${formatCost(usage.costUsdMicros)}`
   );
 }
 

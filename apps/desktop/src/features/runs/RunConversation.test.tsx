@@ -78,11 +78,17 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     updatedAt: "2026-11-30T10:00:00Z",
     endedAt: null,
     endReason: null,
-    usage: { inputTokens: null, outputTokens: null, costUsdMicros: null },
+    usage: {
+      inputTokens: null,
+      outputTokens: null,
+      costUsdMicros: null,
+      cachedInputTokens: null,
+    },
     lastSequence: 3,
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    costLimitUsdMicros: null,
     ...overrides,
   };
 }

@@ -8,6 +8,7 @@ use super::ensure_runnable;
 use super::event::RunEvent;
 use super::git_head::read_heads;
 use super::run::{RunState, RunSummary, active_run_number, insert_event, require_run, validate_id};
+use super::settings::validate_cost_limit;
 use super::snapshot::{MAX_RUN_SUBAGENTS, SnapshotSources, build_snapshot};
 use crate::error::CoreError;
 use crate::features::projects::ensure_project_exists;
@@ -43,6 +44,12 @@ pub struct CreateRunInput {
     #[serde(default)]
     #[ts(as = "Option<Vec<String>>", optional)]
     pub subagent_ids: Vec<String>,
+    /// Tope de gasto del intento en millonésimas de dólar (HU-038): 0,01–1 000 USD
+    /// (`MIN_COST_LIMIT_USD_MICROS`..=`MAX_COST_LIMIT_USD_MICROS`). Ausente o `null` = sin tope
+    /// (la UI propone el de la configuración). Se fija al crear y no se puede cambiar después.
+    #[serde(default)]
+    #[ts(type = "number | null", optional)]
+    pub cost_limit_usd_micros: Option<i64>,
 }
 
 /// Lo que identifica la operación para la idempotencia (sin el `requestId`).
@@ -56,6 +63,9 @@ struct Payload<'a> {
     // Vacía no se serializa: el hash de las peticiones anteriores a HU-031 no cambia.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     subagent_ids: &'a [String],
+    // Igual: sin tope no se serializa (el hash de las peticiones anteriores a HU-038 no cambia).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_limit_usd_micros: Option<i64>,
 }
 
 fn invalid_subagents(reason: String) -> CoreError {
@@ -143,12 +153,14 @@ pub async fn create_run(
     let key = MutationKey::new(actor.receipt_key(), OPERATION, &input.request_id)?;
     let note = normalize_note(input.note.as_deref())?;
     validate_subagent_ids(&input.subagent_ids)?;
+    validate_cost_limit("costLimitUsdMicros", input.cost_limit_usd_micros)?;
     let payload = Payload {
         project_id: &input.project_id,
         story_id: &input.story_id,
         agent_id: input.agent_id.as_deref(),
         note: note.as_deref(),
         subagent_ids: &input.subagent_ids,
+        cost_limit_usd_micros: input.cost_limit_usd_micros,
     };
     // Un reintento devuelve el resultado original sin volver a leer el disco.
     if let Some(previous) = store.replay(&key, &payload).await? {
@@ -224,8 +236,9 @@ pub async fn create_run(
                 let id = uuid::Uuid::now_v7().to_string();
                 sqlx::query(
                     "INSERT INTO runs (id, project_id, story_id, number, agent_id, state, \
-                     snapshot, snapshot_sha256, last_sequence, created_at_ms, updated_at_ms) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                     snapshot, snapshot_sha256, last_sequence, created_at_ms, updated_at_ms, \
+                     cost_limit_usd_micros) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
                 )
                 .bind(&id)
                 .bind(&input.project_id)
@@ -237,6 +250,7 @@ pub async fn create_run(
                 .bind(&frozen.sha256)
                 .bind(now)
                 .bind(now)
+                .bind(input.cost_limit_usd_micros)
                 .execute(&mut *conn)
                 .await?;
                 let first = RunEvent::StateChanged {

@@ -56,6 +56,13 @@ const run = {
   lastSequence: 3,
   startRequestedAt: null,
   cancelRequestedAt: null,
+  costLimitUsdMicros: null,
+  usage: {
+    inputTokens: null,
+    outputTokens: null,
+    costUsdMicros: null,
+    cachedInputTokens: null,
+  },
 } as unknown as RunSummary;
 
 beforeEach(() => {

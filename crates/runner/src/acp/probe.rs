@@ -119,7 +119,7 @@ pub async fn probe_adapter(
     let _ = process.close(Duration::ZERO).await;
     result.map_err(|stop| match stop {
         AcpStop::TimedOut => ProbeError::TimedOut,
-        AcpStop::Cancelled => ProbeError::RequestFailed,
+        AcpStop::Cancelled | AcpStop::CostLimitReached => ProbeError::RequestFailed,
         AcpStop::Failed(AcpFailure::Disconnected) => ProbeError::Disconnected,
         AcpStop::Failed(AcpFailure::VersionUnsupported) => ProbeError::VersionUnsupported,
         AcpStop::Failed(AcpFailure::Protocol) => ProbeError::Protocol,

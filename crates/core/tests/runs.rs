@@ -74,6 +74,7 @@ fn input_usage(tokens: i64) -> RunEvent {
         input_tokens: Some(tokens),
         output_tokens: None,
         cost_usd_micros: None,
+        cached_input_tokens: None,
     })
 }
 
@@ -224,6 +225,7 @@ impl Board {
             agent_id: None,
             note: None,
             subagent_ids: Vec::new(),
+            cost_limit_usd_micros: None,
         }
     }
 
@@ -832,6 +834,7 @@ async fn usage_is_null_until_reported_and_reports_are_validated() {
             input_tokens: i,
             output_tokens: o,
             cost_usd_micros: c,
+            cached_input_tokens: None,
         })
     };
     let after = b
@@ -853,6 +856,7 @@ async fn usage_is_null_until_reported_and_reports_are_validated() {
             input_tokens: Some(1200),
             output_tokens: Some(300),
             cost_usd_micros: Some(4_500),
+            cached_input_tokens: None,
         }
     );
     assert_eq!(
@@ -1292,6 +1296,7 @@ async fn restoring_a_backup_marks_its_active_attempts_interrupted() {
             agent_id: None,
             note: None,
             subagent_ids: Vec::new(),
+            cost_limit_usd_micros: None,
         },
     )
     .await
@@ -1441,6 +1446,7 @@ async fn detail_returns_the_latest_events_and_flags_truncation() {
                 input_tokens: Some(sequence),
                 output_tokens: None,
                 cost_usd_micros: None,
+                cached_input_tokens: None,
             }),
         )
         .await
@@ -1553,6 +1559,7 @@ async fn late_usage_is_accepted_but_totals_never_decrease() {
             input_tokens: i,
             output_tokens: None,
             cost_usd_micros: c,
+            cached_input_tokens: None,
         })
     };
     b.record(&run, 2, usage(Some(500), None)).await.unwrap();

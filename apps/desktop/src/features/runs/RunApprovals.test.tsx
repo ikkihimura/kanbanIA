@@ -48,11 +48,17 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     updatedAt: "2026-11-12T10:00:00Z",
     endedAt: null,
     endReason: null,
-    usage: { inputTokens: null, outputTokens: null, costUsdMicros: null },
+    usage: {
+      inputTokens: null,
+      outputTokens: null,
+      costUsdMicros: null,
+      cachedInputTokens: null,
+    },
     lastSequence: 3,
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: "2026-11-12T10:00:00Z",
     cancelRequestedAt: null,
+    costLimitUsdMicros: null,
     ...overrides,
   };
 }
@@ -462,6 +468,7 @@ describe("Sistema → Ejecuciones: notificaciones de permisos", () => {
       nodePath: null,
       approvalNotifications: false,
       retentionDays: 30,
+      defaultCostLimitUsdMicros: null,
       revision: 1,
       ...overrides,
     };
@@ -500,6 +507,7 @@ describe("Sistema → Ejecuciones: notificaciones de permisos", () => {
       nodePath: null,
       approvalNotifications: true,
       retentionDays: 30,
+      defaultCostLimitUsdMicros: null,
     });
     expect(
       await screen.findByText("✓ Configuración guardada."),

@@ -20,6 +20,10 @@ pub const MAX_TIMEOUT_MINUTES: i64 = 240;
 /// Antigüedad (días) a partir de la cual un intento terminado se propone para limpiar (HU-025).
 pub const MIN_RETENTION_DAYS: i64 = 1;
 pub const MAX_RETENTION_DAYS: i64 = 3650;
+/// Tope de gasto de un intento en millonésimas de dólar (HU-038): 0,01–1 000 USD (también lo
+/// impone la base).
+pub const MIN_COST_LIMIT_USD_MICROS: i64 = 10_000;
+pub const MAX_COST_LIMIT_USD_MICROS: i64 = 1_000_000_000;
 /// Longitud máxima (en caracteres) de la ruta del adaptador o de `node` (también la impone la
 /// base).
 pub const MAX_ADAPTER_PATH_CHARS: usize = 4096;
@@ -54,6 +58,10 @@ pub struct RunSettings {
     /// (1..3650; por defecto 30). Nunca borra nada sola (HU-025).
     #[ts(type = "number")]
     pub retention_days: i64,
+    /// Tope de gasto que la app propone al preparar un intento, en millonésimas de dólar
+    /// (HU-038; 0,01–1 000 USD). `null` = sin tope. No cambia los intentos ya creados.
+    #[ts(type = "number | null")]
+    pub default_cost_limit_usd_micros: Option<i64>,
     #[ts(type = "number")]
     pub revision: i64,
 }
@@ -90,6 +98,53 @@ pub struct UpdateRunSettingsInput {
     #[serde(default)]
     #[ts(type = "number | null", optional)]
     pub retention_days: Option<i64>,
+    /// Tope de gasto por defecto (HU-038). Tres casos, para poder quitarlo: campo **ausente** →
+    /// se conserva el vigente; `null` → sin tope; un número → ese tope (0,01–1 000 USD en
+    /// millonésimas de dólar; fuera de rango → `validation` en `defaultCostLimitUsdMicros`).
+    #[serde(default)]
+    #[ts(type = "number | null", optional)]
+    pub default_cost_limit_usd_micros: CostLimitChange,
+}
+
+/// Cambio del tope de gasto por defecto en [`UpdateRunSettingsInput`] (HU-038). En JSON: campo
+/// ausente = [`CostLimitChange::Keep`], `null` = [`CostLimitChange::Clear`], un número =
+/// [`CostLimitChange::Set`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CostLimitChange {
+    /// Se conserva el vigente.
+    #[default]
+    Keep,
+    /// Sin tope.
+    Clear,
+    /// Este tope, en millonésimas de dólar.
+    Set(i64),
+}
+
+impl<'de> Deserialize<'de> for CostLimitChange {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<i64>::deserialize(deserializer)? {
+            None => Self::Clear,
+            Some(micros) => Self::Set(micros),
+        })
+    }
+}
+
+/// Comprueba un tope de gasto (HU-038) en millonésimas de dólar.
+pub(super) fn validate_cost_limit(
+    field: &'static str,
+    limit: Option<i64>,
+) -> Result<(), CoreError> {
+    match limit {
+        Some(micros)
+            if !(MIN_COST_LIMIT_USD_MICROS..=MAX_COST_LIMIT_USD_MICROS).contains(&micros) =>
+        {
+            Err(CoreError::Validation {
+                field,
+                reason: "El tope de gasto debe estar entre 0,01 y 1 000 USD.".into(),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 const ENTITY: &str = "Configuración de ejecución";
@@ -103,13 +158,15 @@ struct SettingsRow {
     node_path: Option<String>,
     approval_notifications: bool,
     retention_days: i64,
+    default_cost_limit_usd_micros: Option<i64>,
     revision: i64,
 }
 
 pub(super) async fn load_settings(conn: &mut SqliteConnection) -> Result<RunSettings, CoreError> {
     let row: SettingsRow = sqlx::query_as(
         "SELECT max_concurrency, timeout_minutes, claude_acp_path, codex_acp_path, node_path, \
-         approval_notifications, retention_days, revision FROM run_settings WHERE id = 1",
+         approval_notifications, retention_days, default_cost_limit_usd_micros, revision \
+         FROM run_settings WHERE id = 1",
     )
     .fetch_optional(&mut *conn)
     .await?
@@ -122,6 +179,7 @@ pub(super) async fn load_settings(conn: &mut SqliteConnection) -> Result<RunSett
         node_path: row.node_path,
         approval_notifications: row.approval_notifications,
         retention_days: row.retention_days,
+        default_cost_limit_usd_micros: row.default_cost_limit_usd_micros,
         revision: row.revision,
     })
 }
@@ -176,6 +234,9 @@ pub async fn update_run_settings(
             ),
         });
     }
+    if let CostLimitChange::Set(limit) = input.default_cost_limit_usd_micros {
+        validate_cost_limit("defaultCostLimitUsdMicros", Some(limit))?;
+    }
     // Solo se comprueba en disco una ruta que cambia: guardar otra cosa (p. ej. la concurrencia)
     // no puede fallar porque el adaptador ya guardado se movió. Se compara con la revisión que
     // la persona editaba; si no coincide, la transacción da `conflict`.
@@ -213,7 +274,10 @@ pub async fn update_run_settings(
                     "UPDATE run_settings SET max_concurrency = ?, timeout_minutes = ?, \
                      claude_acp_path = ?, codex_acp_path = ?, node_path = ?, \
                      approval_notifications = ?, \
-                     retention_days = coalesce(?, retention_days), revision = revision + 1 \
+                     retention_days = coalesce(?, retention_days), \
+                     default_cost_limit_usd_micros = \
+                       CASE WHEN ? THEN ? ELSE default_cost_limit_usd_micros END, \
+                     revision = revision + 1 \
                      WHERE id = 1 AND revision = ?",
                 )
                 .bind(input.max_concurrency)
@@ -223,6 +287,11 @@ pub async fn update_run_settings(
                 .bind(node_path)
                 .bind(input.approval_notifications)
                 .bind(input.retention_days)
+                .bind(input.default_cost_limit_usd_micros != CostLimitChange::Keep)
+                .bind(match input.default_cost_limit_usd_micros {
+                    CostLimitChange::Set(micros) => Some(micros),
+                    CostLimitChange::Keep | CostLimitChange::Clear => None,
+                })
                 .bind(input.expected_revision)
                 .execute(&mut *conn)
                 .await?

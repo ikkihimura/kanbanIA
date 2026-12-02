@@ -30,6 +30,7 @@ import {
   SCENARIO_LABEL,
   TEST_PROCESS_LABEL,
   executorLabel,
+  formatCost,
 } from "./runFormat";
 
 type ExecutorKind = RunExecutor["kind"];
@@ -43,6 +44,8 @@ interface Props {
   runNumber: number;
   /** Repositorios congelados en la instantánea (solo los que tienen commit sirven). */
   repositories: SnapshotRepository[];
+  /** Tope de gasto fijado al preparar el intento (HU-038); `null` = sin tope. */
+  costLimitUsdMicros: number | null;
   /** Referencia a la opción de ejecutor elegida, para llevar el foco desde la lista. */
   focusRef?: Ref<HTMLInputElement>;
   onStarted: (run: RunSummary, executor: RunExecutor) => void;
@@ -62,6 +65,7 @@ export function StartRunForm({
   runId,
   runNumber,
   repositories,
+  costLimitUsdMicros,
   focusRef,
   onStarted,
   onStale,
@@ -263,6 +267,17 @@ export function StartRunForm({
         })}
         <FieldError id={`${id}-executor-error`} error={executorError} />
       </fieldset>
+
+      {/* El tope se fijó al preparar el intento; aquí se dice qué pasa con el ejecutor elegido. */}
+      {costLimitUsdMicros !== null && (
+        <p className="run-detail__info">
+          {kind === "codexAcp"
+            ? "Codex no informa coste: el tope no se aplicará."
+            : kind === "testProcess"
+              ? "El proceso de prueba no gasta: el tope de gasto de este intento no se usa."
+              : `Tope de gasto de este intento: ${formatCost(costLimitUsdMicros)} del coste estimado que informa el agente. Al alcanzarlo, el intento se cancela.`}
+        </p>
+      )}
 
       {kind === "testProcess" ? (
         <>

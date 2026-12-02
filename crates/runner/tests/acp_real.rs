@@ -687,6 +687,7 @@ async fn real_codex_refuses_repository_config() {
             node_path: None,
             retention_days: None,
             approval_notifications: false,
+            default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         },
     )
     .await
@@ -731,6 +732,7 @@ async fn real_codex_refuses_repository_config() {
             agent_id: None,
             note: None,
             subagent_ids: Vec::new(),
+            cost_limit_usd_micros: None,
         },
     )
     .await

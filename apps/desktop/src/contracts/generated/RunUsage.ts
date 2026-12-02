@@ -6,6 +6,12 @@
  */
 export type RunUsage = { inputTokens: number | null, outputTokens: number | null, 
 /**
- * Millonésimas de dólar estadounidense.
+ * Millonésimas de dólar estadounidense. Coste **estimado** que informa el agente (Claude
+ * Code lo documenta como estimación, no como factura).
  */
-costUsdMicros: number | null, };
+costUsdMicros: number | null, 
+/**
+ * Tokens de entrada leídos o escritos en la caché del proveedor (HU-038), aparte de
+ * `inputTokens`, que no los incluye. Los eventos anteriores no lo traen (`null`).
+ */
+cachedInputTokens: number | null, };

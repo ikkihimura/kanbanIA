@@ -187,6 +187,7 @@ impl Board {
                 agent_id: None,
                 note: None,
                 subagent_ids: Vec::new(),
+                cost_limit_usd_micros: None,
             },
         )
         .await
@@ -1000,6 +1001,7 @@ async fn settings_have_defaults_limits_and_revision() {
         node_path: None,
         retention_days: None,
         approval_notifications: false,
+        default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
     };
     for (input, name) in [
         (update(1, 0, 30), "maxConcurrency"),
@@ -1077,6 +1079,7 @@ async fn supervisor_token_is_unique_per_store_and_bound_to_it() {
             input_tokens: Some(1),
             output_tokens: None,
             cost_usd_micros: None,
+            cached_input_tokens: None,
         }),
     };
     assert_eq!(

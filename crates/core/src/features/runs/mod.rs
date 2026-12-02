@@ -62,7 +62,8 @@ pub use approval::{
     APPROVAL_TTL_MS, ApprovalAsk, ApprovalDecision, ApprovalResolution, ApprovalState,
     DecideApprovalInput, MAX_APPROVAL_SCOPE_CHARS, MAX_APPROVAL_TITLE_CHARS, MAX_APPROVALS_PER_RUN,
     MAX_PENDING_APPROVALS, RequestedApproval, RunApproval, WaitingApproval, cancel_approval,
-    decide_approval, list_waiting_approvals, request_approval, resolve_approval, withdraw_approval,
+    close_run_approvals, decide_approval, list_waiting_approvals, request_approval,
+    resolve_approval, withdraw_approval,
 };
 pub use cancel::{CancelRunInput, cancel_run};
 pub use create::{CreateRunInput, MAX_NOTE_CHARS, create_run};
@@ -88,8 +89,9 @@ pub use retention::{
 };
 pub use run::{RunState, RunSummary, RunUsage};
 pub use settings::{
-    MAX_ADAPTER_PATH_CHARS, MAX_CONCURRENCY, MAX_RETENTION_DAYS, MAX_TIMEOUT_MINUTES,
-    MIN_CONCURRENCY, MIN_RETENTION_DAYS, MIN_TIMEOUT_MINUTES, RunSettings, UpdateRunSettingsInput,
+    CostLimitChange, MAX_ADAPTER_PATH_CHARS, MAX_CONCURRENCY, MAX_COST_LIMIT_USD_MICROS,
+    MAX_RETENTION_DAYS, MAX_TIMEOUT_MINUTES, MIN_CONCURRENCY, MIN_COST_LIMIT_USD_MICROS,
+    MIN_RETENTION_DAYS, MIN_TIMEOUT_MINUTES, RunSettings, UpdateRunSettingsInput,
     check_adapter_path, check_node_path, get_run_settings, update_run_settings,
 };
 pub use snapshot::{
@@ -106,7 +108,7 @@ pub use supervisor::{
     Dispatch, DispatchExecutor, DispatchOutcome, DispatchSubagent, InterruptCause,
     PendingCancellation, PendingStart, RunFailure, RunOutcome, SupervisorToken, begin_dispatch,
     discard_unused_worktree, finish_run, interrupt_unverifiable_runs, mark_running,
-    next_dispatchable, pending_cancellations, record_worktree, void_start_requests,
+    next_dispatchable, pending_cancellations, record_worktree, supervised_run, void_start_requests,
 };
 pub use worktree::{
     RecordWorktreeRemovalInput, RunWorktree, WORKTREES_DIR, WorktreeRemoval, WorktreeTarget,

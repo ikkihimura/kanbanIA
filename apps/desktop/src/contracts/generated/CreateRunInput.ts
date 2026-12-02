@@ -19,4 +19,10 @@ note?: string,
  * `MAX_RUN_SUBAGENTS`, sin repetir y distintos del agente del intento. Cada uno necesita
  * rol o especialidad. Ausente = ninguno.
  */
-subagentIds?: Array<string>, };
+subagentIds?: Array<string>, 
+/**
+ * Tope de gasto del intento en millonésimas de dólar (HU-038): 0,01–1 000 USD
+ * (`MIN_COST_LIMIT_USD_MICROS`..=`MAX_COST_LIMIT_USD_MICROS`). Ausente o `null` = sin tope
+ * (la UI propone el de la configuración). Se fija al crear y no se puede cambiar después.
+ */
+costLimitUsdMicros?: number | null, };

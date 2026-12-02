@@ -648,6 +648,7 @@ describe("Sistema → Ejecuciones: días de retención", () => {
       nodePath: null,
       approvalNotifications: false,
       retentionDays: 30,
+      defaultCostLimitUsdMicros: null,
       revision: 1,
       ...overrides,
     };
@@ -696,6 +697,7 @@ describe("Sistema → Ejecuciones: días de retención", () => {
       nodePath: null,
       approvalNotifications: false,
       retentionDays: 90,
+      defaultCostLimitUsdMicros: null,
     });
     expect(
       await screen.findByText("✓ Configuración guardada."),
@@ -756,11 +758,17 @@ describe("Detalle del intento tras limpiar", () => {
         updatedAt: "2026-09-01T10:05:00Z",
         endedAt: "2026-09-01T10:05:00Z",
         endReason: "Terminó con código 0.",
-        usage: { inputTokens: null, outputTokens: null, costUsdMicros: null },
+        usage: {
+          inputTokens: null,
+          outputTokens: null,
+          costUsdMicros: null,
+          cachedInputTokens: null,
+        },
         lastSequence: 3,
         snapshotSha256: "ab".repeat(32),
         startRequestedAt: "2026-09-01T10:00:00Z",
         cancelRequestedAt: null,
+        costLimitUsdMicros: null,
       },
       snapshot: {
         schemaVersion: 1,

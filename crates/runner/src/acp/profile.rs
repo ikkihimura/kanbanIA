@@ -46,6 +46,10 @@ pub struct AcpProfile {
     /// El agente atribuye la actividad de sus subagentes con `_meta.claudeCode` (HU-030, ver
     /// `acp::participants`). Sin ello, toda la actividad es del coordinador.
     pub subagent_attribution: bool,
+    /// El agente informa su coste estimado en `usage_update` (HU-038): Claude Code sí; Codex
+    /// 2.5.0 no (solo tokens al terminar el turno), así que con él un tope de gasto no se puede
+    /// aplicar.
+    pub reports_cost: bool,
 }
 
 /// Claude Code (`@agentclientprotocol/claude-agent-acp`): `default` = «Always ask before making
@@ -57,6 +61,7 @@ pub const CLAUDE_CODE_PROFILE: AcpProfile = AcpProfile {
     turn_ending_reject_options: &[],
     repository_config: &[],
     subagent_attribution: true,
+    reports_cost: true,
 };
 
 /// Codex (`@agentclientprotocol/codex-acp` 2.5.0, `dist/index.js`, `src/permissions/options.ts`):
@@ -81,6 +86,7 @@ pub const CODEX_PROFILE: AcpProfile = AcpProfile {
     repository_config: &[CODEX_REPOSITORY_CONFIG],
     // Sus subagentes están desactivados (`CODEX_CONFIG`) y no se reenvía su actividad.
     subagent_attribution: false,
+    reports_cost: false,
 };
 
 /// `_meta` de `session/new` que aísla Claude Code (adaptador `claude-agent-acp`, comprobado en
@@ -130,15 +136,27 @@ pub fn is_subagent_handle(handle: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// `_meta` de `session/new` de Claude Code: el aislamiento ([`claude_code_isolation_meta`]) más
-/// los subagentes de la app en `options.agents`. Cada definición lleva **solo** `description` y
+/// `_meta` de `session/new` de Claude Code: el aislamiento ([`claude_code_isolation_meta`]), el
+/// tope de gasto del intento si lo hay (HU-038: `options.maxBudgetUsd` en dólares; el SDK corta
+/// la sesión al superarlo; sin tope, la clave no se envía) y los subagentes de la app en
+/// `options.agents`. Cada definición lleva **solo** `description` y
 /// `prompt`: el adaptador pasa `options` entero al SDK y `AgentDefinition` admite campos que
 /// la app no debe enviar nunca (`permissionMode`, `mcpServers`, `hooks`, `skills`,
 /// `initialPrompt`, `background`, `memory`…); sin `tools` ni `model`, heredan los del
 /// coordinador (mismo modo y mismos permisos). `None` si alguna definición no es válida
 /// (falla cerrado: no se abre la sesión con definiciones a medias).
-pub fn claude_code_session_meta(subagents: &[SubagentDefinition]) -> Option<serde_json::Value> {
+pub fn claude_code_session_meta(
+    subagents: &[SubagentDefinition],
+    cost_limit_usd_micros: Option<i64>,
+) -> Option<serde_json::Value> {
     let mut meta = claude_code_isolation_meta();
+    if let Some(micros) = cost_limit_usd_micros {
+        if micros <= 0 {
+            return None;
+        }
+        meta["claudeCode"]["options"]["maxBudgetUsd"] =
+            serde_json::json!(super::usage::usd_of_micros(micros));
+    }
     if subagents.is_empty() {
         return Some(meta);
     }
@@ -413,10 +431,11 @@ mod tests {
             prompt: "Eres Ana.".into(),
         };
         assert_eq!(
-            claude_code_session_meta(&[]),
+            claude_code_session_meta(&[], None),
             Some(claude_code_isolation_meta())
         );
-        let meta = claude_code_session_meta(&[definition("ana-a1"), definition("leo-a2")]).unwrap();
+        let meta =
+            claude_code_session_meta(&[definition("ana-a1"), definition("leo-a2")], None).unwrap();
         let options = meta["claudeCode"]["options"].as_object().unwrap();
         assert_eq!(options.len(), 5);
         assert_eq!(
@@ -428,19 +447,42 @@ mod tests {
         );
         // Falla cerrado: nombre no válido, repetido, textos vacíos o demasiados.
         for bad in ["Ana", "ana a1", "", "ana_a1", "../x"] {
-            assert_eq!(claude_code_session_meta(&[definition(bad)]), None, "{bad}");
+            assert_eq!(
+                claude_code_session_meta(&[definition(bad)], None),
+                None,
+                "{bad}"
+            );
         }
         assert_eq!(
-            claude_code_session_meta(&[definition("ana-a1"), definition("ana-a1")]),
+            claude_code_session_meta(&[definition("ana-a1"), definition("ana-a1")], None),
             None
         );
         let mut empty = definition("ana-a1");
         empty.prompt = "  ".into();
-        assert_eq!(claude_code_session_meta(&[empty]), None);
+        assert_eq!(claude_code_session_meta(&[empty], None), None);
         let many: Vec<_> = (0..=MAX_SESSION_SUBAGENTS)
             .map(|n| definition(&format!("a-a{n}")))
             .collect();
-        assert_eq!(claude_code_session_meta(&many), None);
+        assert_eq!(claude_code_session_meta(&many, None), None);
+    }
+
+    /// HU-038: con tope, exactamente una clave más en `options` (`maxBudgetUsd`, en dólares);
+    /// sin tope, ninguna. El adaptador pasa `options` entero al SDK.
+    #[test]
+    fn session_meta_adds_the_budget_only_with_a_limit() {
+        let without = claude_code_session_meta(&[], None).unwrap();
+        assert!(
+            without["claudeCode"]["options"]
+                .get("maxBudgetUsd")
+                .is_none()
+        );
+        let with = claude_code_session_meta(&[], Some(2_500_000)).unwrap();
+        let mut expected = claude_code_isolation_meta();
+        expected["claudeCode"]["options"]["maxBudgetUsd"] = serde_json::json!(2.5);
+        assert_eq!(with, expected);
+        assert_eq!(with["claudeCode"]["options"].as_object().unwrap().len(), 5);
+        assert_eq!(with["claudeCode"].as_object().unwrap().len(), 1);
+        assert_eq!(claude_code_session_meta(&[], Some(0)), None);
     }
 
     #[test]

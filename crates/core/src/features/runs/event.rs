@@ -72,11 +72,7 @@ impl RunEvent {
                 reason: normalize_reason(reason.as_deref())?,
             }),
             Self::UsageReported(usage) => {
-                let values = [
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    usage.cost_usd_micros,
-                ];
+                let values = usage.values();
                 if values.iter().all(Option::is_none) {
                     return Err(invalid(
                         "event",

@@ -127,9 +127,47 @@ pub struct RunUsage {
     pub input_tokens: Option<i64>,
     #[ts(type = "number | null")]
     pub output_tokens: Option<i64>,
-    /// Millonésimas de dólar estadounidense.
+    /// Millonésimas de dólar estadounidense. Coste **estimado** que informa el agente (Claude
+    /// Code lo documenta como estimación, no como factura).
     #[ts(type = "number | null")]
     pub cost_usd_micros: Option<i64>,
+    /// Tokens de entrada leídos o escritos en la caché del proveedor (HU-038), aparte de
+    /// `inputTokens`, que no los incluye. Los eventos anteriores no lo traen (`null`).
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub cached_input_tokens: Option<i64>,
+}
+
+impl RunUsage {
+    /// No informa nada.
+    pub fn is_empty(&self) -> bool {
+        self.values().iter().all(Option::is_none)
+    }
+
+    pub(super) fn values(&self) -> [Option<i64>; 4] {
+        [
+            self.input_tokens,
+            self.output_tokens,
+            self.cost_usd_micros,
+            self.cached_input_tokens,
+        ]
+    }
+
+    /// Lo de `reported` que es nuevo respecto a `self` (lo guardado): cada total solo si no
+    /// estaba o es mayor. Un total menor o igual queda `None` (los totales son acumulados: un
+    /// resultado de error con ceros no debe provocar `validation`). Vacío = nada que registrar.
+    pub fn increase_over(&self, reported: &RunUsage) -> RunUsage {
+        let newer = |stored: Option<i64>, now: Option<i64>| match (stored, now) {
+            (Some(before), Some(now)) if now <= before => None,
+            (_, now) => now,
+        };
+        RunUsage {
+            input_tokens: newer(self.input_tokens, reported.input_tokens),
+            output_tokens: newer(self.output_tokens, reported.output_tokens),
+            cost_usd_micros: newer(self.cost_usd_micros, reported.cost_usd_micros),
+            cached_input_tokens: newer(self.cached_input_tokens, reported.cached_input_tokens),
+        }
+    }
 }
 
 /// Intento en listas y en la cabecera del detalle.
@@ -156,6 +194,11 @@ pub struct RunSummary {
     /// Motivo corto del final, generado por el núcleo.
     pub end_reason: Option<String>,
     pub usage: RunUsage,
+    /// Tope de gasto del intento en millonésimas de dólar (HU-038), fijado al crearlo; `null`
+    /// = sin tope. Se compara con el coste estimado que informa el agente.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub cost_limit_usd_micros: Option<i64>,
     /// Secuencia del último evento aplicado.
     #[ts(type = "number")]
     pub last_sequence: i64,
@@ -188,6 +231,8 @@ struct RunRow {
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     cost_usd_micros: Option<i64>,
+    cached_input_tokens: Option<i64>,
+    cost_limit_usd_micros: Option<i64>,
     last_sequence: i64,
     snapshot_sha256: String,
     start_requested_at: Option<String>,
@@ -215,7 +260,9 @@ impl TryFrom<RunRow> for RunSummary {
                 input_tokens: row.input_tokens,
                 output_tokens: row.output_tokens,
                 cost_usd_micros: row.cost_usd_micros,
+                cached_input_tokens: row.cached_input_tokens,
             },
+            cost_limit_usd_micros: row.cost_limit_usd_micros,
             last_sequence: row.last_sequence,
             snapshot_sha256: row.snapshot_sha256,
             start_requested_at: row.start_requested_at,
@@ -236,7 +283,7 @@ macro_rules! select_run {
             " AS updated_at, ",
             iso_from_ms!("r.ended_at_ms"),
             " AS ended_at, r.end_reason, r.input_tokens, r.output_tokens, r.cost_usd_micros, \
-             r.last_sequence, r.snapshot_sha256, (SELECT ",
+             r.cached_input_tokens, r.cost_limit_usd_micros, r.last_sequence, r.snapshot_sha256, (SELECT ",
             iso_from_ms!("q.requested_at_ms"),
             " FROM run_start_requests q WHERE q.run_id = r.id AND q.voided_at_ms IS NULL \
              AND q.dispatched_at_ms IS NULL AND r.state = 'queued') AS start_requested_at, ",
@@ -389,11 +436,13 @@ pub(super) async fn append_event(
                 "UPDATE runs SET input_tokens = COALESCE(?, input_tokens), \
                  output_tokens = COALESCE(?, output_tokens), \
                  cost_usd_micros = COALESCE(?, cost_usd_micros), \
+                 cached_input_tokens = COALESCE(?, cached_input_tokens), \
                  last_sequence = ?, updated_at_ms = ? WHERE id = ? AND last_sequence = ?",
             )
             .bind(usage.input_tokens)
             .bind(usage.output_tokens)
             .bind(usage.cost_usd_micros)
+            .bind(usage.cached_input_tokens)
             .bind(sequence)
             .bind(now)
             .bind(&run.id)
@@ -438,14 +487,11 @@ pub(super) async fn append_event(
 
 /// Los totales son acumulados: un valor menor que el ya registrado es un error del emisor.
 fn ensure_not_decreasing(current: &RunUsage, reported: &RunUsage) -> Result<(), CoreError> {
-    let pairs = [
-        (current.input_tokens, reported.input_tokens),
-        (current.output_tokens, reported.output_tokens),
-        (current.cost_usd_micros, reported.cost_usd_micros),
-    ];
-    if pairs
+    if current
+        .values()
         .iter()
-        .any(|(before, now)| matches!((before, now), (Some(b), Some(n)) if n < b))
+        .zip(reported.values())
+        .any(|(before, now)| matches!((before, now), (Some(b), Some(n)) if n < *b))
     {
         return Err(CoreError::Validation {
             field: "event",

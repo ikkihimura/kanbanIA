@@ -35,6 +35,7 @@ import {
   ACTIVITY_KIND_LABEL,
   PARTICIPANT_STATE_LABEL,
   TEST_PROCESS_LABEL,
+  describeCost,
   isActiveRun,
   runStatusLabel,
 } from "./runFormat";
@@ -478,6 +479,11 @@ function RunScene({
             Último intento, terminado: nadie trabaja ahora.
           </p>
         )}
+        {/* Coste estimado que informa el agente (HU-038); lo no informado no es cero. */}
+        <p className="mesa__cost">
+          Coste estimado:{" "}
+          {describeCost(run.usage.costUsdMicros, run.costLimitUsdMicros)}
+        </p>
       </div>
 
       {failed !== null && (

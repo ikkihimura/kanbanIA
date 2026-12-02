@@ -54,11 +54,17 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     updatedAt: "2026-11-30T10:00:00Z",
     endedAt: null,
     endReason: null,
-    usage: { inputTokens: null, outputTokens: null, costUsdMicros: null },
+    usage: {
+      inputTokens: null,
+      outputTokens: null,
+      costUsdMicros: null,
+      cachedInputTokens: null,
+    },
     lastSequence: 3,
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    costLimitUsdMicros: null,
     ...overrides,
   };
 }
@@ -905,7 +911,7 @@ describe("Mesa: Equipo y reclamos que no se pueden leer", () => {
       within(seat(items, 0)).getByText("Nombre del intento (A-1)"),
     ).toBeVisible();
     expect(within(seat(items, 1)).getByText("Agente del Equipo")).toBeVisible();
-    expect(screen.queryByText(/no disponible/)).toBeNull();
+    expect(screen.queryByText(/Equipo no disponible/)).toBeNull();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /No se pudo leer el Equipo/,
     );
@@ -924,7 +930,7 @@ describe("Mesa: Equipo y reclamos que no se pueden leer", () => {
     });
     const items = await screen.findAllByRole("listitem");
     expect(within(seat(items, 1)).getByText("Agente del Equipo")).toBeVisible();
-    expect(screen.queryByText(/no disponible/)).toBeNull();
+    expect(screen.queryByText(/Equipo no disponible/)).toBeNull();
   });
 
   it("con el Equipo leído, un agente que ya no está figura como no disponible", async () => {
@@ -950,5 +956,35 @@ describe("Mesa: Equipo y reclamos que no se pueden leer", () => {
     );
     expect(await screen.findByText("Dora (A-4)")).toBeVisible();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("Mesa: coste estimado del intento (HU-038)", () => {
+  it("sin informar es «no disponible», nunca 0; sin tope lo dice", async () => {
+    setup({ participants: [participant(0)] });
+    expect(
+      await screen.findByText("Coste estimado: no disponible (sin tope)"),
+    ).toBeVisible();
+  });
+
+  it("muestra el coste informado frente al tope del intento", async () => {
+    setup({
+      runs: [
+        summary({
+          state: "completed",
+          costLimitUsdMicros: 2_500_000,
+          usage: {
+            inputTokens: 1,
+            outputTokens: 2,
+            cachedInputTokens: null,
+            costUsdMicros: 420_000,
+          },
+        }),
+      ],
+      participants: [participant(0)],
+    });
+    expect(
+      await screen.findByText(/^Coste estimado: 0,42 USD de 2,50 USD$/),
+    ).toBeVisible();
   });
 });

@@ -37,11 +37,11 @@ use std::time::Duration;
 use kanbania_core::error::CoreError;
 use kanbania_core::features::runs::{
     self, AcpAgent, AcpSessionInfo, ApprovalAsk, ApprovalDecision, ApprovalResolution, Dispatch,
-    DispatchExecutor, DispatchOutcome, InterruptCause, RUN_OUTPUT_DIR, RunActivityChange,
-    RunActivityKind, RunChange, RunConversationEntry, RunConversationPage, RunFailure, RunOutcome,
-    RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView, RunParticipant,
-    RunParticipantState, RunParticipantsView, RunSummary, SupervisorToken, TestScenario,
-    WORKTREES_DIR,
+    DispatchExecutor, DispatchOutcome, InterruptCause, RUN_OUTPUT_DIR, RecordRunEventInput,
+    RunActivityChange, RunActivityKind, RunChange, RunConversationEntry, RunConversationPage,
+    RunEvent, RunFailure, RunOutcome, RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView,
+    RunParticipant, RunParticipantState, RunParticipantsView, RunSummary, RunUsage,
+    SupervisorToken, TestScenario, WORKTREES_DIR,
 };
 use kanbania_core::platform::storage::Store;
 use tokio::sync::{Notify, watch};
@@ -51,7 +51,7 @@ use crate::acp::{
     AcpClient, AcpFailure, AcpLimits, AcpProfile, AcpStop, AgentDeclaration, CLAUDE_CODE_PROFILE,
     CLAUDE_SANDBOX_AVAILABLE, CLAUDE_SANDBOX_NOTE, CLAUDE_UNCONFINED_NOTE, CODEX_CONFINEMENT_NOTE,
     CODEX_HOME_NOTE, CODEX_PROFILE, DataConfinement, OpenedSession, PermissionAnswer,
-    PermissionEvent, PermissionPolicy, PermissionReply, SubagentDefinition, TurnEnd,
+    PermissionEvent, PermissionPolicy, PermissionReply, ReportedUsage, SubagentDefinition, TurnEnd,
     clear_codex_plugin_cache, codex_config, codex_env, codex_home_config, configured_node_unusable,
     effective_path, ensure_codex_home, has_repository_config, missing_node, node_path_env,
     permission_bridge,
@@ -107,6 +107,22 @@ impl std::fmt::Debug for ActivitySink {
     }
 }
 
+/// **Solo pruebas** (HU-038): se espera entre que el núcleo marca una decisión como entregada y
+/// su envío al cliente ACP, para reproducir la carrera con la cancelación del turno. El host
+/// nunca lo pone.
+#[derive(Clone)]
+pub struct DeliveryHook(
+    pub  Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    >,
+);
+
+impl std::fmt::Debug for DeliveryHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeliveryHook")
+    }
+}
+
 /// Datos de la notificación (sin detalles de la acción).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApprovalNotice {
@@ -148,6 +164,8 @@ pub struct SupervisorConfig {
     pub approval_notifier: Option<ApprovalNotifier>,
     /// Aviso de actividad de los participantes (el host lo pone; sin él no se avisa).
     pub activity_sink: Option<ActivitySink>,
+    /// **Solo pruebas**: ver [`DeliveryHook`].
+    pub delivery_hook: Option<DeliveryHook>,
 }
 
 impl SupervisorConfig {
@@ -167,6 +185,7 @@ impl SupervisorConfig {
             acp_limits: AcpLimits::default(),
             approval_notifier: None,
             activity_sink: None,
+            delivery_hook: None,
         }
     }
 }
@@ -1127,6 +1146,12 @@ async fn run_acp(
         prepared.env.push(path);
     }
 
+    // HU-038: el tope se compara con el coste que informa el agente; si no lo informa, no se
+    // puede aplicar (decisión provisional: se avisa y el intento sigue).
+    if dispatch.cost_limit_usd_micros.is_some() && !acp_profile(agent).reports_cost {
+        log.write_system("Este agente no informa coste: el tope de gasto no se aplica.");
+    }
+
     let (program, args) = match &prepared.sandbox {
         Some(confinement) => confinement.sandboxed(&launch.adapter_path, &shared.config.acp_args),
         None => (launch.adapter_path, shared.config.acp_args.clone()),
@@ -1178,11 +1203,16 @@ async fn run_acp(
     let (bridge, events, answers) = permission_bridge();
     let mut client = AcpClient::new(io, limits, Some(shared.shutting_down.clone()))
         .with_permissions(PermissionPolicy::Ask(bridge))
-        .with_subagents(launch.subagents);
+        .with_subagents(launch.subagents)
+        .with_cost_limit(dispatch.cost_limit_usd_micros);
+    // HU-038: el uso que informa el agente se registra en el intento mientras dure la sesión.
+    let usage_reports = client.usage_reports();
+    let usage_sink = client.sink();
     // El broker de permisos vive mientras dure la sesión. Al terminar esta, acaba lo que tenga
     // en curso (nunca se suelta a medias una escritura del núcleo), registra las retiradas que
     // queden en la cola y sale; lo que quede abierto lo cierra `finish_run`.
     let (done, session_done) = tokio::sync::oneshot::channel::<()>();
+    let (usage_done, usage_session_done) = tokio::sync::oneshot::channel::<()>();
     let session = async {
         let ended = acp_session(
             shared,
@@ -1196,11 +1226,12 @@ async fn run_acp(
         )
         .await;
         let _ = done.send(());
+        let _ = usage_done.send(());
         ended
     };
     let mut events = events;
     let mut open = Vec::new();
-    let (ended, ()) = tokio::join!(
+    let (ended, (), ()) = tokio::join!(
         session,
         approval_broker(
             shared,
@@ -1209,6 +1240,13 @@ async fn run_acp(
             &answers,
             &mut open,
             session_done
+        ),
+        usage_recorder(
+            shared,
+            dispatch,
+            usage_reports,
+            &usage_sink,
+            usage_session_done
         )
     );
     while let Ok(event) = events.try_recv() {
@@ -1225,6 +1263,10 @@ async fn run_acp(
             }
             PermissionEvent::Closed { key } => {
                 withdraw_open(shared, dispatch, &mut open, key, true).await;
+            }
+            PermissionEvent::TurnStopping { ack } => {
+                let closed = close_all_open(shared, dispatch, &mut open).await;
+                let _ = ack.send(closed);
             }
         }
     }
@@ -1282,6 +1324,9 @@ async fn run_acp(
             "el agente detuvo su turno tras un permiso rechazado",
         ),
         Err(SessionEnd::Stop(AcpStop::Cancelled)) => (RunOutcome::Cancelled, "cancelado"),
+        Err(SessionEnd::Stop(AcpStop::CostLimitReached)) => {
+            (RunOutcome::CostLimitReached, "tope de gasto alcanzado")
+        }
         Err(SessionEnd::Stop(AcpStop::TimedOut)) => (
             RunOutcome::TimedOut {
                 minutes: dispatch.timeout_minutes,
@@ -1484,6 +1529,11 @@ async fn approval_broker(
     let mut epoch = shared.approvals.subscribe();
     let mut next_expiry: Option<i64> = None;
     let mut events_closed = false;
+    // La app está deteniendo el turno: ya no se entrega ninguna decisión (HU-038).
+    let mut stopping = false;
+    // El supervisor se apaga: ya no hay avisos, pero se siguen atendiendo los eventos de la
+    // sesión (p. ej. `TurnStopping`, que el cliente espera) hasta que termine.
+    let mut epoch_open = true;
     loop {
         // Hasta la caducidad más próxima, y como mucho `poll_interval` mientras haya alguna
         // abierta: así también caducan si el reloj salta (equipo suspendido) o si nadie despierta
@@ -1524,19 +1574,50 @@ async fn approval_broker(
                 Some(PermissionEvent::Closed { key }) => {
                     withdraw_open(shared, dispatch, open, key, true).await;
                 }
+                // Secuencial: la entrega en curso ya terminó (sus respuestas están en `answers`);
+                // desde aquí no se entrega nada más, y se confirma tras cerrar en el núcleo.
+                Some(PermissionEvent::TurnStopping { ack }) => {
+                    stopping = true;
+                    next_expiry = None;
+                    let closed = close_all_open(shared, dispatch, open).await;
+                    let _ = ack.send(closed);
+                }
                 None => events_closed = true,
             },
-            changed = epoch.changed() => {
+            changed = epoch.changed(), if epoch_open => {
                 if changed.is_err() {
                     // El supervisor se apaga: la cancelación cerrará la sesión.
-                    let _ = (&mut session_done).await;
-                    return;
+                    epoch_open = false;
+                } else if !stopping {
+                    next_expiry = deliver_decisions(shared, dispatch, open, answers).await;
                 }
-                next_expiry = deliver_decisions(shared, dispatch, open, answers).await;
             }
             () = wait_expiry => {
-                next_expiry = deliver_decisions(shared, dispatch, open, answers).await;
+                if !stopping {
+                    next_expiry = deliver_decisions(shared, dispatch, open, answers).await;
+                }
             }
+        }
+    }
+}
+
+/// La app va a cancelar el turno por su cuenta (HU-038): cierra en el núcleo todas las peticiones
+/// del intento, también las decididas sin entregar, antes de que el agente reciba `cancelled`.
+/// Si falla (`false`), `finish_run` las cierra al terminar.
+async fn close_all_open(
+    shared: &Shared,
+    dispatch: &Dispatch,
+    open: &mut Vec<OpenApproval>,
+) -> bool {
+    match runs::close_run_approvals(&shared.store, &shared.token, &dispatch.run_id).await {
+        Ok(run) => {
+            open.clear();
+            shared.notify(&run.id, &run.story_id);
+            true
+        }
+        Err(error) => {
+            log_core("cerrar las peticiones al detener el turno", &error);
+            false
         }
     }
 }
@@ -1606,6 +1687,9 @@ async fn deliver_decisions(
             }
         };
         changed = true;
+        if let Some(hook) = shared.config.delivery_hook.as_ref() {
+            (hook.0)().await;
+        }
         let _ = answers.try_send(PermissionAnswer {
             key: item.key,
             reply,
@@ -1616,6 +1700,120 @@ async fn deliver_decisions(
         shared.notify(&dispatch.run_id, &dispatch.story_id);
     }
     next_expiry
+}
+
+/// Intentos de registrar un uso ante `conflict` (otro evento ocupó la secuencia): se relee el
+/// intento y se vuelve a calcular; nunca se reintenta a ciegas.
+const USAGE_RECORD_ATTEMPTS: usize = 4;
+/// Espacio mínimo entre dos registros de uso de un intento (HU-038).
+const USAGE_RECORD_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Registra en el intento el uso que va informando el agente (HU-038) hasta que acaba la
+/// sesión, y lo último que quede después (los tokens del fin del turno). La UI se entera con
+/// `run-change`, que hace releer el intento y el edificio.
+async fn usage_recorder(
+    shared: &Shared,
+    dispatch: &Dispatch,
+    mut reports: tokio::sync::watch::Receiver<ReportedUsage>,
+    sink: &OutputSink,
+    mut session_done: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut failure_noted = false;
+    // Hay totales nuevos sin registrar.
+    let mut pending = false;
+    // Primera escritura permitida: como mucho una cada `USAGE_RECORD_INTERVAL` (cada una es un
+    // `BEGIN IMMEDIATE`, un evento y un aviso `run-change`). El tope lo aplica el cliente al
+    // instante; aquí solo se espacia el registro.
+    let mut next_write = tokio::time::Instant::now();
+    'session: loop {
+        if !pending {
+            tokio::select! {
+                biased;
+                changed = reports.changed() => {
+                    if changed.is_err() {
+                        break 'session;
+                    }
+                    pending = true;
+                }
+                _ = &mut session_done => break 'session,
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = &mut session_done => break 'session,
+            () = tokio::time::sleep_until(next_write) => {}
+        }
+        // Lo último publicado (agrupa todo lo que llegó mientras se esperaba).
+        let latest = *reports.borrow_and_update();
+        pending = false;
+        record_usage(shared, dispatch, latest, sink, &mut failure_noted).await;
+        next_write = tokio::time::Instant::now() + USAGE_RECORD_INTERVAL;
+    }
+    // Escritura final antes de `finish_run`, sin espera: lo que quedara (p. ej. los tokens del
+    // fin del turno).
+    if pending || reports.has_changed().unwrap_or(false) {
+        let latest = *reports.borrow_and_update();
+        record_usage(shared, dispatch, latest, sink, &mut failure_noted).await;
+    }
+}
+
+/// Registra los totales informados con `record_run_event` (siguiente secuencia del intento
+/// releído). Solo envía lo que aumenta respecto a lo guardado (un total menor —p. ej. ceros en
+/// un resultado de error— se omite en vez de provocar `validation`). Un fallo nunca detiene el
+/// intento: se anota una vez en `sys`, sin detalles.
+async fn record_usage(
+    shared: &Shared,
+    dispatch: &Dispatch,
+    reported: ReportedUsage,
+    sink: &OutputSink,
+    failure_noted: &mut bool,
+) {
+    let reported = RunUsage {
+        input_tokens: reported.input_tokens,
+        output_tokens: reported.output_tokens,
+        cost_usd_micros: reported.cost_usd_micros,
+        cached_input_tokens: reported.cached_input_tokens,
+    };
+    let mut last_error = None;
+    for _ in 0..USAGE_RECORD_ATTEMPTS {
+        let run = match runs::supervised_run(&shared.store, &shared.token, &dispatch.run_id).await {
+            Ok(run) => run,
+            Err(error) => {
+                last_error = Some(error);
+                break;
+            }
+        };
+        let usage = run.usage.increase_over(&reported);
+        if usage.is_empty() {
+            return;
+        }
+        let input = RecordRunEventInput {
+            project_id: dispatch.project_id.clone(),
+            run_id: dispatch.run_id.clone(),
+            sequence: run.last_sequence + 1,
+            event: RunEvent::UsageReported(usage),
+        };
+        match runs::record_run_event(&shared.store, &shared.token, &input).await {
+            Ok(recorded) => {
+                shared.notify(&recorded.run.id, &recorded.run.story_id);
+                return;
+            }
+            // Otro evento ocupó la secuencia: se relee y se recalcula.
+            Err(error @ CoreError::Conflict { .. }) => last_error = Some(error),
+            Err(error) => {
+                last_error = Some(error);
+                break;
+            }
+        }
+    }
+    if let Some(error) = last_error {
+        log_core("registrar el uso del agente", &error);
+    }
+    if !*failure_noted {
+        *failure_noted = true;
+        sink.system("No se pudo registrar en el intento el uso o el coste que informó el agente.")
+            .await;
+    }
 }
 
 /// Notificación del sistema si está activada en la configuración (solo el número de historia).

@@ -23,6 +23,11 @@ endedAt: string | null,
  */
 endReason: string | null, usage: RunUsage, 
 /**
+ * Tope de gasto del intento en millonésimas de dólar (HU-038), fijado al crearlo; `null`
+ * = sin tope. Se compara con el coste estimado que informa el agente.
+ */
+costLimitUsdMicros: number | null, 
+/**
  * Secuencia del último evento aplicado.
  */
 lastSequence: number, 

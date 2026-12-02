@@ -19,9 +19,9 @@ use kanbania_core::features::runs::{
     CancelRunInput, CreateRunInput, DecideApprovalInput, DispatchOutcome, InterruptCause,
     MAX_PENDING_APPROVALS, RunApproval, RunEvent, RunExecutor, RunOutcome, RunState, RunSummary,
     StartRunInput, SupervisorToken, TestScenario, begin_dispatch, cancel_approval, cancel_run,
-    create_run, decide_approval, finish_run, get_run, interrupt_unverifiable_runs,
-    list_waiting_approvals, mark_running, record_worktree, request_approval, resolve_approval,
-    start_run, withdraw_approval,
+    close_run_approvals, create_run, decide_approval, finish_run, get_run,
+    interrupt_unverifiable_runs, list_waiting_approvals, mark_running, record_worktree,
+    request_approval, resolve_approval, start_run, withdraw_approval,
 };
 use kanbania_core::features::stories::{CreateStoryInput, Priority, create_story};
 use kanbania_core::features::team::{
@@ -166,6 +166,7 @@ impl Fixture {
                 agent_id: None,
                 note: None,
                 subagent_ids: Vec::new(),
+                cost_limit_usd_micros: None,
             },
         )
         .await
@@ -678,4 +679,43 @@ async fn a_request_the_session_answered_cancelled_is_closed() {
         ErrorCode::ApprovalClosed
     );
     assert_eq!(f.resolve(&approval).await, ApprovalResolution::Closed);
+}
+
+/// HU-038 (revisión C1): el supervisor detiene el turno por su cuenta (tope de gasto, tiempo
+/// máximo). Cierra las pendientes y las decididas sin entregar; ninguna decisión posterior se
+/// aplica ni consta como entregada; el intento sigue activo hasta `finish_run`.
+#[tokio::test]
+async fn stopping_the_turn_closes_pending_and_undelivered_requests() {
+    let f = Fixture::new().await;
+    let run = f.running("Tope").await;
+    let pending = f.request(&run, "Write a.txt").await;
+    let decided = f.request(&run, "Write b.txt").await;
+    f.decide(&decided, ApprovalDecision::AllowOnce)
+        .await
+        .unwrap();
+    assert_eq!(f.state(&run).await, RunState::WaitingApproval);
+
+    let after = close_run_approvals(&f.store, &f.token, &run.id)
+        .await
+        .unwrap();
+    assert_eq!(after.state, RunState::Running);
+    for approval in [&pending, &decided] {
+        let closed = f.approval(approval).await;
+        assert_eq!(closed.state, ApprovalState::Cancelled);
+        assert!(!closed.delivered);
+        assert_eq!(f.resolve(approval).await, ApprovalResolution::Closed);
+    }
+    assert_eq!(
+        code(f.decide(&pending, ApprovalDecision::AllowOnce).await),
+        ErrorCode::ApprovalClosed
+    );
+    assert!(f.approval(&decided).await.decided_at.is_some());
+    // Un intento ya terminado no cambia.
+    finish_run(&f.store, &f.token, &run.id, RunOutcome::CostLimitReached)
+        .await
+        .unwrap();
+    let ended = close_run_approvals(&f.store, &f.token, &run.id)
+        .await
+        .unwrap();
+    assert!(ended.state.is_terminal());
 }

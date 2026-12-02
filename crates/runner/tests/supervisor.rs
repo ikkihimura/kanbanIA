@@ -211,6 +211,7 @@ impl Env {
                 agent_id: None,
                 note: None,
                 subagent_ids: Vec::new(),
+                cost_limit_usd_micros: None,
             },
         )
         .await
@@ -324,6 +325,7 @@ impl Env {
                 node_path: None,
                 retention_days: None,
                 approval_notifications: false,
+                default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             },
         )
         .await

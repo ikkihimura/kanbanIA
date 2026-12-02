@@ -21,10 +21,10 @@ use kanbania_core::features::review::{
 };
 use kanbania_core::features::runs::{
     APPROVAL_TTL_MS, ApprovalAsk, ApprovalDecision, CancelRunInput, CreateRunInput,
-    DecideApprovalInput, DispatchOutcome, RunApproval, RunExecutor, RunOutcome, RunState,
-    RunSummary, StartRunInput, SupervisorToken, TestScenario, begin_dispatch, cancel_run,
-    create_run, decide_approval, finish_run, list_waiting_approvals, mark_running, record_worktree,
-    request_approval, start_run,
+    DecideApprovalInput, DispatchOutcome, RecordRunEventInput, RunApproval, RunEvent, RunExecutor,
+    RunOutcome, RunState, RunSummary, RunUsage, StartRunInput, SupervisorToken, TestScenario,
+    begin_dispatch, cancel_run, create_run, decide_approval, finish_run, list_waiting_approvals,
+    mark_running, record_run_event, record_worktree, request_approval, start_run,
 };
 use kanbania_core::features::stories::{
     ArchiveStoryInput, CreateStoryInput, CriterionDraft, Priority, StorySummary, UpdateStoryInput,
@@ -161,6 +161,16 @@ impl Building {
     }
 
     async fn queued_for(&self, project: &Project, story: &StorySummary) -> RunSummary {
+        self.queued_limited(project, story, None).await
+    }
+
+    /// Igual, con un tope de gasto (HU-038).
+    async fn queued_limited(
+        &self,
+        project: &Project,
+        story: &StorySummary,
+        cost_limit_usd_micros: Option<i64>,
+    ) -> RunSummary {
         // Cada intento nace en un instante distinto: el orden «más reciente primero» es exacto.
         self.clock.advance(Duration::from_secs(1));
         create_run(
@@ -173,6 +183,7 @@ impl Building {
                 agent_id: None,
                 note: None,
                 subagent_ids: Vec::new(),
+                cost_limit_usd_micros,
             },
         )
         .await
@@ -886,4 +897,44 @@ async fn thirty_projects_are_read_at_once_with_their_own_data() {
         assert_eq!(floor.waiting_approvals, i64::from(n % 6 == 0));
         assert_eq!(floor.pending_deliveries, i64::from(n % 5 == 0));
     }
+}
+
+/// HU-038: el intento en marcha muestra su uso y su tope en la misma lectura; lo no informado
+/// sigue siendo `null`.
+#[tokio::test]
+async fn a_running_run_shows_its_reported_usage_and_its_cost_limit() {
+    let b = Building::new().await;
+    let project = b.project("Recetario").await;
+    let quiet = b.running(&project, "Sin uso").await;
+    let story = b.story(&project, "Con uso", &b.agent).await;
+    let run = b.queued_limited(&project, &story, Some(2_000_000)).await;
+    b.prepare(&run).await;
+    record_worktree(&b.store, &b.token, &run.id).await.unwrap();
+    let run = mark_running(&b.store, &b.token, &run.id).await.unwrap();
+    let usage = RunUsage {
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd_micros: Some(750_000),
+        cached_input_tokens: None,
+    };
+    record_run_event(
+        &b.store,
+        &b.token,
+        &RecordRunEventInput {
+            project_id: project.id.clone(),
+            run_id: run.id.clone(),
+            sequence: run.last_sequence + 1,
+            event: RunEvent::UsageReported(usage.clone()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let floor = b.floor(&project).await;
+    let shown = floor.runs.iter().find(|r| r.run_id == run.id).unwrap();
+    assert_eq!(shown.usage, usage);
+    assert_eq!(shown.cost_limit_usd_micros, Some(2_000_000));
+    let other = floor.runs.iter().find(|r| r.run_id == quiet.id).unwrap();
+    assert_eq!(other.usage, RunUsage::default());
+    assert_eq!(other.cost_limit_usd_micros, None);
 }

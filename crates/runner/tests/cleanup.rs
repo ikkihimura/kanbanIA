@@ -204,6 +204,7 @@ impl Env {
                 agent_id: None,
                 note: None,
                 subagent_ids: Vec::new(),
+                cost_limit_usd_micros: None,
             },
         )
         .await

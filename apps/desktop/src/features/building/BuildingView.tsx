@@ -5,6 +5,7 @@ import type { FloorRun } from "../../contracts/generated/FloorRun";
 import { listAgents } from "../../shared/ipc/commands";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { formatDateTime } from "../../shared/ui/format";
+import { describeCost } from "../runs/runFormat";
 import { GenericFigure } from "../team/GenericFigure";
 import { PixelAvatar } from "../team/PixelAvatar";
 import {
@@ -40,7 +41,8 @@ function describeRun(run: FloorRun, people: RunPeople): string {
   return (
     `#${String(run.storyNumber)} ${run.storyTitle} · Intento #${String(run.runNumber)} · ` +
     `${runStatus(run)} · coordinador ${people.coordinator.name}` +
-    (subagents === null ? "" : ` · subagentes trabajando: ${subagents}`)
+    (subagents === null ? "" : ` · subagentes trabajando: ${subagents}`) +
+    ` · coste estimado: ${describeCost(run.usage.costUsdMicros, run.costLimitUsdMicros)}`
   );
 }
 
@@ -388,6 +390,11 @@ function Room({
         </span>
       )}
       <span className={runBadgeClass(run)}>{runStatus(run)}</span>
+      {/* Lo que informa el agente; sin informar es «no disponible», nunca cero. */}
+      <span className="room__cost">
+        Coste estimado:{" "}
+        {describeCost(run.usage.costUsdMicros, run.costLimitUsdMicros)}
+      </span>
     </button>
   );
 }

@@ -37,7 +37,7 @@ pub struct PermissionBridge {
 }
 
 /// Lo que el cliente avisa a quien decide.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PermissionEvent {
     Asked(PermissionAsk),
     /// El agente retiró la petición: ya no espera respuesta.
@@ -48,6 +48,15 @@ pub enum PermissionEvent {
     /// sin quien decida): ninguna decisión posterior se aplica.
     Closed {
         key: u64,
+    },
+    /// La app va a cancelar el turno por su cuenta (tiempo máximo, tope de gasto o cierre;
+    /// también tras una cancelación pedida por una persona). Se envía **antes** de
+    /// `session/cancel` y el cliente espera `ack` (con límite). Quien decide debe, en este
+    /// orden: terminar la entrega de decisiones en curso (sus respuestas quedan en `answers`
+    /// antes de confirmar), dejar de entregar, cerrar todas las peticiones del intento (también
+    /// las decididas sin entregar) y confirmar con `true` (o `false` si no pudo cerrarlas).
+    TurnStopping {
+        ack: tokio::sync::oneshot::Sender<bool>,
     },
 }
 
