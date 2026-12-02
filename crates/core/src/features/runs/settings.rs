@@ -77,7 +77,7 @@ impl RunSettings {
     /// Ruta configurada del adaptador de ese agente (Codex con modelo local usa la de Codex).
     pub fn adapter_path(&self, agent: AcpAgent) -> Option<&str> {
         match agent {
-            AcpAgent::ClaudeCode => self.claude_acp_path.as_deref(),
+            AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey => self.claude_acp_path.as_deref(),
             AcpAgent::Codex | AcpAgent::CodexLocal => self.codex_acp_path.as_deref(),
         }
     }

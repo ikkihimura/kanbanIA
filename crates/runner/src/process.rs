@@ -11,7 +11,9 @@
 //!   con una redacción mínima de correos y prefijos de secretos (`redact`).
 //!   El tiempo máximo y la cancelación los aplica quien habla el protocolo (con
 //!   [`RunningProcess::deadline`]), que termina con [`RunningProcess::close`]. El entorno
-//!   añade las variables de adaptador; nunca `KANBANIA_*`, `ANTHROPIC_*` ni `CLAUDE_*`.
+//!   añade las variables de adaptador; nunca `KANBANIA_*`, `ANTHROPIC_*` ni `CLAUDE_*`, salvo
+//!   la única variable secreta explícita de [`SecretEnv`] (HU-039: `ANTHROPIC_API_KEY` para
+//!   Claude Code con clave de API).
 //!
 //! Uso en dos fases, para que quien supervisa pueda registrar «en ejecución» justo después de
 //! lanzar.
@@ -61,6 +63,48 @@ pub struct ProcessSpec {
     /// Object). Con guardián, un programa que no existe ya no falla al lanzar: el guardián
     /// termina con [`crate::guard::EXIT_NOT_FOUND`]; quien llama debe comprobarlo antes.
     pub guard: Option<GuardLauncher>,
+    /// Variable secreta del proceso (HU-039), aparte de `extra_env` para que nunca se registre
+    /// ni pase por la lista de prohibidas: solo nombres de [`SECRET_ENV_NAMES`] y solo en modo
+    /// protocolo.
+    pub secret_env: Option<SecretEnv>,
+}
+
+/// Nombres admitidos en [`SecretEnv`].
+pub const SECRET_ENV_NAMES: &[&str] = &["ANTHROPIC_API_KEY"];
+
+/// HU-039: la única variable `CLAUDE_*` que puede llegar a un adaptador, y solo junto a la clave
+/// de API ([`SecretEnv::anthropic_api_key`]): Claude Code 0.3.323 quita entonces las
+/// credenciales conocidas (`ANTHROPIC_API_KEY`, `AWS_SECRET_ACCESS_KEY`…) del entorno de los
+/// comandos que ejecuta y fuerza el modo `default` (el mismo que fija la app). Excepción
+/// explícita y aislada a la prohibición de `CLAUDE_*`.
+pub const CLAUDE_SUBPROCESS_ENV_SCRUB: (&str, &str) = ("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+
+/// Una variable de entorno secreta para el proceso del agente (HU-039). `Debug` nunca muestra
+/// el valor; se borra de la memoria al soltarse.
+#[derive(Clone)]
+pub struct SecretEnv {
+    name: &'static str,
+    value: zeroize::Zeroizing<String>,
+}
+
+impl SecretEnv {
+    /// `ANTHROPIC_API_KEY` con la clave de API de Anthropic.
+    pub fn anthropic_api_key(value: &str) -> Self {
+        Self {
+            name: "ANTHROPIC_API_KEY",
+            value: zeroize::Zeroizing::new(value.to_owned()),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+impl std::fmt::Debug for SecretEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretEnv({}=…)", self.name)
+    }
 }
 
 /// Cómo terminó.
@@ -467,8 +511,11 @@ fn launch(spec: &ProcessSpec, mode: Mode) -> Result<ProcessTree, SpawnError> {
     if mode == Mode::Protocol {
         command.envs(adapter_extra_env());
     }
+    command.envs(spec.extra_env.iter().map(|(k, v)| (k, v)));
+    if let Some(secret) = &spec.secret_env {
+        command.env(secret.name, secret.value.as_str());
+    }
     command
-        .envs(spec.extra_env.iter().map(|(k, v)| (k, v)))
         .stdin(match mode {
             Mode::Logged => Stdio::null(),
             Mode::Protocol => Stdio::piped(),
@@ -557,11 +604,22 @@ fn validate(spec: &ProcessSpec, mode: Mode) -> Result<(), String> {
     {
         return Err(format!("variable de entorno no permitida: {name:?}"));
     }
+    if let Some(secret) = &spec.secret_env
+        && (mode != Mode::Protocol || !SECRET_ENV_NAMES.contains(&secret.name))
+    {
+        return Err("variable secreta no permitida".into());
+    }
+    let with_api_key = spec
+        .secret_env
+        .as_ref()
+        .is_some_and(|secret| secret.name == "ANTHROPIC_API_KEY");
+    let is_scrub = |name: &OsString, value: &OsString| {
+        name == CLAUDE_SUBPROCESS_ENV_SCRUB.0 && value == CLAUDE_SUBPROCESS_ENV_SCRUB.1
+    };
     if mode == Mode::Protocol
-        && let Some((name, _)) = spec
-            .extra_env
-            .iter()
-            .find(|(name, _)| is_adapter_forbidden(name))
+        && let Some((name, _)) = spec.extra_env.iter().find(|(name, value)| {
+            is_adapter_forbidden(name) && !(with_api_key && is_scrub(name, value))
+        })
     {
         return Err(format!("variable de entorno no permitida: {name:?}"));
     }

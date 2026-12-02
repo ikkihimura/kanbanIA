@@ -2942,3 +2942,337 @@ async fn local_model_failures_explain_what_is_missing() {
         Some("El servicio del modelo local no responde. Arráncalo y vuelve a intentarlo.")
     );
 }
+
+// --- HU-039: Claude Code con clave de API ---------------------------------------------------
+
+const FAKE_API_KEY: &str = "sk-ant-api03-CLAVEFICTICIA0123456789abcdefXYZ_-ficticia";
+
+/// Intento con tope de gasto (HU-038) para la historia indicada.
+async fn run_with_limit(b: &Board, title: &str, limit: Option<i64>) -> RunSummary {
+    let s = b.assigned(title).await;
+    create_run(
+        &b.store,
+        &Actor::Human,
+        &CreateRunInput {
+            request_id: rid(),
+            project_id: b.project.id.clone(),
+            story_id: s.id.clone(),
+            agent_id: None,
+            note: None,
+            subagent_ids: Vec::new(),
+            cost_limit_usd_micros: limit,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// HU-039 (CA-2): guardar, sustituir, consultar y borrar la clave exige persona; la clave se
+/// valida sin repetirse en el error, nunca se devuelve y no llega a la base. Un llavero que
+/// falla da `secret_store_unavailable` sin detalle.
+#[tokio::test]
+async fn the_api_key_is_managed_only_by_a_person_and_never_returned() {
+    use kanbania_core::features::api_keys::{
+        SetAnthropicApiKeyInput, anthropic_account, delete_anthropic_api_key, get_api_key_status,
+        set_anthropic_api_key,
+    };
+    use kanbania_core::platform::secrets::{MemorySecretStore, SecretStore, SecretValue};
+    let b = Board::new().await;
+    let data_dir = b._data.path();
+    let memory = Arc::new(MemorySecretStore::new());
+    let secrets: Arc<dyn SecretStore> = memory.clone();
+    let input = |key: &str| SetAnthropicApiKeyInput {
+        key: SecretValue::new(key.into()),
+    };
+    let agent = Actor::Agent {
+        agent_id: b.agent.id.clone(),
+    };
+    for result in [
+        set_anthropic_api_key(&secrets, &agent, data_dir, &input(FAKE_API_KEY)).await,
+        delete_anthropic_api_key(&secrets, &agent, data_dir).await,
+        get_api_key_status(&secrets, &agent, data_dir).await,
+    ] {
+        assert_eq!(error(result).0, ErrorCode::Forbidden);
+    }
+    let status = get_api_key_status(&secrets, &Actor::Human, data_dir)
+        .await
+        .unwrap();
+    assert!(!status.configured);
+    let (code, field, message) = error(
+        set_anthropic_api_key(
+            &secrets,
+            &Actor::Human,
+            data_dir,
+            &input("sk-proj-0123456789abcdefghij"),
+        )
+        .await,
+    );
+    assert_eq!((code, field.as_str()), (ErrorCode::Validation, "key"));
+    assert!(!message.contains("0123456789abcdefghij"));
+    let saved = set_anthropic_api_key(
+        &secrets,
+        &Actor::Human,
+        data_dir,
+        &input(&format!("  {FAKE_API_KEY} \n")),
+    )
+    .await
+    .unwrap();
+    assert!(saved.configured);
+    // Recortada y en la cuenta de este perfil; el estado solo dice «configurada».
+    let account = anthropic_account(data_dir);
+    assert_eq!(
+        memory.get(&account).unwrap().unwrap().expose(),
+        FAKE_API_KEY
+    );
+    let json = serde_json::to_string(&saved).unwrap();
+    assert_eq!(json, r#"{"configured":true}"#);
+    // Sustituir.
+    let other = FAKE_API_KEY.replace("ficticia", "segunda1");
+    set_anthropic_api_key(&secrets, &Actor::Human, data_dir, &input(&other))
+        .await
+        .unwrap();
+    assert_eq!(memory.get(&account).unwrap().unwrap().expose(), other);
+    assert!(format!("{:?}", input(&other)).find("segunda1").is_none());
+    // Nada en la base (ni en su `-wal`).
+    for file in ["kanbania.sqlite3", "kanbania.sqlite3-wal"] {
+        let bytes = std::fs::read(data_dir.join(file)).unwrap_or_default();
+        assert!(
+            !bytes.windows(other.len()).any(|w| w == other.as_bytes()),
+            "{file}"
+        );
+    }
+    // Borrar (dos veces: no es un error).
+    for _ in 0..2 {
+        let deleted = delete_anthropic_api_key(&secrets, &Actor::Human, data_dir)
+            .await
+            .unwrap();
+        assert!(!deleted.configured);
+    }
+    assert!(
+        !get_api_key_status(&secrets, &Actor::Human, data_dir)
+            .await
+            .unwrap()
+            .configured
+    );
+    // Llavero que falla: mensaje seguro.
+    let failing: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::failing());
+    let failed = set_anthropic_api_key(&failing, &Actor::Human, data_dir, &input(FAKE_API_KEY))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.code(), ErrorCode::SecretStoreUnavailable);
+    let payload = failed.to_payload(None);
+    assert!(payload.recoverable);
+    assert!(!payload.message.contains("sk-ant"));
+}
+
+/// HU-039 (CA-3): «Claude Code con clave de API» usa el adaptador de Claude Code, exige un tope
+/// de gasto al iniciar y al despachar, recibe los subagentes del Equipo como Claude Code y sus
+/// motivos de fallo son del núcleo.
+#[tokio::test]
+async fn the_api_key_agent_needs_a_cost_limit_and_uses_the_claude_adapter() {
+    let b = Board::new().await;
+    let claude = b.adapter("claude-agent-acp");
+    b.set_adapter(Some(claude.to_str().unwrap())).await.unwrap();
+    assert_eq!(
+        AcpAgent::ClaudeCodeApiKey.label(),
+        "Claude Code con clave de API"
+    );
+    assert_eq!(AcpAgent::ClaudeCodeApiKey.settings_field(), "claudeAcpPath");
+    assert_eq!(
+        RunExecutor::ClaudeApiKey.acp_agent(),
+        Some(AcpAgent::ClaudeCodeApiKey)
+    );
+
+    // Sin tope → `validation` en `executor`.
+    let unlimited = run_with_limit(&b, "Sin tope", None).await;
+    let (code, field, message) = error(
+        start_run(
+            &b.store,
+            &Actor::Human,
+            &b.start_input(&unlimited, RunExecutor::ClaudeApiKey),
+        )
+        .await,
+    );
+    assert_eq!((code, field.as_str()), (ErrorCode::Validation, "executor"));
+    assert!(message.contains("tope de gasto"), "{message}");
+
+    // Con tope: se guarda `claude_api_key` y se despacha con el adaptador de Claude Code.
+    let run = run_with_limit(&b, "Con tope", Some(1_000_000)).await;
+    b.start(&run, RunExecutor::ClaudeApiKey).await;
+    let stored: String =
+        sqlx::query_scalar("SELECT executor FROM run_start_requests WHERE run_id = ?")
+            .bind(&run.id)
+            .fetch_one(b.store.reader())
+            .await
+            .unwrap();
+    assert_eq!(stored, "claude_api_key");
+    let DispatchOutcome::Ready(dispatch) = b.dispatch(&run).await else {
+        panic!("debía despacharse");
+    };
+    assert_eq!(dispatch.cost_limit_usd_micros, Some(1_000_000));
+    let DispatchExecutor::Acp {
+        agent,
+        adapter_path,
+        local_model: None,
+        ..
+    } = &dispatch.executor
+    else {
+        panic!("debía ser ACP");
+    };
+    assert_eq!(
+        (*agent, adapter_path),
+        (AcpAgent::ClaudeCodeApiKey, &claude)
+    );
+    // El despacho no lleva la clave ni nada del llavero (no se serializa ni se guarda).
+    assert!(!format!("{dispatch:?}").contains("sk-ant"));
+
+    // Al despachar se vuelve a comprobar el tope (aquí, quitado por debajo del núcleo).
+    let late = run_with_limit(&b, "Tope quitado", Some(1_000_000)).await;
+    b.start(&late, RunExecutor::ClaudeApiKey).await;
+    sqlx::query("UPDATE runs SET cost_limit_usd_micros = NULL WHERE id = ?")
+        .bind(&late.id)
+        .execute(b.store.reader())
+        .await
+        .unwrap();
+    let DispatchOutcome::Rejected(failed) = b.dispatch(&late).await else {
+        panic!("debía rechazarse");
+    };
+    assert_eq!(failed.state, RunState::Failed);
+    assert_eq!(
+        failed.end_reason.as_deref(),
+        Some(
+            "Claude Code con clave de API necesita un tope de gasto: prepara un intento nuevo \
+             con tope."
+        )
+    );
+
+    for (failure, reason) in [
+        (
+            RunFailure::ApiKeyMissing,
+            "No hay una clave de API de Anthropic guardada: añádela en Sistema → Ejecuciones y \
+             vuelve a intentarlo.",
+        ),
+        (
+            RunFailure::ApiKeyUnavailable,
+            "No se pudo leer la clave de API del llavero del sistema (bloqueado o acceso \
+             denegado). Vuelve a intentarlo.",
+        ),
+        (
+            RunFailure::AgentAuthRequired(AcpAgent::ClaudeCodeApiKey),
+            "Claude Code no aceptó la clave de API (o habría usado una suscripción, que este \
+             agente nunca usa): revisa la clave en Sistema → Ejecuciones.",
+        ),
+    ] {
+        let run = b.preparing(&format!("{failure:?}")).await;
+        let done = finish_run(&b.store, &b.token, &run.id, RunOutcome::Failed(failure))
+            .await
+            .unwrap();
+        assert_eq!(done.end_reason.as_deref(), Some(reason));
+    }
+}
+
+/// HU-039: los subagentes del Equipo se envían también a Claude Code con clave.
+#[tokio::test]
+async fn the_api_key_agent_receives_team_subagents() {
+    let b = Board::new().await;
+    let claude = b.adapter("claude-agent-acp");
+    b.set_adapter(Some(claude.to_str().unwrap())).await.unwrap();
+    let helper = team_agent(
+        &b.store,
+        "Revisora",
+        "Revisa",
+        "pruebas",
+        "Revisa el código.",
+    )
+    .await;
+    let s = b.assigned("Con subagentes").await;
+    let run = create_run(
+        &b.store,
+        &Actor::Human,
+        &CreateRunInput {
+            request_id: rid(),
+            project_id: b.project.id.clone(),
+            story_id: s.id.clone(),
+            agent_id: None,
+            note: None,
+            subagent_ids: vec![helper.id.clone()],
+            cost_limit_usd_micros: Some(1_000_000),
+        },
+    )
+    .await
+    .unwrap();
+    b.start(&run, RunExecutor::ClaudeApiKey).await;
+    let DispatchOutcome::Ready(dispatch) = b.dispatch(&run).await else {
+        panic!("debía despacharse");
+    };
+    let DispatchExecutor::Acp { subagents, .. } = dispatch.executor else {
+        panic!("debía ser ACP");
+    };
+    assert_eq!(subagents.len(), 1);
+}
+
+/// Llavero que tarda en guardar (simula un diálogo del sistema sin responder).
+struct SlowStore;
+
+impl kanbania_core::platform::secrets::SecretStore for SlowStore {
+    fn get(
+        &self,
+        _account: &str,
+    ) -> Result<
+        Option<kanbania_core::platform::secrets::SecretValue>,
+        kanbania_core::platform::secrets::SecretStoreError,
+    > {
+        Ok(None)
+    }
+
+    fn set(
+        &self,
+        _account: &str,
+        _value: &kanbania_core::platform::secrets::SecretValue,
+    ) -> Result<(), kanbania_core::platform::secrets::SecretStoreError> {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        Ok(())
+    }
+
+    fn delete(
+        &self,
+        _account: &str,
+    ) -> Result<(), kanbania_core::platform::secrets::SecretStoreError> {
+        Ok(())
+    }
+}
+
+/// HU-039 (B6): si guardar no termina a tiempo, el error dice que no se sabe si se guardó
+/// (`secret_store_timeout`, distinto de «no disponible»), para que la UI relea el estado.
+#[tokio::test]
+async fn a_slow_keychain_reports_an_unknown_outcome() {
+    use kanbania_core::features::api_keys::{
+        SetAnthropicApiKeyInput, set_anthropic_api_key_within,
+    };
+    use kanbania_core::platform::secrets::{SecretStore, SecretValue};
+    let dir = tempfile::tempdir().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(SlowStore);
+    let error = set_anthropic_api_key_within(
+        &secrets,
+        &Actor::Human,
+        dir.path(),
+        &SetAnthropicApiKeyInput {
+            key: SecretValue::new(FAKE_API_KEY.into()),
+        },
+        std::time::Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::SecretStoreTimeout);
+    let payload = error.to_payload(None);
+    assert!(payload.recoverable);
+    assert!(
+        payload.message.contains("no se sabe si se aplicó"),
+        "{}",
+        payload.message
+    );
+    assert_eq!(
+        serde_json::to_value(&payload).unwrap()["code"],
+        "secret_store_timeout"
+    );
+}

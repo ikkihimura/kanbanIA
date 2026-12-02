@@ -6,4 +6,4 @@
  * runner (modo que pide permiso, aislamiento, entorno). La identidad del agente del equipo
  * (nombre, avatar) no depende de él.
  */
-export type AcpAgent = "claudeCode" | "codex" | "codexLocal";
+export type AcpAgent = "claudeCode" | "codex" | "codexLocal" | "claudeCodeApiKey";

@@ -16,6 +16,7 @@ import {
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { useMutation } from "../../shared/ipc/useMutation";
 import { FieldError } from "../../shared/ui/FieldError";
+import { ApiKeyPanel } from "./ApiKeyPanel";
 import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 import {
   COST_LIMIT_ERROR,
@@ -138,8 +139,8 @@ export function RunSettingsPanel() {
         Ejecuciones
       </h2>
       <p className="field__hint">
-        Límites de las ejecuciones y adaptadores de Claude Code y Codex para
-        todo el perfil de datos.
+        Límites de las ejecuciones, adaptadores de Claude Code y Codex y clave
+        de API de Anthropic para todo el perfil de datos.
       </p>
       {state.status === "loading" && (
         <p className="panel__muted" role="status">
@@ -163,6 +164,8 @@ export function RunSettingsPanel() {
         </div>
       )}
       {state.status === "ready" && <SettingsForm initial={state.data} />}
+      {/* Formulario propio (no anidado): la clave no se guarda con el resto ni en su estado. */}
+      <ApiKeyPanel />
     </section>
   );
 }

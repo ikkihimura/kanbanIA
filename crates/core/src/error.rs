@@ -127,6 +127,16 @@ pub enum CoreError {
 
     #[error("error de serialización")]
     Serialization(#[from] serde_json::Error),
+
+    /// El llavero del sistema no está disponible o rechazó la operación (HU-039). Sin detalle:
+    /// los errores del llavero pueden contener el propio secreto.
+    #[error("llavero del sistema no disponible")]
+    SecretStoreUnavailable,
+
+    /// Guardar o borrar en el llavero no terminó a tiempo (HU-039): no se sabe si se aplicó. La
+    /// UI debe volver a leer el estado.
+    #[error("el llavero no respondió a tiempo")]
+    SecretStoreTimeout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
@@ -154,6 +164,8 @@ pub enum ErrorCode {
     StorageNewerSchema,
     StorageMigrationFailed,
     StorageUnavailable,
+    SecretStoreUnavailable,
+    SecretStoreTimeout,
     Internal,
 }
 
@@ -204,6 +216,8 @@ impl CoreError {
             Self::MigrationFailed(_) => ErrorCode::StorageMigrationFailed,
             Self::StorageIo(_) | Self::Database(_) => ErrorCode::StorageUnavailable,
             Self::Serialization(_) => ErrorCode::Internal,
+            Self::SecretStoreUnavailable => ErrorCode::SecretStoreUnavailable,
+            Self::SecretStoreTimeout => ErrorCode::SecretStoreTimeout,
         }
     }
 
@@ -262,6 +276,18 @@ impl CoreError {
                 ("No se pudo acceder al almacenamiento local.".into(), true)
             }
             Self::Serialization(_) => ("Error interno inesperado.".into(), false),
+            Self::SecretStoreUnavailable => (
+                "No se pudo usar el llavero del sistema (no está disponible, está bloqueado o \
+                 se denegó el acceso). Vuelve a intentarlo."
+                    .into(),
+                true,
+            ),
+            Self::SecretStoreTimeout => (
+                "El llavero del sistema no respondió a tiempo: no se sabe si se aplicó el cambio. \
+                 Comprueba el estado de la clave antes de repetirlo."
+                    .into(),
+                true,
+            ),
         };
 
         ErrorPayload {

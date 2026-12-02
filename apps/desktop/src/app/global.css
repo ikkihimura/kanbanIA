@@ -1419,6 +1419,18 @@ fieldset.run-start__scenarios legend {
   border: 1px solid var(--color-border);
 }
 
+/* Cuatro agentes (HU-039): cada columna conserva un ancho legible y, en una ventana estrecha,
+   la tabla se desplaza en horizontal en vez de apretar el texto. */
+.agent-compare td,
+.agent-compare thead th {
+  min-width: 10rem;
+  overflow-wrap: break-word;
+}
+
+.agent-compare tbody th {
+  min-width: 8rem;
+}
+
 .agent-compare thead th,
 .agent-compare tbody th {
   color: var(--color-muted);

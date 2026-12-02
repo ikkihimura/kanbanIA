@@ -21,6 +21,7 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   getStoryRelations: vi.fn(),
   listAgents: vi.fn(),
   getRunSettings: vi.fn(),
+  getApiKeyStatus: vi.fn(),
 }));
 
 const mocked = vi.mocked(commands);
@@ -241,6 +242,7 @@ beforeEach(() => {
   mocked.getRun.mockResolvedValue(detail());
   // Tope de gasto por defecto (HU-038): ninguno, salvo que la prueba diga otra cosa.
   mocked.getRunSettings.mockResolvedValue(runSettings(null));
+  mocked.getApiKeyStatus.mockResolvedValue({ configured: false });
 });
 
 describe("RunsPanel", () => {

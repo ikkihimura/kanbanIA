@@ -83,16 +83,24 @@ pub enum AcpAgent {
     /// Codex (mismo adaptador y mismo perfil que [`AcpAgent::Codex`]) contra el modelo local de
     /// `run_settings` (HU-037), con su propia carpeta (`codex-local-home`) y sin cuenta.
     CodexLocal,
+    /// Claude Code (mismo adaptador, perfil y sandbox que [`AcpAgent::ClaudeCode`]) pagado con
+    /// la clave de API de Anthropic del llavero (HU-039). Exige tope de gasto en el intento.
+    ClaudeCodeApiKey,
 }
 
 impl AcpAgent {
-    pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::CodexLocal];
+    pub const ALL: [Self; 4] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::CodexLocal,
+        Self::ClaudeCodeApiKey,
+    ];
 
     /// Campo de la ruta de su adaptador en `UpdateRunSettingsInput` (errores de validación).
-    /// Codex con modelo local usa el adaptador de Codex.
+    /// Codex con modelo local usa el adaptador de Codex; Claude Code con clave, el de Claude.
     pub fn settings_field(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "claudeAcpPath",
+            Self::ClaudeCode | Self::ClaudeCodeApiKey => "claudeAcpPath",
             Self::Codex | Self::CodexLocal => "codexAcpPath",
         }
     }
@@ -103,7 +111,13 @@ impl AcpAgent {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::CodexLocal => "Codex con modelo local",
+            Self::ClaudeCodeApiKey => "Claude Code con clave de API",
         }
+    }
+
+    /// Agente de Claude Code (con suscripción o con clave): mismo adaptador, perfil y sandbox.
+    pub fn is_claude(self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::ClaudeCodeApiKey)
     }
 
     /// Agente de Codex (con cuenta o con modelo local): mismo adaptador y mismo perfil.
@@ -150,7 +164,7 @@ pub fn codex_home_status(data_dir: &std::path::Path) -> CodexHomeStatus {
 
 /// Ejecutor elegido al pedir el inicio (HU-019, HU-021, HU-037). JSON con etiqueta `kind`:
 /// `{ "kind": "testProcess", "scenario": "success" }`, `{ "kind": "claudeAcp" }`,
-/// `{ "kind": "codexAcp" }` o `{ "kind": "codexLocal" }`.
+/// `{ "kind": "codexAcp" }`, `{ "kind": "codexLocal" }` o `{ "kind": "claudeApiKey" }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export)]
@@ -163,6 +177,8 @@ pub enum RunExecutor {
     CodexAcp,
     /// Codex vía ACP (mismo adaptador) contra el modelo local configurado (HU-037).
     CodexLocal,
+    /// Claude Code vía ACP (mismo adaptador) con la clave de API de Anthropic (HU-039).
+    ClaudeApiKey,
 }
 
 impl RunExecutor {
@@ -173,6 +189,7 @@ impl RunExecutor {
             Self::ClaudeAcp => "claude_acp",
             Self::CodexAcp => "codex_acp",
             Self::CodexLocal => "codex_local",
+            Self::ClaudeApiKey => "claude_api_key",
         }
     }
 
@@ -183,6 +200,7 @@ impl RunExecutor {
             Self::ClaudeAcp => Some(AcpAgent::ClaudeCode),
             Self::CodexAcp => Some(AcpAgent::Codex),
             Self::CodexLocal => Some(AcpAgent::CodexLocal),
+            Self::ClaudeApiKey => Some(AcpAgent::ClaudeCodeApiKey),
         }
     }
 
@@ -190,7 +208,7 @@ impl RunExecutor {
     pub(super) fn scenario(self) -> Option<TestScenario> {
         match self {
             Self::TestProcess { scenario } => Some(scenario),
-            Self::ClaudeAcp | Self::CodexAcp | Self::CodexLocal => None,
+            Self::ClaudeAcp | Self::CodexAcp | Self::CodexLocal | Self::ClaudeApiKey => None,
         }
     }
 
@@ -203,6 +221,7 @@ impl RunExecutor {
             ("claude_acp", None) => Ok(Self::ClaudeAcp),
             ("codex_acp", None) => Ok(Self::CodexAcp),
             ("codex_local", None) => Ok(Self::CodexLocal),
+            ("claude_api_key", None) => Ok(Self::ClaudeApiKey),
             _ => Err(CoreError::Database(sqlx::Error::Decode(
                 format!("ejecutor desconocido: {executor}").into(),
             ))),
@@ -242,8 +261,8 @@ struct Payload<'a> {
 /// `ensure_runnable`.
 ///
 /// Errores: `claudeAcp`/`codexAcp`/`codexLocal` sin la ruta de su adaptador configurada, o
-/// `codexLocal` sin la URL del servicio o el nombre del modelo local → `validation`
-/// (`executor`);
+/// `codexLocal` sin la URL del servicio o el nombre del modelo local, o `claudeApiKey` en un
+/// intento sin tope de gasto → `validation` (`executor`);
 /// intento de otro proyecto o inexistente → `not_found`; no está en cola →
 /// `invalid_run_transition`; ya tiene una petición pendiente → `validation` (`runId`);
 /// la instantánea no tiene ningún repositorio con commit, el indicado no está en ella o no
@@ -298,10 +317,23 @@ pub async fn start_run(
                                 "Configura la ruta del adaptador de {} en Sistema → Ejecuciones.",
                                 if agent.is_codex() {
                                     "Codex"
+                                } else if agent.is_claude() {
+                                    "Claude Code"
                                 } else {
                                     agent.label()
                                 }
                             ),
+                        });
+                    }
+                    // HU-039: con clave de API el tope de gasto es obligatorio (se fija al crear
+                    // el intento y no se puede cambiar).
+                    if agent == AcpAgent::ClaudeCodeApiKey && run.cost_limit_usd_micros.is_none() {
+                        return Err(CoreError::Validation {
+                            field: "executor",
+                            reason: "Claude Code con clave de API necesita un tope de gasto: \
+                                     prepara un intento nuevo con tope (la clave paga cada \
+                                     llamada)."
+                                .into(),
                         });
                     }
                     if agent == AcpAgent::CodexLocal && settings.local_model().is_none() {

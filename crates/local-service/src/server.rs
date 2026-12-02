@@ -571,7 +571,10 @@ fn status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::StorageLocked
         | ErrorCode::StorageNewerSchema
         | ErrorCode::StorageMigrationFailed
-        | ErrorCode::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        | ErrorCode::StorageUnavailable
+        // Claves de API (HU-039): ninguna ruta las sirve; el `match` debe ser exhaustivo.
+        | ErrorCode::SecretStoreUnavailable
+        | ErrorCode::SecretStoreTimeout => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

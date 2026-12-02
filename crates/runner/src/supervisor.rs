@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kanbania_core::error::CoreError;
+use kanbania_core::features::api_keys::{self, AnthropicApiKey};
 use kanbania_core::features::runs::{
     self, AcpAgent, AcpSessionInfo, ApprovalAsk, ApprovalDecision, ApprovalResolution, Dispatch,
     DispatchExecutor, DispatchOutcome, InterruptCause, LocalModelEndpoint, LocalModelProbe,
@@ -47,6 +48,7 @@ use kanbania_core::features::runs::{
     RunParticipantState, RunParticipantsView, RunSummary, RunUsage, SupervisorToken, TestScenario,
     WORKTREES_DIR,
 };
+use kanbania_core::platform::secrets::SecretStore;
 use kanbania_core::platform::storage::Store;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
@@ -68,8 +70,8 @@ use crate::output::{
     read_conversation, read_tail,
 };
 use crate::process::{
-    CancelHandle, CancelToken, DEFAULT_GRACE, OutputSink, ProcessOutcome, ProcessSpec,
-    RunningProcess, SpawnErrorKind, cancel_pair,
+    CLAUDE_SUBPROCESS_ENV_SCRUB, CancelHandle, CancelToken, DEFAULT_GRACE, OutputSink,
+    ProcessOutcome, ProcessSpec, RunningProcess, SecretEnv, SpawnErrorKind, cancel_pair,
 };
 use crate::roster::{self, ActivityKind, ParticipantState};
 use crate::test_process::RESERVED_FLAG;
@@ -172,7 +174,27 @@ pub struct SupervisorConfig {
     pub activity_sink: Option<ActivitySink>,
     /// **Solo pruebas**: ver [`DeliveryHook`].
     pub delivery_hook: Option<DeliveryHook>,
+    /// Almacén de secretos (HU-039): de él sale la clave de API de Anthropic justo antes de
+    /// lanzar «Claude Code con clave de API». El host pone el llavero del sistema; las pruebas,
+    /// uno en memoria. Sin él, ese agente falla con `ApiKeyUnavailable`.
+    pub secret_store: Option<SecretStoreHandle>,
 }
+
+/// Almacén de secretos compartido (HU-039); `Debug` no muestra nada de él.
+#[derive(Clone)]
+pub struct SecretStoreHandle(pub Arc<dyn SecretStore>);
+
+impl std::fmt::Debug for SecretStoreHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretStoreHandle")
+    }
+}
+
+/// Opción del adaptador `claude-agent-acp` (0.107.0, `dist/hide-claude-auth.js`) que se pasa
+/// **solo** a «Claude Code con clave de API» (HU-039): no ofrece el inicio de sesión de
+/// claude.ai y rechaza con `authRequired` toda sesión o turno que pagaría una suscripción, así
+/// que una clave rechazada nunca cae en la suscripción del usuario.
+pub const HIDE_CLAUDE_AUTH_FLAG: &str = "--hide-claude-auth";
 
 impl SupervisorConfig {
     pub fn new(data_dir: PathBuf, program: PathBuf) -> Self {
@@ -192,6 +214,7 @@ impl SupervisorConfig {
             approval_notifier: None,
             activity_sink: None,
             delivery_hook: None,
+            secret_store: None,
         }
     }
 }
@@ -206,7 +229,8 @@ pub fn git_config(data_dir: &Path, timeout: Duration) -> GitConfig {
 /// Perfil ACP de un agente del núcleo (el cliente ACP no enlaza el núcleo).
 pub fn acp_profile(agent: AcpAgent) -> &'static AcpProfile {
     match agent {
-        AcpAgent::ClaudeCode => &CLAUDE_CODE_PROFILE,
+        // HU-039: con clave, el mismo perfil (modo, aislamiento, subagentes y coste).
+        AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey => &CLAUDE_CODE_PROFILE,
         // HU-037: mismo adaptador, mismo modo, mismas opciones de permiso y mismas
         // comprobaciones que Codex con cuenta.
         AcpAgent::Codex | AcpAgent::CodexLocal => &CODEX_PROFILE,
@@ -217,7 +241,7 @@ pub fn acp_profile(agent: AcpAgent) -> &'static AcpProfile {
 /// `codex-local-home` (modelo local, HU-037). Claude Code no tiene.
 fn agent_codex_home(agent: AcpAgent, data_dir: &Path) -> Option<PathBuf> {
     match agent {
-        AcpAgent::ClaudeCode => None,
+        AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey => None,
         AcpAgent::Codex => Some(runs::codex_home(data_dir)),
         AcpAgent::CodexLocal => Some(runs::codex_local_home(data_dir)),
     }
@@ -944,6 +968,7 @@ async fn run_test_process(
         timeout,
         grace: shared.config.grace,
         guard: shared.config.guard.clone(),
+        secret_env: None,
     };
     let mut log = log;
     let _ = log.flush();
@@ -1141,11 +1166,11 @@ async fn prepare_acp(
             }
             None
         }
-        AcpAgent::ClaudeCode if CLAUDE_SANDBOX_AVAILABLE => {
+        AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey if CLAUDE_SANDBOX_AVAILABLE => {
             log.write_system(CLAUDE_SANDBOX_NOTE);
             Some(confinement)
         }
-        AcpAgent::ClaudeCode => {
+        AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey => {
             log.write_system(CLAUDE_UNCONFINED_NOTE);
             None
         }
@@ -1180,6 +1205,19 @@ fn agent_home_config(
             "sin modelo local",
         )),
         _ => codex_home_config(&home),
+    }
+}
+
+/// La clave de API de Anthropic del perfil (HU-039): sin almacén o con el llavero fallando →
+/// `ApiKeyUnavailable`; sin clave (o no válida) → `ApiKeyMissing`.
+async fn read_api_key(shared: &Shared) -> Result<AnthropicApiKey, RunFailure> {
+    let Some(store) = &shared.config.secret_store else {
+        return Err(RunFailure::ApiKeyUnavailable);
+    };
+    match api_keys::read_anthropic_api_key(&store.0, &shared.config.data_dir).await {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => Err(RunFailure::ApiKeyMissing),
+        Err(_) => Err(RunFailure::ApiKeyUnavailable),
     }
 }
 
@@ -1302,9 +1340,43 @@ async fn run_acp(
         log.write_system("Este agente no informa coste: el tope de gasto no se aplica.");
     }
 
+    // HU-039: la clave sale del llavero justo antes de lanzar y solo llega a este proceso; el
+    // registro sustituye su valor si el agente la escribiera.
+    let mut acp_args = shared.config.acp_args.clone();
+    let mut secret_env = None;
+    if agent == AcpAgent::ClaudeCodeApiKey {
+        match read_api_key(shared).await {
+            Ok(key) => {
+                log.scrub_secret(key.expose());
+                secret_env = Some(SecretEnv::anthropic_api_key(key.expose()));
+                acp_args.push(HIDE_CLAUDE_AUTH_FLAG.into());
+                // Los comandos que ejecute el agente no heredan la clave (ni otras credenciales).
+                prepared.env.push((
+                    CLAUDE_SUBPROCESS_ENV_SCRUB.0.into(),
+                    CLAUDE_SUBPROCESS_ENV_SCRUB.1.into(),
+                ));
+                log.write_system(
+                    "La app pasa la clave de API de Anthropic del llavero solo a este proceso \
+                     (nunca se registra) y pide al adaptador no usar ninguna suscripción.",
+                );
+            }
+            Err(failure) => {
+                log.write_system(match failure {
+                    RunFailure::ApiKeyMissing => {
+                        "No hay una clave de API de Anthropic válida en el llavero. No se lanza \
+                         el adaptador."
+                    }
+                    _ => "No se pudo leer el llavero del sistema. No se lanza el adaptador.",
+                });
+                let _ = log.finish();
+                finish(shared, dispatch, RunOutcome::Failed(failure)).await;
+                return;
+            }
+        }
+    }
     let (program, args) = match &prepared.sandbox {
-        Some(confinement) => confinement.sandboxed(&launch.adapter_path, &shared.config.acp_args),
-        None => (launch.adapter_path, shared.config.acp_args.clone()),
+        Some(confinement) => confinement.sandboxed(&launch.adapter_path, &acp_args),
+        None => (launch.adapter_path, acp_args),
     };
     let spec = ProcessSpec {
         program,
@@ -1314,6 +1386,7 @@ async fn run_acp(
         timeout: launch.timeout,
         grace: shared.config.grace,
         guard: shared.config.guard.clone(),
+        secret_env,
     };
     let _ = log.flush();
     if let Some(sink) = shared.config.activity_sink.clone() {

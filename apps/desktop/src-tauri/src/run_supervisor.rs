@@ -18,8 +18,8 @@ use kanbania_core::features::runs::{
     InterruptCause, RunActivityChange, RunChange, SupervisorToken,
 };
 use kanbania_runner::supervisor::{
-    ActivitySink, ApprovalNotice, ApprovalNotifier, ChangeSink, Supervisor, SupervisorConfig,
-    SupervisorWaker, recover_previous_session,
+    ActivitySink, ApprovalNotice, ApprovalNotifier, ChangeSink, SecretStoreHandle, Supervisor,
+    SupervisorConfig, SupervisorWaker, recover_previous_session,
 };
 use tauri::async_runtime::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -96,6 +96,10 @@ impl RunSupervisorSlot {
         };
         let mut config = SupervisorConfig::new(slot.data_dir().to_path_buf(), program);
         config.approval_notifier = Some(approval_notifier(handle));
+        // HU-039: de aquí sale la clave de API justo antes de lanzar ese agente.
+        config.secret_store = handle
+            .try_state::<crate::secrets::SecretStoreState>()
+            .map(|state| SecretStoreHandle(state.0.clone()));
         let emitter = handle.clone();
         config.activity_sink = Some(ActivitySink(Arc::new(move |change: RunActivityChange| {
             // Lo llama el hilo que escribe la salida: emitir no bloquea. Si la ventana no

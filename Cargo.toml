@@ -16,6 +16,11 @@ getrandom = "0.4.3"
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# HU-039: llavero del sistema para la clave de API (solo el host). `keyring-core` + un almacén
+# por plataforma (sin el crate `keyring`, que arrastra almacenes de Linux y una CLI).
+keyring-core = "1.1.0"
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
 toml = "1.2.1"
 kanbania-core = { path = "crates/core" }
 kanbania-local-service = { path = "crates/local-service" }
@@ -39,6 +44,7 @@ tauri-plugin-dialog = "2.8.4"
 tauri-plugin-notification = "=2.8.0"
 ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
 windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
+zeroize = "1.9.2"
 uuid = { version = "1.29.2", features = ["v7"] }
 
 [workspace.lints.rust]

@@ -98,6 +98,7 @@ pub async fn probe_adapter(
         // Sin guardián (HU-024): solo `initialize`, sin sesión ni trabajo, ≤ 30 s; si la app
         // muere, el adaptador ve cerrada su entrada.
         guard: None,
+        secret_env: None,
     };
     let (process, io) =
         RunningProcess::spawn_protocol_unlogged(spec).map_err(|error| match error.kind {

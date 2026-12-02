@@ -16,6 +16,7 @@ import type { StoryActivityInput } from "../../contracts/generated/StoryActivity
 import type { AcpAdapterCheck } from "../../contracts/generated/AcpAdapterCheck";
 import type { AcpAgent } from "../../contracts/generated/AcpAgent";
 import type { CodexHomeStatus } from "../../contracts/generated/CodexHomeStatus";
+import type { ApiKeyStatus } from "../../contracts/generated/ApiKeyStatus";
 import type { NodeCandidate } from "../../contracts/generated/NodeCandidate";
 import type { CancelRunInput } from "../../contracts/generated/CancelRunInput";
 import type { DecideApprovalInput } from "../../contracts/generated/DecideApprovalInput";
@@ -542,6 +543,28 @@ export function findNodeCandidates(): Promise<NodeCandidate[]> {
  */
 export function getCodexHomeStatus(): Promise<CodexHomeStatus> {
   return call("get_codex_home_status");
+}
+
+// --- clave de API de Anthropic (HU-039) ---
+
+/**
+ * Guarda (o sustituye) la clave de API de Anthropic en el llavero del sistema. Sin `requestId`:
+ * un recibo de idempotencia la guardaría en claro. Clave no válida → `validation` en `key`;
+ * llavero → `secret_store_unavailable`. Nunca se vuelve a mostrar: no la guardes en el estado
+ * de la UI después de enviarla.
+ */
+export function setAnthropicApiKey(key: string): Promise<ApiKeyStatus> {
+  return call("set_anthropic_api_key", { input: { key } });
+}
+
+/** Borra la clave (borrar una que no existe no es un error). */
+export function deleteAnthropicApiKey(): Promise<ApiKeyStatus> {
+  return call("delete_anthropic_api_key");
+}
+
+/** Solo si hay una clave guardada; nunca la clave ni parte de ella. */
+export function getApiKeyStatus(): Promise<ApiKeyStatus> {
+  return call("get_api_key_status");
 }
 
 // --- permisos del agente (HU-020) ---

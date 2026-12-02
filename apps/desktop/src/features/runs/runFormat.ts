@@ -85,11 +85,15 @@ export const CODEX_ACP_LABEL = "Codex (ACP)";
 /** Tercer ejecutor real (HU-037): Codex contra un modelo que corre en el propio equipo. */
 export const CODEX_LOCAL_LABEL = "Codex con modelo local";
 
+/** Cuarto ejecutor real (HU-039): Claude Code pagado con una clave de API de Anthropic. */
+export const CLAUDE_API_KEY_LABEL = "Claude Code con clave de API";
+
 /** Nombre del agente real de cada ejecutor ACP, para frases («el adaptador de …»). */
 export const ACP_AGENT_NAME: Record<AcpAgent, string> = {
   claudeCode: "Claude Code",
   codex: "Codex",
   codexLocal: CODEX_LOCAL_LABEL,
+  claudeCodeApiKey: CLAUDE_API_KEY_LABEL,
 };
 
 /** Ejecutor ACP → agente real; `null` para el proceso de prueba. */
@@ -97,6 +101,7 @@ export function acpAgentOf(executor: RunExecutor): AcpAgent | null {
   if (executor.kind === "claudeAcp") return "claudeCode";
   if (executor.kind === "codexAcp") return "codex";
   if (executor.kind === "codexLocal") return "codexLocal";
+  if (executor.kind === "claudeApiKey") return "claudeCodeApiKey";
   return null;
 }
 
@@ -104,6 +109,7 @@ export function executorLabel(executor: RunExecutor): string {
   if (executor.kind === "claudeAcp") return CLAUDE_ACP_LABEL;
   if (executor.kind === "codexAcp") return CODEX_ACP_LABEL;
   if (executor.kind === "codexLocal") return CODEX_LOCAL_LABEL;
+  if (executor.kind === "claudeApiKey") return CLAUDE_API_KEY_LABEL;
   return TEST_PROCESS_LABEL;
 }
 

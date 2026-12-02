@@ -6,6 +6,7 @@ mod exit_guard;
 #[cfg(target_os = "macos")]
 mod menu;
 mod run_supervisor;
+mod secrets;
 mod service;
 mod storage;
 
@@ -16,6 +17,7 @@ pub use run_supervisor::{
     RUN_ACTIVITY_EVENT, RUN_CHANGE_EVENT, RunSupervisorSlot, TestProcessProgram,
     start_run_supervisor,
 };
+pub use secrets::SecretStoreState;
 pub use service::{ServiceSlot, start_local_service};
 pub use storage::StorageSlot;
 use tauri::{App, AppHandle, Builder, Emitter, Manager, RunEvent, Runtime, WindowEvent};
@@ -107,6 +109,9 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             commands::runs::get_run_settings,
             commands::runs::update_run_settings,
             commands::runs::check_acp_adapter,
+            commands::api_keys::set_anthropic_api_key,
+            commands::api_keys::delete_anthropic_api_key,
+            commands::api_keys::get_api_key_status,
             commands::runs::check_local_model,
             commands::runs::find_node_candidates,
             commands::runs::get_codex_home_status,
@@ -167,6 +172,8 @@ pub fn run() {
             let data_dir = resolve_data_dir(app)?;
             let slot = tauri::async_runtime::block_on(StorageSlot::open(data_dir));
             app.manage(slot);
+            // HU-039: el llavero del sistema (las pruebas gestionan uno en memoria).
+            app.manage(SecretStoreState::system());
             // Solo si esta instancia posee el almacén (una segunda instancia no lo arranca).
             tauri::async_runtime::block_on(start_local_service(app.handle()));
             // Igual: solo con el almacén propio. Antes del primer despacho interrumpe lo que

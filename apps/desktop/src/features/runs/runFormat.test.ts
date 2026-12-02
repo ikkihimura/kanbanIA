@@ -16,6 +16,7 @@ const EXAMPLES = {
   claudeAcp: { kind: "claudeAcp" },
   codexAcp: { kind: "codexAcp" },
   codexLocal: { kind: "codexLocal" },
+  claudeApiKey: { kind: "claudeApiKey" },
 } as const satisfies {
   [K in RunExecutor["kind"]]: Extract<RunExecutor, { kind: K }>;
 };
@@ -26,6 +27,7 @@ const EXPECTED_AGENT = {
   claudeAcp: "claudeCode",
   codexAcp: "codex",
   codexLocal: "codexLocal",
+  claudeApiKey: "claudeCodeApiKey",
 } as const satisfies Record<RunExecutor["kind"], AcpAgent | null>;
 
 // Todo `AcpAgent` tiene un ejecutor (comprobación de tipos: `never` si no falta ninguno).
@@ -39,7 +41,12 @@ describe("agentes y ejecutores ACP", () => {
   it("cada agente tiene nombre y un ejecutor que lo lanza", () => {
     expect(everyAgentHasExecutor).toBe(true);
     const agents = Object.keys(ACP_AGENT_NAME) as AcpAgent[];
-    expect(agents.sort()).toEqual(["claudeCode", "codex", "codexLocal"]);
+    expect(agents.sort()).toEqual([
+      "claudeCode",
+      "claudeCodeApiKey",
+      "codex",
+      "codexLocal",
+    ]);
     for (const agent of agents) {
       expect(ACP_AGENT_NAME[agent]).not.toBe("");
       expect(Object.values(EXPECTED_AGENT)).toContain(agent);
@@ -55,6 +62,9 @@ describe("agentes y ejecutores ACP", () => {
       // El modelo local se nombra entero (HU-037): no es otro adaptador ACP.
       else if (expected === "codexLocal")
         expect(label).toBe("Codex con modelo local");
+      // HU-039: el mismo adaptador que Claude Code, pagado con clave.
+      else if (expected === "claudeCodeApiKey")
+        expect(label).toBe("Claude Code con clave de API");
       else expect(label).toBe(`${ACP_AGENT_NAME[expected]} (ACP)`);
     }
   });

@@ -27,6 +27,7 @@ fn spec(args: &[&str], cwd: &Path) -> ProcessSpec {
         timeout: Duration::from_secs(60),
         grace: Duration::from_secs(2),
         guard: None,
+        secret_env: None,
     }
 }
 
@@ -236,6 +237,7 @@ async fn grace_period_escalates_to_sigkill() {
         timeout: Duration::from_secs(60),
         grace: Duration::from_millis(500),
         guard: None,
+        secret_env: None,
     };
     let log = OutputLog::create(&out).unwrap();
     let process = RunningProcess::spawn(spec, log).unwrap();
@@ -270,6 +272,7 @@ async fn normal_exit_kills_leftover_descendants() {
         timeout: Duration::from_secs(60),
         grace: Duration::from_millis(500),
         guard: None,
+        secret_env: None,
     };
     let report = run(spec, &out).await;
     assert_eq!(report.outcome, ProcessOutcome::Exited { code: 0 });
@@ -401,4 +404,56 @@ async fn env_probe() {
             "variable inesperada: {name}"
         );
     }
+}
+
+/// HU-039: la variable secreta solo se admite en modo protocolo, y
+/// `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` (la única `CLAUDE_*` permitida) solo junto a la clave de
+/// API. Cualquier otro uso no lanza nada.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scrub_variable_is_admitted_only_with_the_api_key() {
+    use kanbania_runner::process::{CLAUDE_SUBPROCESS_ENV_SCRUB, SecretEnv};
+    let dir = tempfile::tempdir().unwrap();
+    let scrub = (
+        OsString::from(CLAUDE_SUBPROCESS_ENV_SCRUB.0),
+        OsString::from(CLAUDE_SUBPROCESS_ENV_SCRUB.1),
+    );
+    let protocol = |extra_env: Vec<(OsString, OsString)>, secret_env: Option<SecretEnv>| {
+        let mut spec = spec(&["success"], dir.path());
+        spec.extra_env = extra_env;
+        spec.secret_env = secret_env;
+        RunningProcess::spawn_protocol(spec, OutputLog::create(&dir.path().join("salida")).unwrap())
+    };
+    let key = || {
+        Some(SecretEnv::anthropic_api_key(
+            "sk-ant-api03-ficticia-0123456789",
+        ))
+    };
+    // Sin la clave, la variable `CLAUDE_*` se rechaza.
+    let rejected = protocol(vec![scrub.clone()], None).err().unwrap();
+    assert_eq!(rejected.error.kind, SpawnErrorKind::InvalidSpec);
+    // Con otro valor, también.
+    let other = (scrub.0.clone(), OsString::from("0"));
+    let rejected = protocol(vec![other], key()).err().unwrap();
+    assert_eq!(rejected.error.kind, SpawnErrorKind::InvalidSpec);
+    // Otra `CLAUDE_*` con la clave, también.
+    let rejected = protocol(vec![("CLAUDE_CODE_OAUTH_TOKEN".into(), "x".into())], key())
+        .err()
+        .unwrap();
+    assert_eq!(rejected.error.kind, SpawnErrorKind::InvalidSpec);
+    // Con la clave, se admite.
+    let (process, _io) = protocol(vec![scrub], key()).ok().unwrap();
+    drop(process);
+    // La variable secreta nunca en modo normal (salida registrada).
+    let mut logged = spec(&["success"], dir.path());
+    logged.secret_env = key();
+    let failure =
+        RunningProcess::spawn(logged, OutputLog::create(&dir.path().join("otra")).unwrap())
+            .err()
+            .unwrap();
+    assert_eq!(failure.error.kind, SpawnErrorKind::InvalidSpec);
+    // `Debug` no muestra el valor.
+    assert_eq!(
+        format!("{:?}", key().unwrap()),
+        "SecretEnv(ANTHROPIC_API_KEY=…)"
+    );
 }

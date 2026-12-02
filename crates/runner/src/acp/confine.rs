@@ -31,14 +31,15 @@ pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// del texto del perfil: no hay que escapar nada.
 ///
 /// Además niega ejecutar `launchctl`, `open` y `osascript`: piden a launchd o a
-/// LaunchServices que lancen procesos que **no** heredan el sandbox. Es una mitigación parcial
+/// LaunchServices que lancen procesos que **no** heredan el sandbox. Y `security` (HU-039): la
+/// CLI del llavero, con la que un comando aprobado podría leer la clave de API de la app. Es una mitigación parcial
 /// (una copia de esos programas o hablar XPC directamente no se impide): un comando que la
 /// persona apruebe podría lanzar procesos fuera del sandbox.
 pub const DATA_DIR_SANDBOX_PROFILE: &str = "(version 1)(allow default)\
 (deny file-read-data file-write* (subpath (param \"DATA_DIR\")))\
 (allow file-read-data file-write* (subpath (param \"WORKTREE\")))\
 (deny process-exec (literal \"/bin/launchctl\") (literal \"/usr/bin/open\") \
-(literal \"/usr/bin/osascript\"))";
+(literal \"/usr/bin/osascript\") (literal \"/usr/bin/security\"))";
 
 /// Carpeta de los worktrees dentro de los datos (la misma que `runs::WORKTREES_DIR`; el
 /// cliente ACP no enlaza el núcleo).
@@ -348,7 +349,8 @@ mod tests {
                       mv \"$1/kanbania.sqlite3\" movido && echo MUEVE; \
                       /bin/launchctl list > /dev/null && echo LAUNCHCTL; \
                       /usr/bin/open -h > /dev/null 2>&1; [ $? -ne 126 ] && echo OPEN; \
-                      /usr/bin/osascript -e 1 && echo OSASCRIPT; pwd -P";
+                      /usr/bin/osascript -e 1 && echo OSASCRIPT; \
+                      /usr/bin/security help > /dev/null 2>&1; [ $? -ne 126 ] && echo SECURITY; pwd -P";
         let (program, args) = c.sandboxed(
             Path::new("/bin/sh"),
             &[
@@ -378,6 +380,7 @@ mod tests {
             "LAUNCHCTL",
             "OPEN",
             "OSASCRIPT",
+            "SECURITY",
         ] {
             assert!(!stdout.contains(escape), "{escape}: {stdout}");
         }

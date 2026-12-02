@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type Ref } from "react";
 import type { AcpAgent } from "../../contracts/generated/AcpAgent";
+import type { ApiKeyStatus } from "../../contracts/generated/ApiKeyStatus";
 import type { CodexHomeStatus } from "../../contracts/generated/CodexHomeStatus";
 import type { RunSettings } from "../../contracts/generated/RunSettings";
 import type { RunExecutor } from "../../contracts/generated/RunExecutor";
@@ -8,6 +9,7 @@ import type { SnapshotRepository } from "../../contracts/generated/SnapshotRepos
 import type { StartRunInput } from "../../contracts/generated/StartRunInput";
 import type { TestScenario } from "../../contracts/generated/TestScenario";
 import {
+  getApiKeyStatus,
   getCodexHomeStatus,
   getRunSettings,
   newRequestId,
@@ -25,6 +27,7 @@ import {
   ACP_AGENT_NAME,
   acpAgentOf,
   CLAUDE_ACP_LABEL,
+  CLAUDE_API_KEY_LABEL,
   CODEX_ACP_LABEL,
   CODEX_LOCAL_LABEL,
   SCENARIOS,
@@ -74,6 +77,8 @@ export function StartRunForm({
   const id = useId();
   const settings = useIpcResource(getRunSettings);
   const codexHome = useIpcResource(getCodexHomeStatus);
+  // Solo si hay una clave guardada (HU-039); nunca la clave.
+  const apiKey = useIpcResource(getApiKeyStatus);
   const ready = settings.state.status === "ready" ? settings.state.data : null;
   const available: Record<AcpAgent, boolean> = {
     claudeCode: ready !== null && ready.claudeAcpPath !== null,
@@ -87,6 +92,13 @@ export function StartRunForm({
       ready?.codexAcpPath != null &&
       ready.localModelBaseUrl !== null &&
       ready.localModelName !== null,
+    // Mismo adaptador que Claude Code, una clave guardada y, siempre, un tope de gasto en el
+    // intento (el núcleo lo exige: `validation` en `executor`).
+    claudeCodeApiKey:
+      ready?.claudeAcpPath != null &&
+      apiKey.state.status === "ready" &&
+      apiKey.state.data.configured &&
+      costLimitUsdMicros !== null,
   };
   // Por defecto, el proceso de prueba: no lanza IA ni consume saldo sin elegirlo.
   const [kind, setKind] = useState<ExecutorKind>("testProcess");
@@ -251,8 +263,26 @@ export function StartRunForm({
                   agent={agent}
                   settings={settings.state}
                   codexHome={codexHome.state}
+                  apiKey={apiKey.state}
+                  costLimitUsdMicros={costLimitUsdMicros}
                 />
               )}
+              {/* Tras guardar la clave en Sistema, se vuelve a comprobar sin cerrar el formulario. */}
+              {agent === "claudeCodeApiKey" &&
+                ready?.claudeAcpPath != null &&
+                costLimitUsdMicros !== null &&
+                apiKey.state.status !== "loading" &&
+                !available.claudeCodeApiKey && (
+                  <button
+                    type="button"
+                    className="button button--secondary"
+                    onClick={() => {
+                      apiKey.run(getApiKeyStatus, { keepData: true });
+                    }}
+                  >
+                    Volver a comprobar la clave de API
+                  </button>
+                )}
               {/* Siempre que haya adaptador: tras iniciar (o cerrar) sesión en una terminal,
                   se vuelve a comprobar sin cerrar el formulario. */}
               {agent === "codex" &&
@@ -321,6 +351,21 @@ export function StartRunForm({
           10 minutos, se rechaza. En macOS se ejecuta en un sandbox que le
           impide leer directamente los datos de Kanban IA; en Windows, no.
         </p>
+      ) : kind === "claudeApiKey" ? (
+        <div className="run-detail__info">
+          <p>
+            Lanza Claude Code en el worktree con las instrucciones de la
+            instantánea, pagando con tu clave de API de Anthropic (guardada en
+            el llavero del sistema): se cobra en tu cuenta de Anthropic, no en
+            tu suscripción. La app pide al adaptador que no use nunca una
+            suscripción: si la clave no vale, el intento falla.
+          </p>
+          <p>
+            Mismas aprobaciones, aislamiento y subagentes del Equipo que Claude
+            Code. La clave está en el entorno del agente: un comando que
+            apruebes podría leerla.
+          </p>
+        </div>
       ) : kind === "codexLocal" ? (
         <div className="run-detail__info">
           <p>
@@ -365,12 +410,12 @@ export function StartRunForm({
       )}
 
       <p className="field__hint">
-        Con Claude Code o Codex (también con modelo local), el intento se
+        Con Claude Code o Codex (con modelo local o clave de API), el intento se
         atribuye al agente del equipo asignado a la historia: su nombre y su
         avatar no cambian según el ejecutor que elijas.
       </p>
       <details>
-        <summary>Comparar Claude Code, Codex y Codex con modelo local</summary>
+        <summary>Comparar los agentes</summary>
         <AgentComparison />
       </details>
 
@@ -444,6 +489,11 @@ const ACP_OPTIONS: readonly {
   { agent: "claudeCode", kind: "claudeAcp", label: CLAUDE_ACP_LABEL },
   { agent: "codex", kind: "codexAcp", label: CODEX_ACP_LABEL },
   { agent: "codexLocal", kind: "codexLocal", label: CODEX_LOCAL_LABEL },
+  {
+    agent: "claudeCodeApiKey",
+    kind: "claudeApiKey",
+    label: CLAUDE_API_KEY_LABEL,
+  },
 ];
 
 const ADAPTER_EXECUTABLE: Record<AcpAgent, string> = {
@@ -451,6 +501,8 @@ const ADAPTER_EXECUTABLE: Record<AcpAgent, string> = {
   codex: "codex-acp",
   // El modelo local usa el mismo adaptador de Codex.
   codexLocal: "codex-acp",
+  // Con clave de API, el mismo adaptador de Claude Code (HU-039).
+  claudeCodeApiKey: "claude-agent-acp",
 };
 
 interface UnavailableProps {
@@ -458,15 +510,40 @@ interface UnavailableProps {
   agent: AcpAgent;
   settings: ResourceState<RunSettings>;
   codexHome: ResourceState<CodexHomeStatus>;
+  apiKey: ResourceState<ApiKeyStatus>;
+  costLimitUsdMicros: number | null;
 }
 
 /**
  * Por qué una opción ACP no se puede elegir, siempre en texto. El error al leer la
  * configuración lo muestra el formulario una sola vez (sirve para los dos agentes).
  */
-function AcpUnavailable({ id, agent, settings, codexHome }: UnavailableProps) {
-  // El modelo local usa el adaptador de Codex: se nombra ese, no un adaptador propio.
-  const name = ACP_AGENT_NAME[agent === "codexLocal" ? "codex" : agent];
+function AcpUnavailable({
+  id,
+  agent,
+  settings,
+  codexHome,
+  apiKey,
+  costLimitUsdMicros,
+}: UnavailableProps) {
+  // El modelo local y la clave de API usan el adaptador de Codex o de Claude Code: se nombra
+  // ese, no un adaptador propio.
+  const name =
+    ACP_AGENT_NAME[
+      agent === "codexLocal"
+        ? "codex"
+        : agent === "claudeCodeApiKey"
+          ? "claudeCode"
+          : agent
+    ];
+  // Sin tope no se puede usar en este intento, haya o no adaptador y clave: se dice primero.
+  if (agent === "claudeCodeApiKey" && costLimitUsdMicros === null)
+    return (
+      <p id={id} className="field__hint">
+        No disponible: este agente exige un tope de gasto y este intento no
+        tiene. Prepara otro intento con un tope de gasto.
+      </p>
+    );
   if (settings.status === "loading")
     return (
       <p id={id} className="field__hint">
@@ -475,7 +552,7 @@ function AcpUnavailable({ id, agent, settings, codexHome }: UnavailableProps) {
     );
   if (settings.status !== "ready") return null;
   const path =
-    agent === "claudeCode"
+    agent === "claudeCode" || agent === "claudeCodeApiKey"
       ? settings.data.claudeAcpPath
       : settings.data.codexAcpPath;
   if (path === null)
@@ -486,6 +563,27 @@ function AcpUnavailable({ id, agent, settings, codexHome }: UnavailableProps) {
         ventana).
       </p>
     );
+  if (agent === "claudeCodeApiKey") {
+    if (apiKey.status === "loading")
+      return (
+        <p id={id} className="field__hint">
+          Comprobando si hay una clave de API guardada…
+        </p>
+      );
+    if (apiKey.status === "error")
+      return (
+        <p id={id} className="field__hint">
+          No disponible: no se pudo comprobar la clave de API ({apiKey.message}
+          ).
+        </p>
+      );
+    return (
+      <p id={id} className="field__hint">
+        No disponible: guarda una clave de API en Sistema → Ejecuciones («Clave
+        de API de Anthropic»).
+      </p>
+    );
+  }
   if (agent === "codexLocal") {
     const missing = [
       settings.data.localModelBaseUrl === null

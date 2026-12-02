@@ -51,6 +51,9 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   checkAcpAdapter: vi.fn(),
   findNodeCandidates: vi.fn(),
   getCodexHomeStatus: vi.fn(),
+  getApiKeyStatus: vi.fn(),
+  setAnthropicApiKey: vi.fn(),
+  deleteAnthropicApiKey: vi.fn(),
   checkLocalModel: vi.fn(),
   onRunChange: vi.fn(),
   setUnsavedChanges: vi.fn(),
@@ -274,6 +277,7 @@ beforeEach(() => {
     path: CODEX_HOME,
     signedIn: false,
   });
+  mocked.getApiKeyStatus.mockResolvedValue({ configured: false });
 });
 
 afterEach(() => {
@@ -2461,6 +2465,7 @@ describe("Iniciar con Codex (ACP)", () => {
     expect(headers).toEqual([
       "Aspecto",
       "Claude Code",
+      "Claude Code con clave de API",
       "Codex",
       "Codex con modelo local",
     ]);
@@ -2489,18 +2494,18 @@ describe("Iniciar con Codex (ACP)", () => {
       "Su turno se detiene: Codex no admite «rechazar y continuar» al escribir archivos.",
     );
     expect(row("Tokens y coste")).toBe(
-      "Informa tokens y un coste estimado, que se guardan en el intento; el tope de gasto se aplica.Informa tokens, pero no coste (no disponible): el tope de gasto no se aplica.Como Codex: tokens sí, coste no (no disponible); el tope de gasto no se aplica.",
+      "Informa tokens y un coste estimado, que se guardan en el intento; el tope de gasto se aplica.Como Claude Code: tokens y coste estimado. El tope de gasto es obligatorio: sin tope no se puede iniciar.Informa tokens, pero no coste (no disponible): el tope de gasto no se aplica.Como Codex: tokens sí, coste no (no disponible); el tope de gasto no se aplica.",
     );
     expect(row("Retomar una sesión")).toBe(
-      "No disponible en la app.No disponible en la app.No disponible en la app.",
+      "No disponible en la app.No disponible en la app.No disponible en la app.No disponible en la app.",
     );
     expect(row("Red")).toBe(
-      "No comprobado.Pide permiso; sin permiso, su sandbox la bloquea. * (según el código del adaptador 2.5.0; sin comprobar en real)El modelo solo se consulta en tu equipo. Codex, por su cuenta, se conecta a github.com y a chatgpt.com para sus plugins (observado); la app no puede impedirlo.",
+      "No comprobado.Como Claude Code: no comprobado.Pide permiso; sin permiso, su sandbox la bloquea. * (según el código del adaptador 2.5.0; sin comprobar en real)El modelo solo se consulta en tu equipo. Codex, por su cuenta, se conecta a github.com y a chatgpt.com para sus plugins (observado); la app no puede impedirlo.",
     );
     // Lo de Claude Code comprobado en real no lleva la marca; lo de Codex deducido del
     // código, sí (marca visible + leyenda; lectores de pantalla oyen la leyenda en la celda).
     expect(row("Al rechazar una escritura")).toBe(
-      "El agente sigue con su turno.Su turno se detiene: Codex no admite «rechazar y continuar» al escribir archivos.Como Codex: su turno se detiene.",
+      "El agente sigue con su turno.Como Claude Code: el agente sigue con su turno.Su turno se detiene: Codex no admite «rechazar y continuar» al escribir archivos.Como Codex: su turno se detiene.",
     );
     expect(row("Leer archivos")).not.toContain("según el código");
     expect(row("Llamadas adicionales al modelo")).toMatch(
@@ -2515,6 +2520,22 @@ describe("Iniciar con Codex (ACP)", () => {
     expect(row("Llamadas adicionales al modelo")).toContain(
       "Una, para poner título a la sesión.",
     );
+    // HU-039: quién paga cada agente y, con clave, que no usa la suscripción.
+    const billing = row("Quién paga");
+    expect(billing).toContain(
+      "Tu clave de API de Anthropic: se cobra en tu cuenta de Anthropic, no en tu suscripción.",
+    );
+    expect(billing).toContain("si la clave no vale, el intento falla");
+    expect(billing).toContain(
+      "Ningún proveedor: el modelo corre en tu equipo.",
+    );
+    expect(row("Tu configuración")).toContain(
+      "recibe la clave de API del llavero del sistema en su entorno (un comando que apruebes podría leerla)",
+    );
+    // En una ventana estrecha la tabla se desplaza: la región se alcanza con el teclado.
+    expect(
+      within(region).getByRole("region", { name: "Comparación de agentes" }),
+    ).toHaveAttribute("tabindex", "0");
   });
 });
 
@@ -3463,6 +3484,170 @@ describe("HU-037: iniciar con Codex con modelo local", () => {
     const region = await openDetail(user);
     await waitFor(() => {
       expect(region).toHaveTextContent("Codex con modelo local");
+    });
+  });
+});
+
+describe("HU-039: iniciar con Claude Code con clave de API", () => {
+  const LIMITED = () => summary({ costLimitUsdMicros: 2_500_000 });
+  const NAME = "Claude Code con clave de API";
+
+  async function openStart(
+    initial: Partial<RunSettings>,
+    configured: boolean,
+    run = LIMITED(),
+  ) {
+    const user = userEvent.setup();
+    mocked.listStoryRuns.mockResolvedValue([run]);
+    mocked.getRun.mockResolvedValue(detail(run));
+    mocked.getRunSettings.mockResolvedValue(settings(initial));
+    mocked.getApiKeyStatus.mockResolvedValue({ configured });
+    renderPanel();
+    const region = await openDetail(user);
+    const option = await within(region).findByRole("radio", { name: NAME });
+    return { user, region, option };
+  }
+
+  it("sin adaptador de Claude Code está desactivada y dice dónde configurarlo", async () => {
+    const { option } = await openStart({}, true);
+    await waitFor(() => {
+      expect(option).toHaveAccessibleDescription(
+        "No disponible: configura el adaptador de Claude Code en Sistema → Ejecuciones (ruta de claude-agent-acp, al final de la ventana).",
+      );
+    });
+    expect(option).toBeDisabled();
+  });
+
+  it("sin clave guardada está desactivada, lo dice y se puede volver a comprobar", async () => {
+    const { user, region, option } = await openStart(
+      { claudeAcpPath: ACP_PATH },
+      false,
+    );
+    await waitFor(() => {
+      expect(option).toHaveAccessibleDescription(
+        "No disponible: guarda una clave de API en Sistema → Ejecuciones («Clave de API de Anthropic»).",
+      );
+    });
+    expect(option).toBeDisabled();
+    // Claude Code con suscripción sigue disponible: no depende de la clave.
+    expect(
+      within(region).getByRole("radio", { name: "Claude Code (ACP)" }),
+    ).toBeEnabled();
+
+    mocked.getApiKeyStatus.mockResolvedValue({ configured: true });
+    await user.click(
+      within(region).getByRole("button", {
+        name: "Volver a comprobar la clave de API",
+      }),
+    );
+    await waitFor(() => {
+      expect(option).toBeEnabled();
+    });
+  });
+
+  it("si no se puede comprobar la clave, lo dice", async () => {
+    const user = userEvent.setup();
+    const run = LIMITED();
+    mocked.listStoryRuns.mockResolvedValue([run]);
+    mocked.getRun.mockResolvedValue(detail(run));
+    mocked.getRunSettings.mockResolvedValue(
+      settings({ claudeAcpPath: ACP_PATH }),
+    );
+    mocked.getApiKeyStatus.mockRejectedValue({
+      code: "secret_store_unavailable",
+      message: "No se pudo usar el llavero del sistema.",
+      recoverable: true,
+    } satisfies ErrorPayload);
+    renderPanel();
+    const region = await openDetail(user);
+    const option = await within(region).findByRole("radio", { name: NAME });
+    await waitFor(() => {
+      expect(option).toHaveAccessibleDescription(
+        "No disponible: no se pudo comprobar la clave de API (No se pudo usar el llavero del sistema.).",
+      );
+    });
+    expect(option).toBeDisabled();
+  });
+
+  it("sin tope de gasto en el intento está desactivada y explica que lo exige, aunque haya clave", async () => {
+    const { option } = await openStart(
+      { claudeAcpPath: ACP_PATH },
+      true,
+      summary(),
+    );
+    await waitFor(() => {
+      expect(option).toHaveAccessibleDescription(
+        "No disponible: este agente exige un tope de gasto y este intento no tiene. Prepara otro intento con un tope de gasto.",
+      );
+    });
+    expect(option).toBeDisabled();
+  });
+
+  it("con adaptador, clave y tope se puede elegir, explica quién paga y envía `claudeApiKey`", async () => {
+    mocked.startRun.mockResolvedValue(
+      summary({
+        startRequestedAt: "2026-11-12T10:02:00Z",
+        costLimitUsdMicros: 2_500_000,
+      }),
+    );
+    const { user, region, option } = await openStart(
+      { claudeAcpPath: ACP_PATH },
+      true,
+    );
+    await waitFor(() => {
+      expect(option).toBeEnabled();
+    });
+    expect(
+      within(region).queryByRole("button", {
+        name: "Volver a comprobar la clave de API",
+      }),
+    ).toBeNull();
+    await user.click(option);
+    expect(region).toHaveTextContent(
+      "se cobra en tu cuenta de Anthropic, no en tu suscripción",
+    );
+    expect(region).toHaveTextContent("si la clave no vale, el intento falla");
+    expect(
+      within(region).getByText(
+        /^Tope de gasto de este intento: 2,50 USD del coste estimado que informa el agente\./,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(region).getByRole("button", { name: "Iniciar" }));
+    await waitFor(() => {
+      expect(mocked.startRun).toHaveBeenCalledTimes(1);
+    });
+    expect(mocked.startRun.mock.calls[0]?.[0]).toMatchObject({
+      executor: { kind: "claudeApiKey" },
+    });
+    expect(
+      await screen.findByText(
+        `✓ Intento #1: inicio pedido con ${NAME}. Espera turno en la cola.`,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("el rechazo del núcleo en `executor` (p. ej. sin tope) aparece junto a los ejecutores", async () => {
+    mocked.startRun.mockRejectedValue(
+      validation(
+        "executor",
+        "Claude Code con clave de API necesita un tope de gasto: prepara un intento nuevo con tope.",
+      ),
+    );
+    const { user, region, option } = await openStart(
+      { claudeAcpPath: ACP_PATH },
+      true,
+    );
+    await waitFor(() => {
+      expect(option).toBeEnabled();
+    });
+    await user.click(option);
+    await user.click(within(region).getByRole("button", { name: "Iniciar" }));
+    const group = within(region).getByRole("group", { name: "Ejecutor" });
+    await waitFor(() => {
+      expect(group).toHaveAccessibleDescription(
+        /necesita un tope de gasto: prepara un intento nuevo con tope/,
+      );
     });
   });
 });

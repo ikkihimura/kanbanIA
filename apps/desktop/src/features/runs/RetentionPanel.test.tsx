@@ -31,6 +31,7 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   updateRunSettings: vi.fn(),
   checkAcpAdapter: vi.fn(),
   getCodexHomeStatus: vi.fn(),
+  getApiKeyStatus: vi.fn(),
   setUnsavedChanges: vi.fn(),
 }));
 
@@ -114,6 +115,7 @@ function group(name: RegExp) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocked.getApiKeyStatus.mockResolvedValue({ configured: false });
 });
 
 describe("formato de tamaños", () => {

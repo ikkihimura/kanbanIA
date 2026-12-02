@@ -1912,8 +1912,13 @@ async fn cancel_before_the_session_kills_without_session_cancel() {
     assert_eq!(detail.run.state, RunState::Cancelled, "{:?}", detail.run);
     assert!(started.elapsed() < Duration::from_secs(20));
     assert!(sessions(&detail).is_empty());
-    // Sin sesión no se negocia nada: el árbol se mata directamente.
-    assert_eq!(received(&log), ["arranque", "initialize"]);
+    // Sin sesión no se negocia nada: el árbol se mata directamente (las notas del entorno,
+    // «nombre: valor», no son mensajes).
+    let methods: Vec<String> = received(&log)
+        .into_iter()
+        .filter(|line| !line.contains(": "))
+        .collect();
+    assert_eq!(methods, ["arranque", "initialize"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2034,6 +2039,7 @@ async fn reject_all_policy_answers_without_asking() {
         timeout: Duration::from_secs(60),
         grace: Duration::from_secs(1),
         guard: None,
+        secret_env: None,
     };
     let (process, io) = RunningProcess::spawn_protocol(spec, log).unwrap();
     let deadline = process.deadline();
@@ -3818,4 +3824,355 @@ async fn real_codex_local_completes_a_supervised_run() {
             .any(|l| l == "Este agente no informa coste: el tope de gasto no se aplica."),
         "{system:?}"
     );
+}
+
+// --- HU-039: Claude Code con clave de API -----------------------------------------------------
+
+/// Clave ficticia con la forma de una de Anthropic (nunca es real).
+const FAKE_API_KEY: &str = "sk-ant-api03-CLAVEFICTICIA0123456789abcdefXYZ_-ficticia";
+
+/// Almacén de secretos en memoria con la clave ficticia ya guardada para este perfil.
+fn memory_store_with_key(env: &Env) -> kanbania_runner::supervisor::SecretStoreHandle {
+    use kanbania_core::platform::secrets::{MemorySecretStore, SecretStore, SecretValue};
+    let store = MemorySecretStore::new();
+    store
+        .set(
+            &kanbania_core::features::api_keys::anthropic_account(&env.data_dir),
+            &SecretValue::new(FAKE_API_KEY.into()),
+        )
+        .unwrap();
+    kanbania_runner::supervisor::SecretStoreHandle(Arc::new(store))
+}
+
+/// Un intento con tope y el ejecutor indicado, con el almacén de secretos indicado.
+async fn run_with_store(
+    env: &Env,
+    executor: RunExecutor,
+    store: Option<kanbania_runner::supervisor::SecretStoreHandle>,
+    args: &[&str],
+) -> (RunSummary, RunDetail) {
+    let mut config = env.config(args);
+    config.secret_store = store;
+    let supervisor = env.supervisor(config).await;
+    let run = env
+        .queued_full(&supervisor, executor, None, Vec::new(), Some(2_000_000))
+        .await;
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    (run, detail)
+}
+
+/// HU-039 (CA-1): solo «Claude Code con clave de API» recibe `ANTHROPIC_API_KEY` y
+/// `--hide-claude-auth`; Claude Code con suscripción y Codex no reciben ninguna de las dos (el
+/// agente falso termina con error si las ve donde no toca o si llegan por separado). Con clave
+/// se envían el tope (`maxBudgetUsd`) y el perfil de Claude Code.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_api_key_agent_receives_the_key_and_the_no_subscription_flag() {
+    let env = Env::new().await;
+    for (executor, key_line, flag_line, scrub_line) in [
+        (
+            RunExecutor::ClaudeApiKey,
+            "ANTHROPIC_API_KEY: presente",
+            "hide_claude_auth: sí",
+            "subprocess_env_scrub: sí",
+        ),
+        (
+            RunExecutor::ClaudeAcp,
+            "ANTHROPIC_API_KEY: ausente",
+            "hide_claude_auth: no",
+            "subprocess_env_scrub: no",
+        ),
+        (
+            RunExecutor::CodexAcp,
+            "ANTHROPIC_API_KEY: ausente",
+            "hide_claude_auth: no",
+            "subprocess_env_scrub: no",
+        ),
+    ] {
+        let log = env
+            .base
+            .join(format!("falso-{}.txt", executor_tag(executor)));
+        let (run, detail) = run_with_store(
+            &env,
+            executor,
+            Some(memory_store_with_key(&env)),
+            &["ok", "--log", log.to_str().unwrap()],
+        )
+        .await;
+        assert_eq!(
+            detail.run.state,
+            RunState::Completed,
+            "{executor:?}: {:?}",
+            detail.run
+        );
+        let lines = received(&log);
+        assert!(
+            lines.contains(&key_line.to_owned()),
+            "{executor:?}: {lines:?}"
+        );
+        assert!(
+            lines.contains(&flag_line.to_owned()),
+            "{executor:?}: {lines:?}"
+        );
+        assert!(
+            lines.contains(&scrub_line.to_owned()),
+            "{executor:?}: {lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains(FAKE_API_KEY)));
+        if executor == RunExecutor::ClaudeApiKey {
+            assert!(lines.contains(&"maxBudgetUsd: 2.0".to_owned()), "{lines:?}");
+            let sessions = sessions(&detail);
+            assert_eq!(sessions[0].mode.as_deref(), Some("default"));
+            let system = env.texts(&run, RunOutputStream::System);
+            assert!(
+                system
+                    .iter()
+                    .any(|l| l.starts_with("La app pasa la clave de API")),
+                "{system:?}"
+            );
+        }
+    }
+}
+
+fn executor_tag(executor: RunExecutor) -> &'static str {
+    match executor {
+        RunExecutor::ClaudeApiKey => "clave",
+        RunExecutor::ClaudeAcp => "suscripcion",
+        RunExecutor::CodexAcp => "codex",
+        _ => "otro",
+    }
+}
+
+/// HU-039: sin clave en el llavero, con el llavero fallando o sin almacén, el intento falla
+/// antes de lanzar el adaptador, con un motivo del núcleo.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_readable_key_the_adapter_is_never_launched() {
+    use kanbania_core::platform::secrets::MemorySecretStore;
+    use kanbania_runner::supervisor::SecretStoreHandle;
+    let env = Env::new().await;
+    let missing = "No hay una clave de API de Anthropic guardada: añádela en Sistema → \
+                   Ejecuciones y vuelve a intentarlo.";
+    let unavailable = "No se pudo leer la clave de API del llavero del sistema (bloqueado o \
+                       acceso denegado). Vuelve a intentarlo.";
+    for (name, store, reason) in [
+        (
+            "vacio",
+            Some(SecretStoreHandle(Arc::new(MemorySecretStore::new()))),
+            missing,
+        ),
+        (
+            "falla",
+            Some(SecretStoreHandle(Arc::new(MemorySecretStore::failing()))),
+            unavailable,
+        ),
+        ("sin-almacen", None, unavailable),
+    ] {
+        let log = env.base.join(format!("falso-{name}.txt"));
+        let (_, detail) = run_with_store(
+            &env,
+            RunExecutor::ClaudeApiKey,
+            store,
+            &["ok", "--log", log.to_str().unwrap()],
+        )
+        .await;
+        assert_failed(&detail, reason);
+        assert!(!log.exists(), "{name}: se lanzó el adaptador");
+    }
+}
+
+/// Cuántas veces aparece `needle` en todos los archivos bajo `dir` (sin seguir enlaces).
+fn occurrences_under(dir: &Path, needle: &[u8]) -> Vec<(PathBuf, usize)> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in std::fs::read_dir(&current).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                let count = bytes.windows(needle.len()).filter(|w| *w == needle).count();
+                if count > 0 {
+                    found.push((entry.path(), count));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// HU-039 (CA-1): el agente escribe la clave en stderr, un mensaje, un pensamiento, el título
+/// de una herramienta, un plan y una petición de permiso. Nada de eso la guarda: 0 apariciones
+/// en todo el directorio de datos (salida JSONL, `participants.json`, la base SQLite con su
+/// `-wal`, eventos, instantánea y una copia de seguridad hecha después), en la salida que lee la
+/// UI ni en la petición de permiso. La clave sí llegó al agente (la usó).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_key_never_reaches_output_database_snapshot_or_backups() {
+    use kanbania_core::platform::storage::BackupKind;
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let mut config = env.config(&["leak_key", "--log", log.to_str().unwrap()]);
+    config.secret_store = Some(memory_store_with_key(&env));
+    let supervisor = env.supervisor(config).await;
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeApiKey,
+            None,
+            Vec::new(),
+            Some(2_000_000),
+        )
+        .await;
+    let pending = env.wait_pending(&run).await;
+    assert!(
+        !pending.tool_title.contains(FAKE_API_KEY),
+        "{:?}",
+        pending.tool_title
+    );
+    assert!(
+        pending
+            .scope
+            .as_deref()
+            .is_none_or(|scope| !scope.contains(FAKE_API_KEY))
+    );
+    env.decide_pending(&run, ApprovalDecision::Reject).await;
+    supervisor.wake();
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    let lines = received(&log);
+    assert!(lines.contains(&"ANTHROPIC_API_KEY: presente".to_owned()));
+    // Lo que lee la UI.
+    let output = env.output(&run);
+    assert!(!output.iter().any(|l| l.text.contains(FAKE_API_KEY)));
+    assert!(
+        output
+            .iter()
+            .any(|l| l.stream == RunOutputStream::Stderr && l.text.contains("[oculto]")),
+        "{output:?}"
+    );
+    assert!(
+        env.agent_lines(&run, RunOutputKind::Message)
+            .iter()
+            .any(|l| l.contains("[oculto]")),
+    );
+    let participants = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    assert!(!format!("{participants:?}").contains(FAKE_API_KEY));
+    assert!(
+        !serde_json::to_string(&detail)
+            .unwrap()
+            .contains(FAKE_API_KEY)
+    );
+    // En disco: todo el directorio de datos, también tras una copia de seguridad.
+    let backup = env.store.create_backup(BackupKind::Manual).await.unwrap();
+    assert!(env.data_dir.join("backups").join(&backup.id).is_dir());
+    assert!(env.data_dir.join("kanbania.sqlite3").is_file());
+    let found = occurrences_under(&env.data_dir, FAKE_API_KEY.as_bytes());
+    assert!(found.is_empty(), "la clave aparece en {found:?}");
+    // Tampoco su cuerpo sin el prefijo (p. ej. si se cortara una línea en `sk-ant-`).
+    let body = &FAKE_API_KEY["sk-ant-".len()..];
+    let found = occurrences_under(&env.data_dir, body.as_bytes());
+    assert!(
+        found.is_empty(),
+        "el cuerpo de la clave aparece en {found:?}"
+    );
+}
+
+/// HU-039 con el adaptador real de Claude Code y una clave de API real: un intento supervisado
+/// con un tope bajo (0,01 USD por defecto, o `KANBANIA_REAL_COST_LIMIT_MICROS`) registra el coste
+/// que informa el agente, respeta el tope y la clave no queda en ningún archivo de los datos.
+/// **Gasta saldo de la clave**: solo con `KANBANIA_ACP_REAL` (ruta del adaptador) y
+/// `KANBANIA_ANTHROPIC_API_KEY_FILE` (archivo con la clave, permisos 0600) y autorización del
+/// propietario; nunca en CI. La clave nunca se imprime.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Claude Code con una clave de API real (gasta saldo): solo con KANBANIA_ACP_REAL, KANBANIA_ANTHROPIC_API_KEY_FILE y autorización"]
+async fn real_claude_api_key_run_records_cost_and_never_stores_the_key() {
+    use kanbania_core::platform::secrets::{MemorySecretStore, SecretStore, SecretValue};
+    let (Some(adapter), Some(key_file)) = (
+        std::env::var_os("KANBANIA_ACP_REAL").map(PathBuf::from),
+        std::env::var_os("KANBANIA_ANTHROPIC_API_KEY_FILE").map(PathBuf::from),
+    ) else {
+        println!("Faltan KANBANIA_ACP_REAL o KANBANIA_ANTHROPIC_API_KEY_FILE: no se ejecuta nada.");
+        return;
+    };
+    assert!(adapter.is_absolute());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "el archivo de la clave debe tener permisos 0600"
+        );
+    }
+    let key = SecretValue::new(
+        std::fs::read_to_string(&key_file)
+            .unwrap()
+            .trim()
+            .to_owned(),
+    );
+    let limit: i64 = std::env::var("KANBANIA_REAL_COST_LIMIT_MICROS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    let env = Env::new().await;
+    env.set_adapter(Some(adapter.to_str().unwrap().to_owned()))
+        .await;
+    let store = MemorySecretStore::new();
+    store
+        .set(
+            &kanbania_core::features::api_keys::anthropic_account(&env.data_dir),
+            &key,
+        )
+        .unwrap();
+    let mut config = env.config(&[]);
+    config.acp_limits = AcpLimits::default();
+    config.secret_store = Some(kanbania_runner::supervisor::SecretStoreHandle(Arc::new(
+        store,
+    )));
+    let supervisor = env.supervisor(config).await;
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeApiKey,
+            Some("Responde en una frase qué contiene el README. No edites archivos.".into()),
+            Vec::new(),
+            Some(limit),
+        )
+        .await;
+    let started = Instant::now();
+    let detail = loop {
+        let detail = env.detail(&run).await;
+        if matches!(detail.run.state, RunState::WaitingApproval) {
+            env.decide_pending(&run, ApprovalDecision::Reject).await;
+            supervisor.wake();
+        }
+        if detail.run.state.is_terminal() {
+            break detail;
+        }
+        assert!(started.elapsed() < Duration::from_secs(300), "sin terminar");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    supervisor.shutdown().await;
+    println!(
+        "OBSERVADO: estado {:?}; motivo {:?}; uso {:?}; tope {:?}",
+        detail.run.state, detail.run.end_reason, detail.run.usage, detail.run.cost_limit_usd_micros
+    );
+    println!("SYS: {:?}", env.texts(&run, RunOutputStream::System));
+    let found = occurrences_under(&env.data_dir, key.expose().as_bytes());
+    assert!(
+        found.is_empty(),
+        "la clave aparece en {} archivos",
+        found.len()
+    );
+    let cost = detail
+        .run
+        .usage
+        .cost_usd_micros
+        .expect("sin coste registrado");
+    assert!(cost > 0);
+    if cost >= limit {
+        assert_eq!(detail.run.state, RunState::Failed, "{:?}", detail.run);
+    }
 }

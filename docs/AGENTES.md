@@ -67,7 +67,7 @@ En macOS y Linux, si falta `node`, «Comprobar adaptador» y el intento lo dicen
 | Herramienta | Versión verificada |
 | --- | --- |
 | `@agentclientprotocol/claude-agent-acp` | 0.107.0 |
-| Claude Code | con la sesión ya iniciada (la app no autentica ni pasa claves) |
+| Claude Code | con la sesión ya iniciada (la app no autentica ni pasa claves; con clave de API, ver «Claude Code con clave de API») |
 
 1. `npm install @agentclientprotocol/claude-agent-acp@0.107.0` (o descarga el binario autónomo de sus releases).
 2. En «Sistema» → «Ejecuciones», pega la ruta absoluta de `node_modules/.bin/claude-agent-acp`, pulsa **Comprobar adaptador** (no abre sesión ni gasta) y guarda.
@@ -114,9 +114,27 @@ Requisitos y avisos:
 - El modelo local no informa coste: el tope de gasto no se aplica (los tokens sí se registran).
 - **Tráfico propio de Codex**: por su cuenta, Codex intenta sincronizar su catálogo de plugins con github.com y puede conectar con chatgpt.com. Para este agente, la app le da un proxy inexistente (`127.0.0.1:9`) salvo para loopback, de modo que esas conexiones por HTTP(S) fallan; una conexión que ignorase el proxy no quedaría bloqueada (para garantizarlo, usa un cortafuegos).
 
+### Claude Code con clave de API
+
+Si no tienes suscripción, Claude Code puede trabajar pagando con una **clave de API de Anthropic** (la creas en la consola de Anthropic). Usa el mismo adaptador, las mismas aprobaciones, el mismo aislamiento y los mismos subagentes del Equipo que «Claude Code (ACP)».
+
+1. Configura el adaptador de Claude Code como en el apartado «Claude Code» (es el mismo).
+2. En «Sistema» → «Ejecuciones» → **Clave de API de Anthropic**, pega la clave (empieza por `sk-ant-`) y pulsa **Guardar clave**. Se guarda en el **llavero del sistema** (Llavero de macOS o Administrador de credenciales de Windows), nunca en la base de datos, la salida de los intentos, las instantáneas ni las copias. La app no vuelve a mostrarla: solo dice «Guardada en el llavero del sistema». Con una guardada, **Sustituir clave** pone otra.
+3. Al preparar el intento, pon un **tope de gasto**: con este agente es **obligatorio** (sin tope, la opción aparece desactivada y el núcleo rechaza el inicio).
+4. En el detalle del intento: **Iniciar…** → «Claude Code con clave de API».
+
+Avisos:
+
+- **Se cobra en tu cuenta de Anthropic, no en tu suscripción.** El intento muestra el coste estimado que informa Claude Code y se detiene al alcanzar el tope (la primera llamada al modelo ya puede superarlo).
+- La app lanza el adaptador con `--hide-claude-auth`, que le pide no usar nunca una suscripción: si la clave no vale (o no se puede leer del llavero), **el intento falla** en lugar de pagar con tu suscripción. El adaptador solo puede comprobarlo si Claude Code le informa de la cuenta.
+- La clave solo la recibe el proceso de ese agente, en su entorno. La app pide a Claude Code que los comandos que ejecuta no hereden la clave ni otras credenciales conocidas, y en macOS le impide usar el programa `security` (el del llavero). Aun así, revisa los permisos antes de aceptarlos y, si macOS pregunta si otro programa puede leer la entrada de Kanban IA en el llavero, deniégalo.
+- La entrada del llavero queda ligada a la versión de la app: tras actualizarla, macOS puede preguntar una vez si permites que Kanban IA lea su clave.
+- **Para borrarla**: «Sistema» → «Ejecuciones» → **Borrar clave…** y confirma. Los intentos que ya se lanzaron conservan la que recibieron; para volver a usar este agente tendrás que pegarla de nuevo. También puedes borrarla desde el llavero del sistema («Acceso a Llaveros», entrada `dev.ikkidev.kanbania`). Si vas a borrar un perfil de datos, borra antes su clave: la entrada no se borra sola.
+- En Linux la app no tiene llavero: este agente no está disponible allí.
+
 ### Entorno
 
-El agente se lanza sin shell y con un entorno limpio: nunca recibe `KANBANIA_*`, ni claves como `ANTHROPIC_*`, `CLAUDE_*`, `OPENAI_*` o `CODEX_API_KEY`. Usa tu sesión iniciada (suscripción o saldo).
+El agente se lanza sin shell y con un entorno limpio: nunca recibe `KANBANIA_*`, ni claves como `ANTHROPIC_*`, `CLAUDE_*`, `OPENAI_*` o `CODEX_API_KEY`. Usa tu sesión iniciada (suscripción o saldo). La única excepción es «Claude Code con clave de API», que recibe `ANTHROPIC_API_KEY` del llavero del sistema (y ningún otro agente la recibe).
 
 ## Permisos y aprobaciones
 

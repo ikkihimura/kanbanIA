@@ -4,6 +4,6 @@ import type { TestScenario } from "./TestScenario";
 /**
  * Ejecutor elegido al pedir el inicio (HU-019, HU-021, HU-037). JSON con etiqueta `kind`:
  * `{ "kind": "testProcess", "scenario": "success" }`, `{ "kind": "claudeAcp" }`,
- * `{ "kind": "codexAcp" }` o `{ "kind": "codexLocal" }`.
+ * `{ "kind": "codexAcp" }`, `{ "kind": "codexLocal" }` o `{ "kind": "claudeApiKey" }`.
  */
-export type RunExecutor = { "kind": "testProcess", scenario: TestScenario, } | { "kind": "claudeAcp" } | { "kind": "codexAcp" } | { "kind": "codexLocal" };
+export type RunExecutor = { "kind": "testProcess", scenario: TestScenario, } | { "kind": "claudeAcp" } | { "kind": "codexAcp" } | { "kind": "codexLocal" } | { "kind": "claudeApiKey" };

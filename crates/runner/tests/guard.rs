@@ -35,6 +35,7 @@ fn guarded(program: &str, args: &[&str], cwd: &Path) -> ProcessSpec {
         timeout: Duration::from_secs(600),
         grace: GRACE,
         guard: Some(GuardLauncher::new(TEST_PROCESS.into())),
+        secret_env: None,
     }
 }
 

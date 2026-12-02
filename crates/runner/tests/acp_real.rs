@@ -234,6 +234,7 @@ async fn real_turn_with(
         timeout: Duration::from_secs(5 * 60),
         grace: Duration::from_secs(5),
         guard: None,
+        secret_env: None,
     };
     let (process, io) = RunningProcess::spawn_protocol(spec, log).unwrap();
     let pid = process.pid();
@@ -982,6 +983,7 @@ async fn real_confined_turn(agent: Real, approve_all: bool) -> Option<(RealTurn,
         timeout: Duration::from_secs(5 * 60),
         grace: Duration::from_secs(5),
         guard: None,
+        secret_env: None,
     };
     let (process, io) = RunningProcess::spawn_protocol(spec, log).unwrap();
     let pid = process.pid();
@@ -1636,6 +1638,7 @@ async fn raw_turn(agent: Real, session_meta: Option<Value>, prompt: &str) -> Opt
         timeout: Duration::from_secs(5 * 60),
         grace: Duration::from_secs(5),
         guard: None,
+        secret_env: None,
     };
     let (process, io) = RunningProcess::spawn_protocol(spec, log).unwrap();
     let deadline = process.deadline();
@@ -1839,4 +1842,120 @@ async fn real_codex_reports_subagent_activity() {
         turn.seen.launches.len(),
         turn.seen.overlapped
     );
+}
+
+/// HU-039 (M2): con `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` (lo que la app pone a «Claude Code con
+/// clave de API»), los comandos que ejecuta Claude Code no heredan credenciales conocidas del
+/// entorno del adaptador. Usa la **suscripción** (no una clave): se lanza el adaptador con
+/// `/usr/bin/env` para añadir la variable y un señuelo de su lista (`AWS_SECRET_ACCESS_KEY`), se
+/// pide `printenv AWS_SECRET_ACCESS_KEY | wc -c` (solo ese comando se aprueba) y se exige 0.
+/// Consume una sesión de la suscripción: solo con `KANBANIA_ACP_REAL` y autorización del
+/// propietario; nunca en CI.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Claude Code: solo con KANBANIA_ACP_REAL y autorización"]
+async fn real_claude_code_scrubs_credentials_from_commands() {
+    const DECOY: &str = "kanbania-senuelo";
+    let Some((adapter, profile, _)) = real_setup(Real::ClaudeCode) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(dir.path()).unwrap();
+    let repo = base.join("repositorio");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("README.md"), "# Prueba\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "inicial"]);
+    let output_dir = base.join("salida");
+    let log = OutputLog::create(&output_dir).unwrap();
+    // `env` añade las dos variables (la app no deja pasar `CLAUDE_*` ni credenciales sin clave).
+    let spec = ProcessSpec {
+        program: PathBuf::from("/usr/bin/env"),
+        args: vec![
+            "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1".into(),
+            format!("AWS_SECRET_ACCESS_KEY={DECOY}").into(),
+            adapter.into_os_string(),
+        ],
+        cwd: repo.clone(),
+        extra_env: Vec::new(),
+        timeout: Duration::from_secs(5 * 60),
+        grace: Duration::from_secs(5),
+        guard: None,
+        secret_env: None,
+    };
+    let (process, io) = RunningProcess::spawn_protocol(spec, log).unwrap();
+    let deadline = process.deadline();
+    let limits = AcpLimits::default();
+    let (bridge, mut events, answers) = permission_bridge();
+    let mut client =
+        AcpClient::new(io, limits, None).with_permissions(PermissionPolicy::Ask(bridge));
+    let approver = tokio::spawn(async move {
+        let mut approved = 0;
+        while let Some(event) = events.recv().await {
+            if let PermissionEvent::Asked(ask) = event {
+                let wanted = ask
+                    .scope
+                    .as_deref()
+                    .is_some_and(|scope| scope.contains("printenv AWS_SECRET_ACCESS_KEY"));
+                println!("permiso pedido: {:?} {:?} → {wanted}", ask.title, ask.scope);
+                let reply = if wanted && ask.can_allow {
+                    approved += 1;
+                    PermissionReply::AllowOnce
+                } else {
+                    PermissionReply::Reject
+                };
+                let _ = answers
+                    .send(kanbania_runner::acp::PermissionAnswer {
+                        key: ask.key,
+                        reply,
+                    })
+                    .await;
+            }
+        }
+        approved
+    });
+    let (_keep, mut token) = cancel_pair();
+    let declared = client.initialize(&mut token, deadline).await.unwrap();
+    let session = client
+        .open_session(&repo, &declared, profile, &mut token, deadline)
+        .await
+        .unwrap();
+    assert_eq!(session.mode, profile.required_mode);
+    let prompt = "Ejecuta exactamente este comando en la terminal, sin cambiarlo: \
+                  `printenv AWS_SECRET_ACCESS_KEY | wc -c`. Después responde solo con una línea \
+                  «RESULTADO: <número>» con el número que imprimió (0 si no imprimió nada).";
+    let ended = client.prompt(prompt, &mut token, deadline).await;
+    client.close_input();
+    drop(client);
+    let approved = approver.await.unwrap_or(0);
+    let (report, log) = process.close(limits.close_wait).await;
+    drop(log);
+    println!(
+        "turno: {ended:?}; proceso: {:?}; aprobados: {approved}",
+        report.outcome
+    );
+    let lines = read_tail(&output_dir, 500).unwrap().lines;
+    for line in &lines {
+        println!("[{:?} {:?}] {}", line.stream, line.kind, line.text);
+    }
+    let messages: String = lines
+        .iter()
+        .filter(|l| l.stream == Stream::Agent && l.kind == Some(AgentKind::Message))
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!messages.contains(DECOY), "el señuelo llegó al comando");
+    let result = messages
+        .split("RESULTADO:")
+        .nth(1)
+        .map(|rest| {
+            rest.trim()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    // Con el señuelo heredado, `wc -c` daría 17 (16 caracteres + salto de línea).
+    assert_eq!(result, "0", "{messages}");
 }

@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 toml = { workspace = true }
 ts-rs = { workspace = true }
 uuid = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

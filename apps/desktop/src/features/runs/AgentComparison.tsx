@@ -31,6 +31,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
       claudeCode: said("Te pide permiso (Permitir una vez / Rechazar)."),
       codex: said("Te pide permiso (Permitir una vez / Rechazar)."),
       codexLocal: said("Como Codex: te pide permiso."),
+      claudeCodeApiKey: said("Como Claude Code: te pide permiso."),
     },
   },
   {
@@ -43,6 +44,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
         "Lee sin preguntar, también fuera del worktree, salvo los datos de la app (fila siguiente).",
       ),
       codexLocal: said("Como Codex."),
+      claudeCodeApiKey: said("Como Claude Code."),
     },
   },
   {
@@ -57,6 +59,9 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codexLocal: fromCode(
         "El mismo perfil de permisos que Codex; con el modelo local no se ha comprobado aparte.",
       ),
+      claudeCodeApiKey: said(
+        "Como Claude Code: el mismo sandbox en macOS; en Windows, sin sandbox.",
+      ),
     },
   },
   {
@@ -67,6 +72,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
         "Su turno se detiene: Codex no admite «rechazar y continuar» al escribir archivos.",
       ),
       codexLocal: said("Como Codex: su turno se detiene."),
+      claudeCodeApiKey: said("Como Claude Code: el agente sigue con su turno."),
     },
   },
   {
@@ -77,6 +83,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codexLocal: said(
         "El modelo solo se consulta en tu equipo. Codex, por su cuenta, se conecta a github.com y a chatgpt.com para sus plugins (observado); la app no puede impedirlo.",
       ),
+      claudeCodeApiKey: said("Como Claude Code: no comprobado."),
     },
   },
   {
@@ -91,6 +98,24 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codexLocal: said(
         "Otra carpeta propia de la app, solo para modelos locales y sin tu cuenta de Codex: no se lanza si contiene credenciales. No recibe subagentes del Equipo.",
       ),
+      claudeCodeApiKey: said(
+        "Como Claude Code, pero sin tu sesión iniciada: recibe la clave de API del llavero del sistema en su entorno (un comando que apruebes podría leerla).",
+      ),
+    },
+  },
+  {
+    topic: "Quién paga",
+    values: {
+      claudeCode: said(
+        "Tu sesión de Claude Code: puede consumir tu suscripción o tu saldo.",
+      ),
+      codex: said(
+        "La sesión de la carpeta de Codex de la app: puede consumir tu suscripción o tu saldo de OpenAI.",
+      ),
+      codexLocal: said("Ningún proveedor: el modelo corre en tu equipo."),
+      claudeCodeApiKey: said(
+        "Tu clave de API de Anthropic: se cobra en tu cuenta de Anthropic, no en tu suscripción. La app pide al adaptador que no use una suscripción: si la clave no vale, el intento falla.",
+      ),
     },
   },
   {
@@ -99,6 +124,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
       claudeCode: said("No comprobado."),
       codex: fromCode("Una, para poner título a la sesión."),
       codexLocal: said("No comprobado."),
+      claudeCodeApiKey: said("No comprobado."),
     },
   },
   {
@@ -113,6 +139,9 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codexLocal: said(
         `Como Codex: tokens sí, coste no (${NOT_AVAILABLE}); el tope de gasto no se aplica.`,
       ),
+      claudeCodeApiKey: said(
+        "Como Claude Code: tokens y coste estimado. El tope de gasto es obligatorio: sin tope no se puede iniciar.",
+      ),
     },
   },
   {
@@ -121,16 +150,29 @@ export const AGENT_COMPARISON: readonly Row[] = [
       claudeCode: said("No disponible en la app."),
       codex: said("No disponible en la app."),
       codexLocal: said("No disponible en la app."),
+      claudeCodeApiKey: said("No disponible en la app."),
     },
   },
 ];
 
-const AGENTS: readonly AcpAgent[] = ["claudeCode", "codex", "codexLocal"];
+const AGENTS: readonly AcpAgent[] = [
+  "claudeCode",
+  "claudeCodeApiKey",
+  "codex",
+  "codexLocal",
+];
 
 /** Tabla accesible (cabeceras de fila y columna) con las diferencias entre agentes. */
 export function AgentComparison() {
   return (
-    <div className="agent-compare">
+    // Con cuatro columnas, en una ventana estrecha la tabla se desplaza: la región se enfoca
+    // para poder desplazarla con el teclado.
+    <div
+      className="agent-compare"
+      role="region"
+      aria-label="Comparación de agentes"
+      tabIndex={0}
+    >
       <table>
         <caption>Qué admite cada agente en la app</caption>
         <thead>

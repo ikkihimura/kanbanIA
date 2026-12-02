@@ -16,7 +16,7 @@ export const COST_LIMIT_ERROR =
 
 /** El agente informa una estimación, y no todos lo hacen. */
 export const COST_LIMIT_HINT =
-  "Entre 0,01 y 1000 USD; vacío = sin tope. Se compara con el coste estimado que informa el agente (no es una factura). Codex no informa coste: con Codex el tope no se aplica.";
+  "Entre 0,01 y 1000 USD; vacío = sin tope. Se compara con el coste estimado que informa el agente (no es una factura). Codex no informa coste: con Codex el tope no se aplica. Claude Code con clave de API lo exige.";
 
 export type ParsedCostLimit =
   { ok: true; micros: number | null } | { ok: false };

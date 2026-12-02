@@ -25,6 +25,7 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   updateRunSettings: vi.fn(),
   checkAcpAdapter: vi.fn(),
   getCodexHomeStatus: vi.fn(),
+  getApiKeyStatus: vi.fn(),
   setUnsavedChanges: vi.fn(),
 }));
 
@@ -152,6 +153,7 @@ async function permissions() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocked.getApiKeyStatus.mockResolvedValue({ configured: false });
   mocked.getCodexHomeStatus.mockResolvedValue({
     path: "/datos/codex-home",
     signedIn: false,

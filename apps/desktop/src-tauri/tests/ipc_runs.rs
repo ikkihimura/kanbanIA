@@ -1591,3 +1591,70 @@ fn local_model_check_through_ipc() {
     assert_eq!(cleared["localModelBaseUrl"], Value::Null);
     assert_eq!(cleared["localModelName"], Value::Null);
 }
+
+/// HU-039 (CA-2): la clave de API se guarda, se sustituye y se borra por IPC con un almacén en
+/// memoria inyectado (nunca el llavero real); el estado solo dice si hay una; los errores no la
+/// repiten; nada llega a la base.
+#[test]
+fn api_key_through_ipc() {
+    let data = tempfile::tempdir().unwrap();
+    let app = build_app(data.path());
+    let memory = kanbania_desktop_lib::SecretStoreState::memory();
+    app.manage(memory.clone());
+    let key = "sk-ant-api03-CLAVEFICTICIA0123456789abcdefXYZ_-ficticia";
+
+    let status = invoke(&app, "get_api_key_status", json!({})).unwrap();
+    assert_eq!(status, json!({ "configured": false }));
+    let rejected = invoke(
+        &app,
+        "set_anthropic_api_key",
+        json!({ "input": { "key": "sk-proj-no-es-de-anthropic-0123456789" } }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (rejected["code"].as_str(), rejected["field"].as_str()),
+        (Some("validation"), Some("key"))
+    );
+    assert!(!rejected.to_string().contains("no-es-de-anthropic"));
+    // Un campo de más (p. ej. un `requestId`) se rechaza: la entrada solo admite la clave.
+    assert!(
+        invoke(
+            &app,
+            "set_anthropic_api_key",
+            json!({ "input": { "key": key, "requestId": "r" } }),
+        )
+        .is_err()
+    );
+    let saved = invoke(
+        &app,
+        "set_anthropic_api_key",
+        json!({ "input": { "key": format!(" {key} ") } }),
+    )
+    .unwrap();
+    assert_eq!(saved, json!({ "configured": true }));
+    let status = invoke(&app, "get_api_key_status", json!({})).unwrap();
+    assert_eq!(status, json!({ "configured": true }));
+    assert!(!status.to_string().contains("sk-ant"));
+    let account = kanbania_core::features::api_keys::anthropic_account(data.path());
+    assert_eq!(memory.0.get(&account).unwrap().unwrap().expose(), key);
+    let deleted = invoke(&app, "delete_anthropic_api_key", json!({})).unwrap();
+    assert_eq!(deleted, json!({ "configured": false }));
+    assert_eq!(memory.0.get(&account).unwrap(), None);
+    // Nada en la base ni en el resto del directorio de datos.
+    let mut pending = vec![data.path().to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            } else {
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                assert!(
+                    !bytes.windows(key.len()).any(|w| w == key.as_bytes()),
+                    "{:?}",
+                    entry.path()
+                );
+            }
+        }
+    }
+}

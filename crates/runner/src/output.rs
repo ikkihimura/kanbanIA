@@ -130,6 +130,79 @@ pub struct OutputLog {
     participants_hook: Option<ParticipantsHook>,
     /// Ya se anotó que la foto de participantes no se pudo guardar.
     participants_failed: bool,
+    /// Secretos que nunca se escriben (HU-039): se sustituyen por `[oculto]` en toda línea y en
+    /// la foto de participantes.
+    scrub: Scrub,
+}
+
+/// Valores secretos que el registro sustituye; `Debug` no los muestra.
+#[derive(Default)]
+struct Scrub(Vec<zeroize::Zeroizing<String>>);
+
+impl std::fmt::Debug for Scrub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Scrub({} valores)", self.0.len())
+    }
+}
+
+impl Scrub {
+    /// Valores literales y, además, todo lo que tenga forma de clave de Anthropic
+    /// ([`mask_anthropic_keys`]).
+    fn apply<'a>(&self, text: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+        let mut text = text;
+        for secret in &self.0 {
+            if text.contains(secret.as_str()) {
+                text =
+                    std::borrow::Cow::Owned(text.replace(secret.as_str(), crate::redact::REDACTED));
+            }
+        }
+        mask_anthropic_keys(text)
+    }
+}
+
+/// Prefijo de las claves de API de Anthropic.
+const ANTHROPIC_KEY_PREFIX: &str = "sk-ant-";
+/// Caracteres tras el prefijo a partir de los que se tapa (un trozo cortado de una clave, o la
+/// de otra cuenta, también).
+const MIN_MASKED_KEY_CHARS: usize = 4;
+
+fn is_key_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// HU-039: sustituye por `[oculto]` todo `sk-ant-[A-Za-z0-9_-]{4,}` (el prefijo y todos los
+/// caracteres de clave que lo siguen), en cualquier flujo de la salida y en la foto de
+/// participantes. Sin coincidencias devuelve el texto sin copiarlo.
+pub(crate) fn mask_anthropic_keys(text: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    if !text.contains(ANTHROPIC_KEY_PREFIX) {
+        return text;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(found) = text[search..].find(ANTHROPIC_KEY_PREFIX) {
+        let start = search + found;
+        let body = start + ANTHROPIC_KEY_PREFIX.len();
+        let end = body
+            + bytes[body..]
+                .iter()
+                .take_while(|b| is_key_char(**b))
+                .count();
+        if end - body >= MIN_MASKED_KEY_CHARS {
+            out.push_str(&text[copied..start]);
+            out.push_str(crate::redact::REDACTED);
+            copied = end;
+            changed = true;
+        }
+        search = end;
+    }
+    if !changed {
+        return text;
+    }
+    out.push_str(&text[copied..]);
+    std::borrow::Cow::Owned(out)
 }
 
 impl OutputLog {
@@ -153,6 +226,7 @@ impl OutputLog {
             stats: OutputStats::default(),
             participants_hook: None,
             participants_failed: false,
+            scrub: Scrub::default(),
         };
         log.open_next()?;
         Ok(log)
@@ -173,6 +247,17 @@ impl OutputLog {
         self.write_record(Stream::Agent, Some(kind), None, text.as_bytes(), 0);
     }
 
+    /// Nunca escribir este valor (HU-039: la clave de API del agente): en cualquier línea y en
+    /// la foto de participantes se sustituye por `[oculto]`. Valores de menos de 8 caracteres se
+    /// ignoran (taparían texto normal).
+    pub fn scrub_secret(&mut self, secret: &str) {
+        if secret.len() >= 8 {
+            self.scrub
+                .0
+                .push(zeroize::Zeroizing::new(secret.to_owned()));
+        }
+    }
+
     /// Aviso tras cada foto nueva de los participantes.
     pub fn on_participants(&mut self, hook: ParticipantsHook) {
         self.participants_hook = Some(hook);
@@ -184,7 +269,12 @@ impl OutputLog {
     /// una vez en `sys`; la siguiente foto lo vuelve a intentar.
     pub(crate) fn write_participants(&mut self, bytes: &[u8]) {
         let _ = self.flush();
-        if crate::roster::write(&self.dir, bytes).is_ok() {
+        let scrubbed = match std::str::from_utf8(bytes) {
+            Ok(text) => self.scrub.apply(std::borrow::Cow::Borrowed(text)),
+            // La foto la forma el cliente en JSON (UTF-8): otra cosa no se guarda.
+            Err(_) => std::borrow::Cow::Borrowed(""),
+        };
+        if !scrubbed.is_empty() && crate::roster::write(&self.dir, scrubbed.as_bytes()).is_ok() {
             if let Some(hook) = &self.participants_hook {
                 (hook.0)();
             }
@@ -219,13 +309,15 @@ impl OutputLog {
         if stream == Stream::Agent && kind.is_none() {
             return;
         }
-        let text = String::from_utf8_lossy(bytes);
+        let text = self.scrub.apply(String::from_utf8_lossy(bytes));
         let (text, extra_cut) = truncate_at_char(&text, MAX_LINE_BYTES);
+        // Tras cortar, un trozo de clave al final de la línea también se tapa.
+        let text = mask_anthropic_keys(std::borrow::Cow::Borrowed(text));
         let cut_bytes = already_cut + extra_cut as u64;
         let line = OutputLine {
             time_ms: now_ms(),
             stream,
-            text: text.to_owned(),
+            text: text.into_owned(),
             cut: cut_bytes > 0,
             kind,
             participant,
@@ -610,6 +702,48 @@ mod tests {
         let missing = read_tail(&dir.path().join("no-existe"), 10).unwrap();
         assert!(missing.lines.is_empty());
     }
+
+    #[test]
+    fn anthropic_keys_are_masked_even_when_cut() {
+        use std::borrow::Cow;
+        let mask = |text: &str| mask_anthropic_keys(Cow::Borrowed(text)).into_owned();
+        assert_eq!(mask("sin claves"), "sin claves");
+        assert_eq!(mask("k=sk-ant-api03-AbC_d-9 fin"), "k=[oculto] fin");
+        assert_eq!(mask("sk-ant-abcd"), "[oculto]");
+        assert_eq!(
+            mask("dos sk-ant-aaaa y sk-ant-bbbb."),
+            "dos [oculto] y [oculto]."
+        );
+        // Menos de 4 caracteres tras el prefijo: no es una clave (ni un trozo útil).
+        assert_eq!(mask("sk-ant-abc"), "sk-ant-abc");
+        assert_eq!(mask("sk-ant-"), "sk-ant-");
+
+        // Una clave partida por el límite de 4 KiB de una línea: el trozo que queda se tapa.
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = OutputLog::create(dir.path()).unwrap();
+        let key = "sk-ant-api03-CLAVEFICTICIA0123456789abcdefXYZ_-ficticia";
+        let padding = "x".repeat(MAX_LINE_BYTES - 20);
+        for stream in [Stream::Stdout, Stream::Stderr, Stream::System] {
+            log.write_line(stream, format!("{padding}{key} resto").as_bytes(), 0);
+        }
+        log.write_agent(AgentKind::Message, &format!("{padding}{key}"));
+        // Así llega una línea que ya cortó quien lee la tubería.
+        let cut = &format!("{padding}{key}")[..MAX_LINE_BYTES];
+        log.write_line(Stream::Stderr, cut.as_bytes(), 100);
+        log.finish();
+        let tail = read_tail(dir.path(), 100).unwrap();
+        assert_eq!(tail.lines.len(), 5);
+        for line in &tail.lines {
+            assert!(
+                line.text.contains(REDACTED_FOR_TESTS),
+                "{:?}",
+                &line.text[line.text.len() - 30..]
+            );
+            assert!(!line.text.contains("api03"));
+        }
+    }
+
+    const REDACTED_FOR_TESTS: &str = crate::redact::REDACTED;
 
     #[test]
     fn agent_lines_carry_their_kind() {

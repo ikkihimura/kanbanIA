@@ -234,6 +234,13 @@ pub enum RunFailure {
     /// HU-037: el servicio responde, pero no con una lista de modelos compatible con la API de
     /// OpenAI.
     LocalModelInvalidResponse,
+    /// HU-039: Claude Code con clave de API sin tope de gasto en el intento (no debería pasar:
+    /// `start_run` ya lo exige; se vuelve a comprobar al despachar).
+    CostLimitRequired,
+    /// HU-039: no hay clave de API de Anthropic en el llavero (o la guardada no es válida).
+    ApiKeyMissing,
+    /// HU-039: no se pudo leer el llavero del sistema (bloqueado, acceso denegado…).
+    ApiKeyUnavailable,
 }
 
 impl RunFailure {
@@ -254,7 +261,7 @@ impl RunFailure {
                 "No se pudo crear el worktree del intento. Consulta el registro del intento."
             }
             Self::SpawnFailed => "No se pudo lanzar el proceso.",
-            Self::AdapterSpawnFailed(AcpAgent::ClaudeCode) => {
+            Self::AdapterSpawnFailed(AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey) => {
                 "No se pudo lanzar el adaptador de Claude Code configurado. Consulta el registro \
                  del intento."
             }
@@ -277,6 +284,10 @@ impl RunFailure {
             Self::AgentAuthRequired(AcpAgent::Codex) => {
                 "Codex necesita iniciar sesión en la carpeta de Codex de la app: usa el comando \
                  que muestra Sistema → Ejecuciones."
+            }
+            Self::AgentAuthRequired(AcpAgent::ClaudeCodeApiKey) => {
+                "Claude Code no aceptó la clave de API (o habría usado una suscripción, que este \
+                 agente nunca usa): revisa la clave en Sistema → Ejecuciones."
             }
             Self::AgentAuthRequired(AcpAgent::CodexLocal) => {
                 "Codex pidió iniciar sesión pese a usar el modelo local: la app no inicia sesión \
@@ -304,7 +315,7 @@ impl RunFailure {
                  o el menú Inicio con Node de nvm): indica la ruta de node en Sistema → \
                  Ejecuciones."
             }
-            Self::AdapterMissing(AcpAgent::ClaudeCode) => {
+            Self::AdapterMissing(AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey) => {
                 "No se encontró el adaptador de Claude Code configurado o no es ejecutable."
             }
             Self::AdapterMissing(AcpAgent::Codex | AcpAgent::CodexLocal) => {
@@ -314,7 +325,9 @@ impl RunFailure {
                 "El repositorio contiene configuración de Codex (.codex/), que podría saltarse los \
                  permisos o lanzar programas: la app no ejecuta Codex en él."
             }
-            Self::AgentConfigInCodexHome(AcpAgent::Codex | AcpAgent::ClaudeCode) => {
+            Self::AgentConfigInCodexHome(
+                AcpAgent::Codex | AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey,
+            ) => {
                 "La carpeta de Codex de la app contiene configuración (config.toml, reglas, \
                  AGENTS.md…) que podría saltarse los permisos: bórrala o vuelve a crear la \
                  carpeta e inicia sesión de nuevo."
@@ -335,7 +348,19 @@ impl RunFailure {
                 "El servicio local no respondió con una lista de modelos compatible con la API \
                  de OpenAI (GET /models)."
             }
-            Self::AgentConfigInRepository(AcpAgent::ClaudeCode) => {
+            Self::CostLimitRequired => {
+                "Claude Code con clave de API necesita un tope de gasto: prepara un intento \
+                 nuevo con tope."
+            }
+            Self::ApiKeyMissing => {
+                "No hay una clave de API de Anthropic guardada: añádela en Sistema → \
+                 Ejecuciones y vuelve a intentarlo."
+            }
+            Self::ApiKeyUnavailable => {
+                "No se pudo leer la clave de API del llavero del sistema (bloqueado o acceso \
+                 denegado). Vuelve a intentarlo."
+            }
+            Self::AgentConfigInRepository(AcpAgent::ClaudeCode | AcpAgent::ClaudeCodeApiKey) => {
                 "El repositorio contiene configuración del agente que podría saltarse los \
                  permisos: la app no lo ejecuta en él."
             }
@@ -546,7 +571,10 @@ async fn prepare(
     let settings = load_settings(conn).await?;
     let executor = match executor {
         RunExecutor::TestProcess { scenario } => DispatchExecutor::TestProcess(scenario),
-        RunExecutor::ClaudeAcp | RunExecutor::CodexAcp | RunExecutor::CodexLocal => {
+        RunExecutor::ClaudeAcp
+        | RunExecutor::CodexAcp
+        | RunExecutor::CodexLocal
+        | RunExecutor::ClaudeApiKey => {
             let Some(agent) = executor.acp_agent() else {
                 return Err(CoreError::Database(sqlx::Error::Decode(
                     "ejecutor ACP sin agente".into(),
@@ -558,6 +586,12 @@ async fn prepare(
                     RunFailure::AdapterMissing(agent).reason().to_owned(),
                 ));
             };
+            // HU-039: sin tope no se lanza nunca con clave de API.
+            if agent == AcpAgent::ClaudeCodeApiKey && run.cost_limit_usd_micros.is_none() {
+                return Ok(Prepared::Rejected(
+                    RunFailure::CostLimitRequired.reason().to_owned(),
+                ));
+            }
             // HU-037: la persona pudo quitar la URL o el modelo después de pedir el inicio.
             let local_model = if agent == AcpAgent::CodexLocal {
                 let Some(target) = settings.local_model() else {
@@ -572,7 +606,7 @@ async fn prepare(
             let snapshot = load_snapshot(conn, &run.id).await?;
             // Solo Claude Code recibe definiciones de subagentes (Codex: `multi_agent`
             // desactivado, HU-030).
-            let subagents: Vec<DispatchSubagent> = if agent == AcpAgent::ClaudeCode {
+            let subagents: Vec<DispatchSubagent> = if agent.is_claude() {
                 snapshot
                     .subagents
                     .iter()
