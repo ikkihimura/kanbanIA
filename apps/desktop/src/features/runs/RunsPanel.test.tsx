@@ -210,6 +210,8 @@ function runSettings(defaultCostLimitUsdMicros: number | null): RunSettings {
     approvalNotifications: false,
     retentionDays: 30,
     defaultCostLimitUsdMicros,
+    localModelBaseUrl: null,
+    localModelName: null,
     revision: 1,
   };
 }

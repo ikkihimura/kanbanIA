@@ -469,6 +469,8 @@ describe("Sistema → Ejecuciones: notificaciones de permisos", () => {
       approvalNotifications: false,
       retentionDays: 30,
       defaultCostLimitUsdMicros: null,
+      localModelBaseUrl: null,
+      localModelName: null,
       revision: 1,
       ...overrides,
     };
@@ -508,6 +510,8 @@ describe("Sistema → Ejecuciones: notificaciones de permisos", () => {
       approvalNotifications: true,
       retentionDays: 30,
       defaultCostLimitUsdMicros: null,
+      localModelBaseUrl: null,
+      localModelName: null,
     });
     expect(
       await screen.findByText("✓ Configuración guardada."),

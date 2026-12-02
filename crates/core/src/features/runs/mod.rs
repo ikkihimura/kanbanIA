@@ -27,6 +27,8 @@
 //!   registra lo que el agente declaró al negociar (`record_acp_session`, evento
 //!   `acp_session`) y termina con motivos del núcleo (`RunFailure`, `RunOutcome`), nunca
 //!   con texto del agente.
+//! - Modelos locales (HU-037, `local_model`): URL de loopback y nombre del modelo en
+//!   `run_settings`; Codex con su carpeta propia (`codex-local-home`) contra ese servicio.
 //! - Node (HU-026, `node`): ruta opcional de `node` en `run_settings` (validada igual), que el
 //!   supervisor antepone al `PATH` de los adaptadores; sugerencias sin ejecutar nada.
 //! - Aprobaciones (HU-020, `approval`): peticiones de permiso del agente que decide una persona
@@ -44,6 +46,7 @@ mod execution_views;
 mod get;
 mod git_head;
 mod list;
+mod local_model;
 mod node;
 mod retention;
 mod run;
@@ -79,6 +82,12 @@ pub use get::{
     MAX_DETAIL_EVENTS, RunDetail, RunEventRecord, RunStartRequest, get_run, run_snapshot_subagents,
 };
 pub use list::list_story_runs;
+pub use local_model::{
+    CODEX_LOCAL_HOME_DIR, LocalModelCheck, LocalModelEndpoint, LocalModelProbe, LocalModelStatus,
+    LocalModelTarget, LoopbackHost, MAX_LISTED_LOCAL_MODELS, MAX_LOCAL_MODEL_NAME_CHARS,
+    MAX_LOCAL_MODEL_URL_CHARS, codex_local_home, is_valid_local_model_name,
+    parse_local_model_base_url, validate_local_model_name,
+};
 pub use node::{MAX_NODE_CANDIDATES, NodeCandidate, NodeSearchRoots, find_node_candidates};
 pub use retention::{
     CleanRunInput, CleanRunResult, CleanupRecord, CleanupTarget, DiskUsage, MAX_RETENTION_ITEMS,
@@ -91,7 +100,7 @@ pub use run::{RunState, RunSummary, RunUsage};
 pub use settings::{
     CostLimitChange, MAX_ADAPTER_PATH_CHARS, MAX_CONCURRENCY, MAX_COST_LIMIT_USD_MICROS,
     MAX_RETENTION_DAYS, MAX_TIMEOUT_MINUTES, MIN_CONCURRENCY, MIN_COST_LIMIT_USD_MICROS,
-    MIN_RETENTION_DAYS, MIN_TIMEOUT_MINUTES, RunSettings, UpdateRunSettingsInput,
+    MIN_RETENTION_DAYS, MIN_TIMEOUT_MINUTES, RunSettings, TextChange, UpdateRunSettingsInput,
     check_adapter_path, check_node_path, get_run_settings, update_run_settings,
 };
 pub use snapshot::{

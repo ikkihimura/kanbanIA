@@ -87,6 +87,8 @@ async fn retention_days_are_configurable() {
         approval_notifications: false,
         retention_days: days,
         default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+        local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+        local_model_name: kanbania_core::features::runs::TextChange::Keep,
     };
     for bad in [0, 3651, -1] {
         let error = update_run_settings(&store, &Actor::Human, &input(Some(bad), current.revision))

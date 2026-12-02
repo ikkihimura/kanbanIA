@@ -225,6 +225,8 @@ impl Env {
                 retention_days: None,
                 approval_notifications,
                 default_cost_limit_usd_micros: CostLimitChange::Keep,
+                local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+                local_model_name: kanbania_core::features::runs::TextChange::Keep,
             },
         )
         .await
@@ -248,6 +250,8 @@ impl Env {
                 approval_notifications: current.approval_notifications,
                 retention_days: None,
                 default_cost_limit_usd_micros: CostLimitChange::Keep,
+                local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+                local_model_name: kanbania_core::features::runs::TextChange::Keep,
             },
         )
         .await
@@ -3375,4 +3379,443 @@ async fn a_burst_of_usage_updates_is_recorded_in_a_few_writes() {
     // 300 actualizaciones: con una escritura por cada una habría 300 eventos.
     assert!(events.len() < 30, "{} eventos de uso", events.len());
     assert_eq!(env.agent_lines(&run, RunOutputKind::Usage).len(), 300);
+}
+
+// --- HU-037: modelos locales -----------------------------------------------------------------
+
+/// Respuesta del servicio de modelos de prueba.
+#[derive(Clone)]
+enum ModelReply {
+    /// 200 con este cuerpo.
+    Body(String),
+    /// Una redirección (nunca se sigue).
+    Redirect,
+    /// Acepta la conexión y no responde nunca.
+    Hang,
+    /// 200 con un cuerpo de más de 1 MiB.
+    Oversize,
+}
+
+/// Servicio HTTP de prueba en loopback que imita `GET /v1/models` (HU-037). Guarda la cabecera
+/// de cada petición recibida.
+struct ModelServer {
+    port: u16,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ModelServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ModelServer {
+    async fn start(reply: ModelReply) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let reply = reply.clone();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0_u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&head).into_owned());
+                    let response = match reply {
+                        ModelReply::Hang => {
+                            tokio::time::sleep(Duration::from_secs(600)).await;
+                            return;
+                        }
+                        ModelReply::Redirect => "HTTP/1.1 302 Found\r\nLocation: http://example.com/v1/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned().into_bytes(),
+                        ModelReply::Body(body) => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .into_bytes(),
+                        ModelReply::Oversize => {
+                            let body = format!(r#"{{"data":[{{"id":"qwen3:0.6b"}}],"x":"{}"}}"#, "a".repeat(1024 * 1024));
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .into_bytes()
+                        }
+                    };
+                    let _ = stream.write_all(&response).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Self {
+            port,
+            requests,
+            task,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Lista de modelos al estilo de Ollama.
+fn models_body(ids: &[&str]) -> String {
+    let data: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| serde_json::json!({ "id": id, "object": "model", "owned_by": "library" }))
+        .collect();
+    serde_json::json!({ "object": "list", "data": data }).to_string()
+}
+
+/// Un puerto de loopback en el que no escucha nadie.
+async fn closed_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+impl Env {
+    /// URL y modelo locales (HU-037), sin tocar el resto de la configuración.
+    async fn set_local_model(&self, url: &str, model: &str) {
+        use kanbania_core::features::runs::TextChange;
+        let current = get_run_settings(&self.store).await.unwrap();
+        update_run_settings(
+            &self.store,
+            &Actor::Human,
+            &UpdateRunSettingsInput {
+                expected_revision: current.revision,
+                max_concurrency: current.max_concurrency,
+                timeout_minutes: current.timeout_minutes,
+                claude_acp_path: current.claude_acp_path.clone(),
+                codex_acp_path: current.codex_acp_path.clone(),
+                node_path: current.node_path.clone(),
+                approval_notifications: current.approval_notifications,
+                retention_days: None,
+                default_cost_limit_usd_micros: CostLimitChange::Keep,
+                local_model_base_url: TextChange::Set(url.into()),
+                local_model_name: TextChange::Set(model.into()),
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// HU-037 (CA-1): Codex con modelo local pasa la comprobación previa contra el servicio de
+/// prueba y se lanza con el adaptador de Codex, su propia carpeta (`codex-local-home`, con el
+/// `config.toml` de la app y sin `auth.json`), `CODEX_CONFIG` con el proveedor local, el modelo y
+/// el perfil de permisos `kanbania` (HU-023), el modo `read-only` y ninguna variable
+/// `OPENAI_*` (el agente falso termina con error si no). Nunca toca `codex-home`.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_local_runs_with_its_own_home_and_the_local_provider() {
+    let server = ModelServer::start(ModelReply::Body(models_body(&["otro", "qwen3:0.6b"]))).await;
+    let env = Env::new().await;
+    env.set_local_model(&server.url(), "qwen3:0.6b").await;
+    let log = env.base.join("registro del falso.txt");
+    let (run, detail) = env
+        .scenario_as(
+            RunExecutor::CodexLocal,
+            &["ok", "--log", log.to_str().unwrap()],
+        )
+        .await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    let lines = received(&log);
+    let home = env.data_dir.join("codex-local-home");
+    assert!(
+        lines.contains(&format!("codex_home: {}", home.display())),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&format!("home: {}", home.join("home").display())),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&format!("modelo_local: qwen3:0.6b en {}", server.url())),
+        "{lines:?}"
+    );
+    // Proxy agujero negro salvo loopback (el agente falso comprueba los valores exactos).
+    assert!(
+        lines.contains(&"proxy: agujero negro salvo loopback".to_owned()),
+        "{lines:?}"
+    );
+    // El perfil de permisos de HU-023 (el agente falso lo exige en `session/new`).
+    assert!(lines.iter().any(|l| l.starts_with("perfil: ")), "{lines:?}");
+    let names = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("entorno: "))
+        .unwrap();
+    assert!(
+        !names.split(',').any(|n| n.starts_with("OPENAI_")),
+        "{names}"
+    );
+    // Sesión: modo de Codex y el modelo que declara el agente.
+    let sessions = sessions(&detail);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].mode.as_deref(), Some("read-only"));
+    assert_eq!(sessions[0].model.as_deref(), Some("qwen3:0.6b[medium]"));
+    // La carpeta propia: con el `config.toml` de la app; sin credenciales; `codex-home` intacta.
+    let toml = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(
+        toml.contains("cli_auth_credentials_store = \"file\""),
+        "{toml}"
+    );
+    assert!(
+        toml.contains("model_provider = \"kanbania-local\""),
+        "{toml}"
+    );
+    assert!(!home.join("auth.json").exists());
+    assert!(!env.data_dir.join("codex-home").exists());
+    // La comprobación previa: una sola petición `GET /v1/models` con el `Host` de la URL.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].starts_with("GET /v1/models HTTP/1.1\r\n"),
+        "{requests:?}"
+    );
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains(&format!("host: 127.0.0.1:{}\r\n", server.port)),
+        "{requests:?}"
+    );
+    assert!(!requests[0].to_ascii_lowercase().contains("authorization"));
+    let system = env.texts(&run, RunOutputStream::System);
+    assert!(
+        system
+            .iter()
+            .any(|l| l.contains("El servicio local responde y tiene el modelo.")),
+        "{system:?}"
+    );
+    assert!(
+        system
+            .iter()
+            .any(|l| l.starts_with("Codex con modelo local usa su propia carpeta")),
+        "{system:?}"
+    );
+}
+
+/// HU-037 (CA-2): si el servicio no responde, no tiene el modelo o no responde con una lista
+/// válida (también una redirección, que nunca se sigue), el intento falla antes de crear el
+/// worktree y de lanzar el adaptador, con un motivo del núcleo que dice qué falta.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_model_is_checked_before_creating_the_worktree() {
+    let env = Env::new().await;
+    let closed = closed_port().await;
+    let missing = ModelServer::start(ModelReply::Body(models_body(&["llama3.2"]))).await;
+    let garbage = ModelServer::start(ModelReply::Body("<html>no</html>".into())).await;
+    let redirect = ModelServer::start(ModelReply::Redirect).await;
+    let cases = [
+        (
+            format!("http://127.0.0.1:{closed}/v1"),
+            format!(
+                "El servicio del modelo local no responde en http://127.0.0.1:{closed}/v1. \
+                 Arráncalo (p. ej. `docker start kanbania-ollama`) y vuelve a intentarlo."
+            ),
+        ),
+        (
+            missing.url(),
+            format!(
+                "El servicio local de {} no tiene el modelo qwen3:0.6b: descárgalo o corrige el \
+                 nombre en Sistema → Ejecuciones.",
+                missing.url()
+            ),
+        ),
+        (
+            garbage.url(),
+            format!(
+                "El servicio de {} no respondió con una lista de modelos compatible (GET \
+                 /models): comprueba la URL (p. ej. que termine en /v1).",
+                garbage.url()
+            ),
+        ),
+        (
+            redirect.url(),
+            format!(
+                "El servicio de {} no respondió con una lista de modelos compatible (GET \
+                 /models): comprueba la URL (p. ej. que termine en /v1).",
+                redirect.url()
+            ),
+        ),
+    ];
+    for (url, reason) in cases {
+        env.set_local_model(&url, "qwen3:0.6b").await;
+        let log = env.base.join(format!("falso-{}.txt", url.len()));
+        let (run, detail) = env
+            .scenario_as(
+                RunExecutor::CodexLocal,
+                &["ok", "--log", log.to_str().unwrap()],
+            )
+            .await;
+        assert_failed(&detail, &reason);
+        assert!(detail.worktree.is_none(), "{url}: se creó el worktree");
+        assert!(!log.exists(), "{url}: se lanzó el adaptador");
+        let system = env.texts(&run, RunOutputStream::System);
+        assert!(
+            system
+                .iter()
+                .any(|l| l.starts_with("Comprobando el servicio del modelo local")),
+            "{system:?}"
+        );
+    }
+    // La redirección no se siguió.
+    assert_eq!(redirect.requests().len(), 1);
+}
+
+/// HU-037: la comprobación de bajo nivel acota el tiempo y el tamaño del cuerpo y solo habla con
+/// loopback (`localhost` = `127.0.0.1` y después `::1`, sin resolver nombres).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_model_probe_is_bounded() {
+    use kanbania_core::features::runs::{LocalModelProbe, parse_local_model_base_url};
+    use kanbania_runner::local_model::{ModelsProbe, probe_models_with_timeout};
+    use kanbania_runner::supervisor::probe_local_model;
+
+    let hang = ModelServer::start(ModelReply::Hang).await;
+    let endpoint = parse_local_model_base_url(&hang.url()).unwrap();
+    let started = Instant::now();
+    let probe = probe_models_with_timeout(
+        &endpoint.socket_addrs(),
+        &endpoint.host_header(),
+        &endpoint.models_path(),
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(probe, ModelsProbe::NotResponding);
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    let oversize = ModelServer::start(ModelReply::Oversize).await;
+    let endpoint = parse_local_model_base_url(&oversize.url()).unwrap();
+    assert_eq!(
+        probe_local_model(&endpoint).await,
+        LocalModelProbe::InvalidResponse
+    );
+
+    let ok = ModelServer::start(ModelReply::Body(models_body(&["qwen3:0.6b"]))).await;
+    let endpoint =
+        parse_local_model_base_url(&format!("http://localhost:{}/v1/", ok.port)).unwrap();
+    assert_eq!(
+        probe_local_model(&endpoint).await,
+        LocalModelProbe::Listed(vec!["qwen3:0.6b".into()])
+    );
+    assert!(
+        ok.requests()[0]
+            .to_ascii_lowercase()
+            .contains(&format!("host: localhost:{}\r\n", ok.port))
+    );
+}
+
+/// HU-037 con el adaptador real de Codex y un modelo local (p. ej. Ollama en Docker): un
+/// intento supervisado completo, sin cuenta. No consume la suscripción (el modelo corre en el
+/// equipo), pero lanza Codex de verdad: solo con `KANBANIA_ACP_REAL_CODEX` (ruta de
+/// `codex-acp`), `KANBANIA_LOCAL_MODEL_URL` y `KANBANIA_LOCAL_MODEL_NAME`. Rechaza toda petición
+/// de permiso. Con `KANBANIA_REAL_KEEP=1` conserva la carpeta.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Codex y un modelo local: solo con KANBANIA_ACP_REAL_CODEX, KANBANIA_LOCAL_MODEL_URL y KANBANIA_LOCAL_MODEL_NAME"]
+async fn real_codex_local_completes_a_supervised_run() {
+    let (Some(adapter), Some(url), Some(model)) = (
+        std::env::var_os("KANBANIA_ACP_REAL_CODEX").map(PathBuf::from),
+        std::env::var("KANBANIA_LOCAL_MODEL_URL").ok(),
+        std::env::var("KANBANIA_LOCAL_MODEL_NAME").ok(),
+    ) else {
+        println!("Faltan variables de la prueba real del modelo local: no se ejecuta nada.");
+        return;
+    };
+    assert!(adapter.is_absolute());
+    let env = Env::new().await;
+    env.set_adapter(Some(adapter.to_str().unwrap().to_owned()))
+        .await;
+    #[cfg(unix)]
+    if let Some(node) = std::env::var_os("KANBANIA_REAL_NODE") {
+        env.set_node(Some(node.to_string_lossy().into_owned()))
+            .await;
+    }
+    env.set_local_model(&url, &model).await;
+    env.commit_file("a.txt", "El archivo A habla de manzanas.\n");
+    let mut config = env.config(&[]);
+    config.acp_limits = AcpLimits::default();
+    let supervisor = env.supervisor(config).await;
+    let note = "Responde en una frase qué es este repositorio. No edites ni crees archivos.";
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::CodexLocal,
+            Some(note.into()),
+            Vec::new(),
+            Some(10_000),
+        )
+        .await;
+    let started = Instant::now();
+    let mut rejected = 0;
+    let detail = loop {
+        let detail = env.detail(&run).await;
+        if matches!(detail.run.state, RunState::WaitingApproval) {
+            env.decide_pending(&run, ApprovalDecision::Reject).await;
+            rejected += 1;
+            supervisor.wake();
+        }
+        if detail.run.state.is_terminal() {
+            break detail;
+        }
+        assert!(started.elapsed() < Duration::from_secs(600), "sin terminar");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    supervisor.shutdown().await;
+    let system = env.texts(&run, RunOutputStream::System);
+    let messages = env.agent_lines(&run, RunOutputKind::Message);
+    let sessions = sessions(&detail);
+    println!(
+        "OBSERVADO: estado {:?}; motivo {:?}; uso {:?}; permisos rechazados {rejected}",
+        detail.run.state, detail.run.end_reason, detail.run.usage
+    );
+    println!("SESIÓN: {sessions:?}");
+    println!("SYS: {system:?}");
+    println!("MENSAJES: {messages:?}");
+    let codex_home = env.data_dir.join("codex-home");
+    let local_home = env.data_dir.join("codex-local-home");
+    let codex_home_exists = codex_home.exists();
+    let local_auth = local_home.join("auth.json").exists();
+    if std::env::var_os("KANBANIA_REAL_KEEP").is_some() {
+        println!("DATOS: {}", env.data_dir.display());
+        let Env { _dir, store, .. } = env;
+        store.close().await;
+        let _ = _dir.keep();
+    }
+    // El intento llega a terminar (con un modelo pequeño puede hacer poco: no se juzga el
+    // contenido).
+    assert!(
+        matches!(detail.run.state, RunState::Completed),
+        "{:?}",
+        detail.run
+    );
+    // El modelo declarado es el local.
+    assert_eq!(sessions.len(), 1);
+    let declared = sessions[0].model.clone().unwrap_or_default();
+    assert!(declared.starts_with(&model), "{declared}");
+    // Sin cuenta: ni `codex-home` ni credenciales en la carpeta del modelo local.
+    assert!(!codex_home_exists);
+    assert!(!local_auth);
+    // Codex no informa coste: el tope no se aplica (línea `sys`).
+    assert!(
+        system
+            .iter()
+            .any(|l| l == "Este agente no informa coste: el tope de gasto no se aplica."),
+        "{system:?}"
+    );
 }

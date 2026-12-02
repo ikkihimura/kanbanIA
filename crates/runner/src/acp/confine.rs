@@ -85,6 +85,9 @@ const KNOWN_DATA_ENTRIES: &[&str] = &[
     "backups",
     "runs",
     "codex-home",
+    // HU-037: carpeta de Codex con modelo local (denegada a los comandos de cualquier Codex y,
+    // con el resto de los datos, a Claude Code).
+    "codex-local-home",
 ];
 
 impl DataConfinement {
@@ -185,10 +188,17 @@ fn utf8(path: PathBuf) -> std::io::Result<String> {
 pub const CLAUDE_SANDBOX_AVAILABLE: bool = cfg!(target_os = "macos");
 
 /// [`super::CODEX_CONFIG`] más el perfil de permisos de la app: `extends = ":read-only"` (el
-/// mismo modo que fija el adaptador) y [`DataConfinement::codex_denied`] denegadas.
-pub fn codex_config(confinement: &DataConfinement) -> String {
+/// mismo modo que fija el adaptador) y [`DataConfinement::codex_denied`] denegadas. Con modelo
+/// local (HU-037), además el proveedor y el modelo de [`super::local_model_config`].
+pub fn codex_config(
+    confinement: &DataConfinement,
+    local_model: Option<&super::LocalModelConfig>,
+) -> String {
     let mut config: serde_json::Value =
         serde_json::from_str(super::CODEX_CONFIG).unwrap_or_else(|_| serde_json::json!({}));
+    if let (Some(local), Some(map)) = (local_model, config.as_object_mut()) {
+        map.extend(super::local_model_config(local));
+    }
     let filesystem: serde_json::Map<String, serde_json::Value> = confinement
         .codex_denied
         .iter()
@@ -254,7 +264,7 @@ mod tests {
         std::fs::create_dir_all(data.join("worktrees").join("q")).unwrap();
         std::fs::write(data.join("extra.txt"), "x").unwrap();
         let c = DataConfinement::new(&data, &worktree).unwrap();
-        let config: serde_json::Value = serde_json::from_str(&codex_config(&c)).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&codex_config(&c, None)).unwrap();
         assert_eq!(config["default_permissions"], "kanbania");
         let profile = &config["permissions"]["kanbania"];
         assert_eq!(profile["extends"], ":read-only");
@@ -265,6 +275,7 @@ mod tests {
             root.join("service.json"),
             root.join("backups"),
             root.join("codex-home"),
+            root.join("codex-local-home"),
             root.join("extra.txt"),
             root.join("worktrees").join("q"),
             root.join("worktrees").join("p").join("otro"),
@@ -285,6 +296,38 @@ mod tests {
         // Lo de siempre sigue igual.
         assert_eq!(config["web_search"], "disabled");
         assert_eq!(config["features"]["remote_plugin"], false);
+        assert!(config.get("model_provider").is_none());
+        // HU-037: con modelo local, el mismo perfil más el proveedor y el modelo.
+        let local = crate::acp::LocalModelConfig {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3:0.6b".into(),
+        };
+        let with_local: serde_json::Value =
+            serde_json::from_str(&codex_config(&c, Some(&local))).unwrap();
+        let mut without = with_local.clone();
+        let map = without.as_object_mut().unwrap();
+        assert_eq!(map["check_for_update_on_startup"], false);
+        assert_eq!(map["cli_auth_credentials_store"], "file");
+        for key in [
+            "model_provider",
+            "model_providers",
+            "model",
+            "check_for_update_on_startup",
+            "cli_auth_credentials_store",
+        ] {
+            assert!(map.remove(key).is_some(), "{key}");
+        }
+        assert_eq!(without, config);
+        assert_eq!(with_local["model_provider"], "kanbania-local");
+        assert_eq!(with_local["model"], "qwen3:0.6b");
+        assert_eq!(
+            with_local["model_providers"],
+            serde_json::json!({ "kanbania-local": {
+                "name": "Modelo local",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "wire_api": "responses"
+            } })
+        );
     }
 
     /// El perfil real del sistema: sin contenido ni escritura en los datos; el worktree, sí; el

@@ -1,10 +1,12 @@
 import { useId, useState, type ReactNode } from "react";
 import type { AcpAdapterCheck } from "../../contracts/generated/AcpAdapterCheck";
 import type { AcpAgent } from "../../contracts/generated/AcpAgent";
+import type { LocalModelCheck } from "../../contracts/generated/LocalModelCheck";
 import type { NodeCandidate } from "../../contracts/generated/NodeCandidate";
 import type { RunSettings } from "../../contracts/generated/RunSettings";
 import {
   checkAcpAdapter,
+  checkLocalModel,
   findNodeCandidates,
   getCodexHomeStatus,
   getRunSettings,
@@ -38,6 +40,8 @@ type Field =
   | "timeoutMinutes"
   | "retentionDays"
   | "defaultCostLimitUsdMicros"
+  | "localModelBaseUrl"
+  | "localModelName"
   | "claudeAcpPath"
   | "codexAcpPath"
   | "nodePath";
@@ -114,6 +118,8 @@ function isRunSettings(value: unknown): value is RunSettings {
     typeof v.retentionDays === "number" &&
     (typeof v.defaultCostLimitUsdMicros === "number" ||
       v.defaultCostLimitUsdMicros === null) &&
+    (typeof v.localModelBaseUrl === "string" || v.localModelBaseUrl === null) &&
+    (typeof v.localModelName === "string" || v.localModelName === null) &&
     typeof v.revision === "number"
   );
 }
@@ -178,6 +184,9 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
   const [costLimit, setCostLimit] = useState(
     costLimitText(initial.defaultCostLimitUsdMicros),
   );
+  // Modelo local (HU-037): dirección del servicio y nombre del modelo; vacío = no configurado.
+  const [localUrl, setLocalUrl] = useState(initial.localModelBaseUrl ?? "");
+  const [localModel, setLocalModel] = useState(initial.localModelName ?? "");
   const [localErrors, setLocalErrors] = useState<
     Partial<Record<Field, UiError>>
   >({});
@@ -193,7 +202,9 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
     nodePath !== (base.nodePath ?? "") ||
     notify !== base.approvalNotifications ||
     retention !== String(base.retentionDays) ||
-    costLimit.trim() !== costLimitText(base.defaultCostLimitUsdMicros);
+    costLimit.trim() !== costLimitText(base.defaultCostLimitUsdMicros) ||
+    localUrl.trim() !== (base.localModelBaseUrl ?? "") ||
+    localModel.trim() !== (base.localModelName ?? "");
   useUnsavedChangesGuard(dirty);
 
   const touch = () => {
@@ -259,6 +270,9 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
       retentionDays,
       // Siempre se envía: `null` quita el tope (ausente lo conservaría).
       defaultCostLimitUsdMicros: defaultCostLimit.micros,
+      // Igual: se envían siempre; `null` los quita (ausentes se conservarían).
+      localModelBaseUrl: localUrl.trim() === "" ? null : localUrl.trim(),
+      localModelName: localModel.trim() === "" ? null : localModel.trim(),
     });
     if (result.ok) {
       setBase(result.value);
@@ -271,6 +285,9 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
       setNotify(result.value.approvalNotifications);
       setRetention(String(result.value.retentionDays));
       setCostLimit(costLimitText(result.value.defaultCostLimitUsdMicros));
+      // La dirección vuelve normalizada por el núcleo (p. ej. sin barra final).
+      setLocalUrl(result.value.localModelBaseUrl ?? "");
+      setLocalModel(result.value.localModelName ?? "");
       setMessage("Configuración guardada.");
     } else if (
       result.error.code === "conflict" &&
@@ -297,6 +314,8 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
     serverError.field !== "timeoutMinutes" &&
     serverError.field !== "retentionDays" &&
     serverError.field !== "defaultCostLimitUsdMicros" &&
+    serverError.field !== "localModelBaseUrl" &&
+    serverError.field !== "localModelName" &&
     serverError.field !== "claudeAcpPath" &&
     serverError.field !== "codexAcpPath" &&
     serverError.field !== "nodePath"
@@ -514,6 +533,21 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
 
       <CodexHomeSection />
 
+      <LocalModelSection
+        baseUrl={localUrl}
+        model={localModel}
+        baseUrlError={fieldError("localModelBaseUrl")}
+        modelError={fieldError("localModelName")}
+        onBaseUrlChange={(value) => {
+          setLocalUrl(value);
+          touch();
+        }}
+        onModelChange={(value) => {
+          setLocalModel(value);
+          touch();
+        }}
+      />
+
       <div className="field">
         <label className="checkbox run-settings__checkbox">
           <input
@@ -555,7 +589,12 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
             ,{" "}
             {conflict.nodePath === null
               ? "sin ruta de node"
-              : `node ${conflict.nodePath}`}{" "}
+              : `node ${conflict.nodePath}`}
+            ,{" "}
+            {conflict.localModelBaseUrl === null &&
+            conflict.localModelName === null
+              ? "sin modelo local"
+              : `modelo local ${conflict.localModelName ?? "sin nombre"} en ${conflict.localModelBaseUrl ?? "una dirección sin configurar"}`}{" "}
             y{" "}
             {conflict.approvalNotifications
               ? "con notificaciones de permisos"
@@ -605,6 +644,236 @@ interface AdapterFieldProps {
  * Ruta del adaptador ACP de un agente con su «Comprobar adaptador». Cada agente tiene su
  * propia comprobación, resultado y error: comprobar uno no toca el otro.
  */
+/** Estado de «Comprobar servicio local», siempre en texto. */
+export function describeLocalModelCheck(check: LocalModelCheck): string {
+  switch (check.status) {
+    case "ready":
+      return check.model === null
+        ? `El servicio responde en ${check.baseUrl}. Elige un modelo de la lista.`
+        : `Listo: el servicio responde en ${check.baseUrl} y tiene el modelo ${check.model}.`;
+    case "notResponding":
+      return `El servicio no responde en ${check.baseUrl}. Comprueba que está en marcha (con Docker: docker start kanbania-ollama) y que la dirección y el puerto son los suyos.`;
+    case "modelMissing":
+      return `El servicio responde en ${check.baseUrl}, pero no tiene el modelo ${check.model ?? ""}. Elige uno de la lista o descárgalo en el servicio.`;
+    case "invalidResponse":
+      return `Algo responde en ${check.baseUrl}, pero no es la lista de modelos que se esperaba. Revisa la dirección: suele terminar en /v1.`;
+  }
+}
+
+function runLocalModelCheck(input: {
+  baseUrl: string;
+  model: string;
+}): Promise<LocalModelCheck> {
+  return checkLocalModel(input);
+}
+
+interface LocalModelSectionProps {
+  baseUrl: string;
+  model: string;
+  baseUrlError: UiError | null;
+  modelError: UiError | null;
+  onBaseUrlChange: (value: string) => void;
+  onModelChange: (value: string) => void;
+}
+
+/**
+ * «Modelo local (Codex)» (HU-037): dirección del servicio y modelo, con «Comprobar servicio
+ * local», que usa lo escrito aunque no esté guardado. Los nombres de modelos que devuelve el
+ * servicio son dato no confiable: texto plano.
+ */
+function LocalModelSection({
+  baseUrl,
+  model,
+  baseUrlError,
+  modelError,
+  onBaseUrlChange,
+  onModelChange,
+}: LocalModelSectionProps) {
+  const id = useId();
+  const check = useMutation(runLocalModelCheck);
+  const [checked, setChecked] = useState<LocalModelCheck | null>(null);
+  const urlToCheck = baseUrl.trim();
+  // Un rechazo de la comprobación por el formato de un campo se muestra en ese campo.
+  const checkError = check.error;
+  const urlError =
+    baseUrlError ??
+    (checkError?.field === "localModelBaseUrl" ? checkError : null);
+  const nameError =
+    modelError ?? (checkError?.field === "localModelName" ? checkError : null);
+  const otherCheckError =
+    checkError &&
+    checkError.field !== "localModelBaseUrl" &&
+    checkError.field !== "localModelName"
+      ? checkError
+      : null;
+
+  async function handleCheck() {
+    if (urlToCheck === "") return;
+    setChecked(null);
+    const result = await check.mutate({
+      baseUrl: urlToCheck,
+      model: model.trim(),
+    });
+    if (result.ok) setChecked(result.value);
+  }
+
+  const describe = (hint: string, error: UiError | null, errorId: string) =>
+    [hint, error ? errorId : null].filter(Boolean).join(" ");
+
+  return (
+    <fieldset className="field run-settings__local">
+      <legend className="run-start__label">Modelo local (Codex)</legend>
+      <div id={`${id}-about`} className="field__hint run-settings__help">
+        <p>
+          Para ejecutar intentos con «Codex con modelo local»: Codex trabaja
+          contra un modelo que corre en tu equipo. Usa el adaptador de Codex ya
+          configurado arriba y no tu cuenta de Codex. Vacío = no configurado: no
+          se podrá elegir al iniciar.
+        </p>
+        <p>
+          Solo se admiten direcciones de tu propio equipo (127.0.0.1, localhost
+          o [::1]) con puerto: la app nunca envía nada fuera. Codex, por su
+          cuenta, se conecta a github.com y a chatgpt.com para sus plugins (lo
+          hemos observado) y la app no puede impedirlo.
+        </p>
+        <p>
+          Ejemplo con Docker: <code>docker start kanbania-ollama</code>
+        </p>
+      </div>
+
+      <div className="field">
+        <label htmlFor={`${id}-url`}>Dirección del servicio local</label>
+        <input
+          id={`${id}-url`}
+          type="text"
+          className="input--mono"
+          spellCheck={false}
+          autoComplete="off"
+          autoCapitalize="off"
+          placeholder="http://127.0.0.1:11434/v1"
+          value={baseUrl}
+          aria-invalid={urlError ? true : undefined}
+          aria-describedby={describe(
+            `${id}-url-hint ${id}-about`,
+            urlError,
+            `${id}-url-error`,
+          )}
+          onChange={(event) => {
+            onBaseUrlChange(event.target.value);
+            // El resultado era de otra dirección.
+            check.reset();
+            setChecked(null);
+          }}
+        />
+        <span id={`${id}-url-hint`} className="field__hint">
+          Por ejemplo <code>http://127.0.0.1:11434/v1</code>.
+        </span>
+        <FieldError id={`${id}-url-error`} error={urlError} />
+      </div>
+
+      <div className="field">
+        <label htmlFor={`${id}-model`}>Modelo</label>
+        <input
+          id={`${id}-model`}
+          type="text"
+          className="input--mono"
+          spellCheck={false}
+          autoComplete="off"
+          autoCapitalize="off"
+          placeholder="qwen3:0.6b"
+          value={model}
+          aria-invalid={nameError ? true : undefined}
+          aria-describedby={describe(
+            `${id}-model-hint`,
+            nameError,
+            `${id}-model-error`,
+          )}
+          onChange={(event) => {
+            onModelChange(event.target.value);
+            check.reset();
+          }}
+        />
+        <span id={`${id}-model-hint`} className="field__hint">
+          El nombre con el que lo conoce el servicio, por ejemplo{" "}
+          <code>qwen3:0.6b</code>. «Comprobar servicio local» lista los que
+          tiene.
+        </span>
+        <FieldError id={`${id}-model-error`} error={nameError} />
+      </div>
+
+      <div className="run-start__actions">
+        <button
+          type="button"
+          className="button button--secondary"
+          aria-busy={check.pending}
+          disabled={check.pending || urlToCheck === ""}
+          aria-describedby={`${id}-check-result`}
+          onClick={() => {
+            void handleCheck();
+          }}
+        >
+          Comprobar servicio local
+        </button>
+      </div>
+      <div id={`${id}-check-result`} role="status">
+        {urlToCheck === "" && (
+          <p className="field__hint">Escribe la dirección para comprobarla.</p>
+        )}
+        {check.pending && (
+          <p className="panel__muted">
+            Comprobando el servicio local (como mucho unos segundos)…
+          </p>
+        )}
+        {otherCheckError && (
+          <p className="panel__error">
+            No se pudo comprobar: {otherCheckError.message}
+          </p>
+        )}
+        {checked && (
+          <p
+            className={
+              checked.status === "ready" ? "relations__saved" : "panel__error"
+            }
+          >
+            {checked.status === "ready" && "✓ "}
+            {describeLocalModelCheck(checked)}
+            {" Se comprobó lo escrito; no se ha guardado nada."}
+          </p>
+        )}
+      </div>
+      {checked && checked.models.length > 0 && (
+        <div className="run-settings__models">
+          <p className="field__hint" id={`${id}-models`}>
+            Modelos que declara el servicio (elige uno para escribirlo en
+            «Modelo»):
+          </p>
+          <ul
+            role="list"
+            className="run-settings__model-list"
+            aria-labelledby={`${id}-models`}
+          >
+            {checked.models.map((name) => (
+              <li key={name}>
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  aria-pressed={name === model.trim()}
+                  aria-label={`Usar el modelo ${name}`}
+                  onClick={() => {
+                    onModelChange(name);
+                  }}
+                >
+                  {name}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </fieldset>
+  );
+}
+
 function AdapterField({
   agent,
   executable,

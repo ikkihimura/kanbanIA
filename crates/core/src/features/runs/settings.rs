@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use ts_rs::TS;
 
+use super::local_model::{LocalModelTarget, parse_local_model_base_url, validate_local_model_name};
 use super::start::AcpAgent;
 use crate::error::CoreError;
 use crate::platform::actor::Actor;
@@ -62,17 +63,31 @@ pub struct RunSettings {
     /// (HU-038; 0,01–1 000 USD). `null` = sin tope. No cambia los intentos ya creados.
     #[ts(type = "number | null")]
     pub default_cost_limit_usd_micros: Option<i64>,
+    /// URL base del servicio del modelo local (HU-037), normalizada: `http://`, host
+    /// `127.0.0.1`, `localhost` o `[::1]`, puerto explícito y ruta opcional (p. ej.
+    /// `http://127.0.0.1:11434/v1`). `null` = no configurado.
+    pub local_model_base_url: Option<String>,
+    /// Nombre del modelo en ese servicio (HU-037; p. ej. `qwen3:0.6b`). `null` = no configurado.
+    pub local_model_name: Option<String>,
     #[ts(type = "number")]
     pub revision: i64,
 }
 
 impl RunSettings {
-    /// Ruta configurada del adaptador de ese agente.
+    /// Ruta configurada del adaptador de ese agente (Codex con modelo local usa la de Codex).
     pub fn adapter_path(&self, agent: AcpAgent) -> Option<&str> {
         match agent {
             AcpAgent::ClaudeCode => self.claude_acp_path.as_deref(),
-            AcpAgent::Codex => self.codex_acp_path.as_deref(),
+            AcpAgent::Codex | AcpAgent::CodexLocal => self.codex_acp_path.as_deref(),
         }
+    }
+
+    /// Modelo local configurado (URL y nombre, los dos válidos), si lo hay (HU-037).
+    pub fn local_model(&self) -> Option<LocalModelTarget> {
+        LocalModelTarget::from_saved(
+            self.local_model_base_url.as_deref(),
+            self.local_model_name.as_deref(),
+        )
     }
 }
 
@@ -104,6 +119,56 @@ pub struct UpdateRunSettingsInput {
     #[serde(default)]
     #[ts(type = "number | null", optional)]
     pub default_cost_limit_usd_micros: CostLimitChange,
+    /// URL del servicio del modelo local (HU-037). Campo **ausente** → se conserva; `null` o
+    /// vacía → se quita; un texto → esa URL (validada: ver `localModelBaseUrl` en
+    /// [`RunSettings`]; si no → `validation` en `localModelBaseUrl`).
+    #[serde(default)]
+    #[ts(type = "string | null", optional)]
+    pub local_model_base_url: TextChange,
+    /// Nombre del modelo local (HU-037), con los mismos tres casos. Inválido → `validation` en
+    /// `localModelName`.
+    #[serde(default)]
+    #[ts(type = "string | null", optional)]
+    pub local_model_name: TextChange,
+}
+
+/// Cambio de un texto opcional de la configuración (HU-037). En JSON: campo ausente =
+/// [`TextChange::Keep`], `null` o un texto vacío (tras recortar) = [`TextChange::Clear`], otro
+/// texto = [`TextChange::Set`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TextChange {
+    /// Se conserva el vigente.
+    #[default]
+    Keep,
+    /// Se quita.
+    Clear,
+    /// Este valor (aún sin validar).
+    Set(String),
+}
+
+impl<'de> Deserialize<'de> for TextChange {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Option::<String>::deserialize(deserializer)? {
+            None => Self::Clear,
+            Some(text) if text.trim().is_empty() => Self::Clear,
+            Some(text) => Self::Set(text),
+        })
+    }
+}
+
+impl TextChange {
+    /// `(cambia, valor)` para el `UPDATE`, con el texto ya validado por `validate`.
+    fn resolve(
+        &self,
+        validate: impl FnOnce(&str) -> Result<String, CoreError>,
+    ) -> Result<(bool, Option<String>), CoreError> {
+        match self {
+            Self::Keep => Ok((false, None)),
+            Self::Clear => Ok((true, None)),
+            Self::Set(text) if text.trim().is_empty() => Ok((true, None)),
+            Self::Set(text) => Ok((true, Some(validate(text)?))),
+        }
+    }
 }
 
 /// Cambio del tope de gasto por defecto en [`UpdateRunSettingsInput`] (HU-038). En JSON: campo
@@ -159,13 +224,16 @@ struct SettingsRow {
     approval_notifications: bool,
     retention_days: i64,
     default_cost_limit_usd_micros: Option<i64>,
+    local_model_base_url: Option<String>,
+    local_model_name: Option<String>,
     revision: i64,
 }
 
 pub(super) async fn load_settings(conn: &mut SqliteConnection) -> Result<RunSettings, CoreError> {
     let row: SettingsRow = sqlx::query_as(
         "SELECT max_concurrency, timeout_minutes, claude_acp_path, codex_acp_path, node_path, \
-         approval_notifications, retention_days, default_cost_limit_usd_micros, revision \
+         approval_notifications, retention_days, default_cost_limit_usd_micros, \
+         local_model_base_url, local_model_name, revision \
          FROM run_settings WHERE id = 1",
     )
     .fetch_optional(&mut *conn)
@@ -180,6 +248,8 @@ pub(super) async fn load_settings(conn: &mut SqliteConnection) -> Result<RunSett
         approval_notifications: row.approval_notifications,
         retention_days: row.retention_days,
         default_cost_limit_usd_micros: row.default_cost_limit_usd_micros,
+        local_model_base_url: row.local_model_base_url,
+        local_model_name: row.local_model_name,
         revision: row.revision,
     })
 }
@@ -237,6 +307,11 @@ pub async fn update_run_settings(
     if let CostLimitChange::Set(limit) = input.default_cost_limit_usd_micros {
         validate_cost_limit("defaultCostLimitUsdMicros", Some(limit))?;
     }
+    // HU-037: solo texto (sin tocar el disco ni la red); se guarda normalizado.
+    let local_url = input
+        .local_model_base_url
+        .resolve(|text| parse_local_model_base_url(text).map(|endpoint| endpoint.base_url))?;
+    let local_name = input.local_model_name.resolve(validate_local_model_name)?;
     // Solo se comprueba en disco una ruta que cambia: guardar otra cosa (p. ej. la concurrencia)
     // no puede fallar porque el adaptador ya guardado se movió. Se compara con la revisión que
     // la persona editaba; si no coincide, la transacción da `conflict`.
@@ -277,6 +352,8 @@ pub async fn update_run_settings(
                      retention_days = coalesce(?, retention_days), \
                      default_cost_limit_usd_micros = \
                        CASE WHEN ? THEN ? ELSE default_cost_limit_usd_micros END, \
+                     local_model_base_url = CASE WHEN ? THEN ? ELSE local_model_base_url END, \
+                     local_model_name = CASE WHEN ? THEN ? ELSE local_model_name END, \
                      revision = revision + 1 \
                      WHERE id = 1 AND revision = ?",
                 )
@@ -292,6 +369,10 @@ pub async fn update_run_settings(
                     CostLimitChange::Set(micros) => Some(micros),
                     CostLimitChange::Keep | CostLimitChange::Clear => None,
                 })
+                .bind(local_url.0)
+                .bind(local_url.1)
+                .bind(local_name.0)
+                .bind(local_name.1)
                 .bind(input.expected_revision)
                 .execute(&mut *conn)
                 .await?

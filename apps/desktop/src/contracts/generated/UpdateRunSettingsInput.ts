@@ -23,4 +23,15 @@ retentionDays?: number | null,
  * se conserva el vigente; `null` → sin tope; un número → ese tope (0,01–1 000 USD en
  * millonésimas de dólar; fuera de rango → `validation` en `defaultCostLimitUsdMicros`).
  */
-defaultCostLimitUsdMicros?: number | null, };
+defaultCostLimitUsdMicros?: number | null, 
+/**
+ * URL del servicio del modelo local (HU-037). Campo **ausente** → se conserva; `null` o
+ * vacía → se quita; un texto → esa URL (validada: ver `localModelBaseUrl` en
+ * [`RunSettings`]; si no → `validation` en `localModelBaseUrl`).
+ */
+localModelBaseUrl?: string | null, 
+/**
+ * Nombre del modelo local (HU-037), con los mismos tres casos. Inválido → `validation` en
+ * `localModelName`.
+ */
+localModelName?: string | null, };

@@ -65,12 +65,15 @@ pub use permission::{
 };
 pub use probe::{ProbeError, probe_adapter};
 pub use profile::{
-    AcpProfile, CLAUDE_CODE_PROFILE, CODEX_CONFIG, CODEX_HOME_DENYLIST, CODEX_HOME_NOTE,
+    AcpProfile, BLACKHOLE_PROXY, CLAUDE_CODE_PROFILE, CODEX_AUTH_FILE, CODEX_CONFIG,
+    CODEX_HOME_DENYLIST, CODEX_HOME_NOTE, CODEX_LOCAL_CONFIG_FILE, CODEX_LOCAL_HOME_NOTE,
     CODEX_PERSONAL_DENYLIST, CODEX_PERSONAL_HOME, CODEX_PLUGIN_CACHES, CODEX_PROFILE,
-    CODEX_REPOSITORY_CONFIG, ISOLATION_NOTE, MAX_SESSION_SUBAGENTS, SessionIsolation,
-    SubagentDefinition, claude_code_isolation_meta, claude_code_session_meta,
-    clear_codex_plugin_cache, codex_env, codex_home_config, ensure_codex_home,
-    has_repository_config, is_subagent_handle,
+    CODEX_REPOSITORY_CONFIG, ISOLATION_NOTE, LOCAL_MODEL_PROVIDER, LOOPBACK_NO_PROXY,
+    LocalModelConfig, MAX_SESSION_SUBAGENTS, SessionIsolation, SubagentDefinition,
+    claude_code_isolation_meta, claude_code_session_meta, clear_codex_plugin_cache, codex_env,
+    codex_home_config, codex_local_env, codex_local_home_config, codex_local_home_lock,
+    ensure_codex_home, has_repository_config, is_subagent_handle, local_model_config,
+    write_codex_local_config,
 };
 pub use usage::ReportedUsage;
 

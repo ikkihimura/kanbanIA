@@ -1002,6 +1002,8 @@ async fn settings_have_defaults_limits_and_revision() {
         retention_days: None,
         approval_notifications: false,
         default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+        local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+        local_model_name: kanbania_core::features::runs::TextChange::Keep,
     };
     for (input, name) in [
         (update(1, 0, 30), "maxConcurrency"),

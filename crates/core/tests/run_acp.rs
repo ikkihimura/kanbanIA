@@ -239,6 +239,8 @@ impl Board {
                 retention_days: None,
                 approval_notifications: false,
                 default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+                local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+                local_model_name: kanbania_core::features::runs::TextChange::Keep,
             },
         )
         .await
@@ -694,6 +696,7 @@ async fn acp_executor_needs_a_configured_adapter() {
         node_path: None,
         instructions,
         subagents,
+        local_model: None,
     } = dispatch.executor
     else {
         panic!("debía ser ACP");
@@ -835,6 +838,8 @@ async fn adapter_path_is_checked_on_disk_before_saving() {
                     approval_notifications: false,
                     default_cost_limit_usd_micros:
                         kanbania_core::features::runs::CostLimitChange::Keep,
+                    local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+                    local_model_name: kanbania_core::features::runs::TextChange::Keep,
                 },
             )
             .await
@@ -1394,6 +1399,8 @@ async fn an_unchanged_adapter_path_is_not_checked_again() {
             retention_days: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+            local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+            local_model_name: kanbania_core::features::runs::TextChange::Keep,
         },
     )
     .await
@@ -1423,6 +1430,8 @@ async fn an_unchanged_adapter_path_is_not_checked_again() {
             retention_days: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+            local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+            local_model_name: kanbania_core::features::runs::TextChange::Keep,
         },
     )
     .await;
@@ -1490,6 +1499,8 @@ async fn codex_executor_uses_its_own_adapter_path() {
         retention_days: None,
         approval_notifications: false,
         default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+        local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+        local_model_name: kanbania_core::features::runs::TextChange::Keep,
     };
     let (code, field, _) = error(update_run_settings(&b.store, &Actor::Human, &input).await);
     assert_eq!(
@@ -1527,6 +1538,7 @@ async fn codex_executor_uses_its_own_adapter_path() {
         node_path: None,
         instructions,
         subagents,
+        local_model: None,
     } = dispatch.executor
     else {
         panic!("debía ser ACP");
@@ -1664,6 +1676,8 @@ async fn the_same_team_agent_runs_with_either_adapter() {
             retention_days: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+            local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+            local_model_name: kanbania_core::features::runs::TextChange::Keep,
         },
     )
     .await
@@ -1771,6 +1785,8 @@ async fn a_stale_codex_path_change_is_a_conflict() {
         retention_days: None,
         approval_notifications: false,
         default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+        local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+        local_model_name: kanbania_core::features::runs::TextChange::Keep,
     };
     update_run_settings(&b.store, &Actor::Human, &input)
         .await
@@ -1825,6 +1841,8 @@ async fn node_path_is_validated_saved_and_dispatched() {
                     approval_notifications: false,
                     default_cost_limit_usd_micros:
                         kanbania_core::features::runs::CostLimitChange::Keep,
+                    local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+                    local_model_name: kanbania_core::features::runs::TextChange::Keep,
                 },
             )
             .await
@@ -2217,6 +2235,8 @@ async fn codex_never_receives_subagent_definitions() {
             retention_days: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+            local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+            local_model_name: kanbania_core::features::runs::TextChange::Keep,
         },
     )
     .await
@@ -2559,4 +2579,366 @@ async fn recorded_session_keeps_the_declared_subagents_and_rejects_malformed_one
             (ErrorCode::Validation, "acpSession")
         );
     }
+}
+
+/// HU-037: cambia solo la URL y el modelo locales, conservando el resto.
+async fn set_local_model(
+    store: &Store,
+    url: kanbania_core::features::runs::TextChange,
+    name: kanbania_core::features::runs::TextChange,
+) -> Result<RunSettings, CoreError> {
+    let current = get_run_settings(store).await.unwrap();
+    update_run_settings(
+        store,
+        &Actor::Human,
+        &UpdateRunSettingsInput {
+            expected_revision: current.revision,
+            max_concurrency: current.max_concurrency,
+            timeout_minutes: current.timeout_minutes,
+            claude_acp_path: current.claude_acp_path.clone(),
+            codex_acp_path: current.codex_acp_path.clone(),
+            node_path: current.node_path.clone(),
+            retention_days: None,
+            approval_notifications: current.approval_notifications,
+            default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+            local_model_base_url: url,
+            local_model_name: name,
+        },
+    )
+    .await
+}
+
+/// HU-037: la URL del modelo local solo admite loopback por `http://` con puerto (CA-3), el
+/// nombre un juego de caracteres limitado; los dos se ponen, se cambian, se conservan si el
+/// campo falta y se quitan con `null` (o vacío). Un valor rechazado no cambia nada.
+#[tokio::test]
+async fn local_model_settings_are_validated_set_changed_and_cleared() {
+    use kanbania_core::features::runs::TextChange;
+    let b = Board::new().await;
+    let fresh = get_run_settings(&b.store).await.unwrap();
+    assert_eq!(
+        (fresh.local_model_base_url, fresh.local_model_name),
+        (None, None)
+    );
+    for url in [
+        "http://example.com",
+        "http://example.com:11434/v1",
+        "https://127.0.0.1:11434/v1",
+        "http://127.0.0.1",
+        "http://127.0.0.1/v1",
+        "http://user@127.0.0.1:1",
+        "http://user:clave@127.0.0.1:1",
+        "http://127.0.0.2:1",
+        "http://localhost.evil.com:1",
+        "http://[::ffff:127.0.0.1]:1",
+        "http://127.0.0.1:1/v1?x=1",
+        "http://127.0.0.1:1/v1#x",
+        "http://127.0.0.1:1/../v1",
+    ] {
+        let (code, field, _) =
+            error(set_local_model(&b.store, TextChange::Set(url.into()), TextChange::Keep).await);
+        assert_eq!(
+            (code, field.as_str()),
+            (ErrorCode::Validation, "localModelBaseUrl"),
+            "{url}"
+        );
+    }
+    for name in ["qwen 3", "modelo\"x", "ñ", &"m".repeat(101)] {
+        let (code, field, _) =
+            error(set_local_model(&b.store, TextChange::Keep, TextChange::Set(name.into())).await);
+        assert_eq!(
+            (code, field.as_str()),
+            (ErrorCode::Validation, "localModelName"),
+            "{name}"
+        );
+    }
+    let unchanged = get_run_settings(&b.store).await.unwrap();
+    assert_eq!(unchanged.revision, fresh.revision);
+
+    // Poner (se guarda normalizada: sin espacios ni barra final).
+    let set = set_local_model(
+        &b.store,
+        TextChange::Set(" http://127.0.0.1:11434/v1/ ".into()),
+        TextChange::Set(" qwen3:0.6b ".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        set.local_model_base_url.as_deref(),
+        Some("http://127.0.0.1:11434/v1")
+    );
+    assert_eq!(set.local_model_name.as_deref(), Some("qwen3:0.6b"));
+    let target = set.local_model().unwrap();
+    assert_eq!(target.endpoint.port, 11434);
+    assert_eq!(target.name, "qwen3:0.6b");
+    // Conservar (campo ausente en JSON) mientras cambia otra cosa.
+    let kept: UpdateRunSettingsInput = serde_json::from_value(json!({
+        "expectedRevision": set.revision,
+        "maxConcurrency": 3,
+        "timeoutMinutes": 30,
+        "claudeAcpPath": null,
+        "codexAcpPath": null,
+        "nodePath": null,
+        "approvalNotifications": false,
+    }))
+    .unwrap();
+    assert_eq!(kept.local_model_base_url, TextChange::Keep);
+    let kept = update_run_settings(&b.store, &Actor::Human, &kept)
+        .await
+        .unwrap();
+    assert_eq!(kept.max_concurrency, 3);
+    assert_eq!(kept.local_model_name.as_deref(), Some("qwen3:0.6b"));
+    // Cambiar.
+    let changed = set_local_model(
+        &b.store,
+        TextChange::Set("http://[::1]:8080".into()),
+        TextChange::Set("llama3.2".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            changed.local_model_base_url.as_deref(),
+            changed.local_model_name.as_deref()
+        ),
+        (Some("http://[::1]:8080"), Some("llama3.2"))
+    );
+    // Quitar: `null` y vacío.
+    let cleared: UpdateRunSettingsInput = serde_json::from_value(json!({
+        "expectedRevision": changed.revision,
+        "maxConcurrency": 3,
+        "timeoutMinutes": 30,
+        "claudeAcpPath": null,
+        "codexAcpPath": null,
+        "nodePath": null,
+        "approvalNotifications": false,
+        "localModelBaseUrl": null,
+        "localModelName": "  ",
+    }))
+    .unwrap();
+    assert_eq!(cleared.local_model_name, TextChange::Clear);
+    let cleared = update_run_settings(&b.store, &Actor::Human, &cleared)
+        .await
+        .unwrap();
+    assert_eq!(
+        (cleared.local_model_base_url, cleared.local_model_name),
+        (None, None)
+    );
+    // La base también rechaza lo que el núcleo nunca escribiría.
+    let too_long = sqlx::query("UPDATE run_settings SET local_model_base_url = ? WHERE id = 1")
+        .bind("x".repeat(201))
+        .execute(b.store.reader())
+        .await;
+    assert!(too_long.is_err());
+}
+
+/// HU-037: `codexLocal` usa el adaptador de Codex y necesita además la URL y el modelo; el
+/// despacho lleva el modelo local ya validado, sin subagentes, y si la persona lo quita tras
+/// pedir el inicio, el intento falla con un motivo del núcleo.
+#[tokio::test]
+async fn codex_local_needs_the_adapter_and_the_local_model_to_start() {
+    use kanbania_core::features::runs::TextChange;
+    let b = Board::new().await;
+    let run = b.run("Con modelo local").await;
+    let start = |run: &RunSummary| {
+        let input = b.start_input(run, RunExecutor::CodexLocal);
+        let store = b.store.clone();
+        async move { start_run(&store, &Actor::Human, &input).await }
+    };
+    // Sin adaptador de Codex.
+    let (code, field, message) = error(start(&run).await);
+    assert_eq!((code, field.as_str()), (ErrorCode::Validation, "executor"));
+    assert!(message.contains("adaptador de Codex"), "{message}");
+    // Con el adaptador pero sin URL ni modelo.
+    let codex = b.adapter("codex-acp");
+    let current = get_run_settings(&b.store).await.unwrap();
+    update_run_settings(
+        &b.store,
+        &Actor::Human,
+        &UpdateRunSettingsInput {
+            expected_revision: current.revision,
+            max_concurrency: current.max_concurrency,
+            timeout_minutes: current.timeout_minutes,
+            claude_acp_path: None,
+            codex_acp_path: Some(codex.to_str().unwrap().into()),
+            node_path: None,
+            retention_days: None,
+            approval_notifications: false,
+            default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+            local_model_base_url: TextChange::Keep,
+            local_model_name: TextChange::Keep,
+        },
+    )
+    .await
+    .unwrap();
+    let (code, field, message) = error(start(&run).await);
+    assert_eq!((code, field.as_str()), (ErrorCode::Validation, "executor"));
+    assert!(message.contains("modelo local"), "{message}");
+    // Solo la URL: tampoco.
+    set_local_model(
+        &b.store,
+        TextChange::Set("http://127.0.0.1:11434/v1".into()),
+        TextChange::Keep,
+    )
+    .await
+    .unwrap();
+    assert_eq!(error(start(&run).await).1, "executor");
+    set_local_model(
+        &b.store,
+        TextChange::Keep,
+        TextChange::Set("qwen3:0.6b".into()),
+    )
+    .await
+    .unwrap();
+    start(&run).await.unwrap();
+    let stored: String =
+        sqlx::query_scalar("SELECT executor FROM run_start_requests WHERE run_id = ?")
+            .bind(&run.id)
+            .fetch_one(b.store.reader())
+            .await
+            .unwrap();
+    assert_eq!(stored, "codex_local");
+    let detail = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
+    assert_eq!(
+        detail.start_request.unwrap().executor,
+        RunExecutor::CodexLocal
+    );
+    let DispatchOutcome::Ready(dispatch) = b.dispatch(&run).await else {
+        panic!("debía despacharse");
+    };
+    let DispatchExecutor::Acp {
+        agent,
+        adapter_path,
+        subagents,
+        local_model: Some(local),
+        ..
+    } = dispatch.executor
+    else {
+        panic!("debía ser ACP con modelo local");
+    };
+    assert_eq!((agent, adapter_path), (AcpAgent::CodexLocal, codex));
+    assert!(subagents.is_empty());
+    assert_eq!(local.endpoint.base_url, "http://127.0.0.1:11434/v1");
+    assert_eq!(local.endpoint.models_path(), "/v1/models");
+    assert_eq!(local.name, "qwen3:0.6b");
+    assert_eq!(AcpAgent::CodexLocal.label(), "Codex con modelo local");
+
+    // Los demás agentes nunca llevan modelo local.
+    let other = b.run("Codex con cuenta").await;
+    b.start(&other, RunExecutor::CodexAcp).await;
+    let DispatchOutcome::Ready(dispatch) = b.dispatch(&other).await else {
+        panic!("debía despacharse");
+    };
+    assert!(matches!(
+        dispatch.executor,
+        DispatchExecutor::Acp {
+            agent: AcpAgent::Codex,
+            local_model: None,
+            ..
+        }
+    ));
+
+    // Quitar el modelo tras pedir el inicio → `failed` con el motivo del núcleo.
+    let late = b.run("Modelo quitado al despachar").await;
+    start(&late).await.unwrap();
+    set_local_model(&b.store, TextChange::Keep, TextChange::Clear)
+        .await
+        .unwrap();
+    let DispatchOutcome::Rejected(failed) = b.dispatch(&late).await else {
+        panic!("debía rechazarse");
+    };
+    assert_eq!(failed.state, RunState::Failed);
+    assert_eq!(
+        failed.end_reason.as_deref(),
+        Some(
+            "Configura la URL del servicio y el nombre del modelo local en Sistema → Ejecuciones."
+        )
+    );
+}
+
+/// HU-037 (CA-2): los fallos de la comprobación previa explican qué falta con la URL y el modelo
+/// que escribió la persona (nunca con la respuesta del servicio); sin configuración, el motivo
+/// genérico.
+#[tokio::test]
+async fn local_model_failures_explain_what_is_missing() {
+    use kanbania_core::features::runs::TextChange;
+    let b = Board::new().await;
+    set_local_model(
+        &b.store,
+        TextChange::Set("http://localhost:11434/v1".into()),
+        TextChange::Set("qwen3:0.6b".into()),
+    )
+    .await
+    .unwrap();
+    for (failure, reason) in [
+        (
+            RunFailure::LocalModelNotResponding,
+            "El servicio del modelo local no responde en http://localhost:11434/v1. Arráncalo \
+             (p. ej. `docker start kanbania-ollama`) y vuelve a intentarlo.",
+        ),
+        (
+            RunFailure::LocalModelMissing,
+            "El servicio local de http://localhost:11434/v1 no tiene el modelo qwen3:0.6b: \
+             descárgalo o corrige el nombre en Sistema → Ejecuciones.",
+        ),
+        (
+            RunFailure::LocalModelInvalidResponse,
+            "El servicio de http://localhost:11434/v1 no respondió con una lista de modelos \
+             compatible (GET /models): comprueba la URL (p. ej. que termine en /v1).",
+        ),
+        (
+            RunFailure::AgentAuthRequired(AcpAgent::CodexLocal),
+            "Codex pidió iniciar sesión pese a usar el modelo local: la app no inicia sesión por \
+             su cuenta. Comprueba la versión del adaptador de Codex.",
+        ),
+        (
+            RunFailure::AgentConfigInCodexHome(AcpAgent::CodexLocal),
+            "La carpeta codex-local-home contiene credenciales o configuración (reglas, \
+             AGENTS.md, skills…) que podría saltarse los permisos: bórrala y reinténtalo.",
+        ),
+    ] {
+        let run = b.preparing(&format!("{failure:?}")).await;
+        let done = finish_run(&b.store, &b.token, &run.id, RunOutcome::Failed(failure))
+            .await
+            .unwrap();
+        assert_eq!(done.state, RunState::Failed);
+        assert_eq!(done.end_reason.as_deref(), Some(reason));
+    }
+    // Con una URL y un nombre largos, el motivo genérico (nunca uno cortado).
+    set_local_model(
+        &b.store,
+        TextChange::Set(format!("http://127.0.0.1:11434/{}", "v".repeat(150))),
+        TextChange::Set("m".repeat(100)),
+    )
+    .await
+    .unwrap();
+    let run = b.preparing("URL larga").await;
+    let done = finish_run(
+        &b.store,
+        &b.token,
+        &run.id,
+        RunOutcome::Failed(RunFailure::LocalModelMissing),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        done.end_reason.as_deref(),
+        Some("El servicio local no tiene el modelo configurado.")
+    );
+    set_local_model(&b.store, TextChange::Clear, TextChange::Clear)
+        .await
+        .unwrap();
+    let run = b.preparing("Sin configuración").await;
+    let done = finish_run(
+        &b.store,
+        &b.token,
+        &run.id,
+        RunOutcome::Failed(RunFailure::LocalModelNotResponding),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        done.end_reason.as_deref(),
+        Some("El servicio del modelo local no responde. Arráncalo y vuelve a intentarlo.")
+    );
 }

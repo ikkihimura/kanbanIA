@@ -41,9 +41,10 @@ const WAL_FILE: &str = "kanbania.sqlite3-wal";
 pub const MAX_KEPT: usize = 10;
 
 /// Lo que una copia no contiene. Se guarda en el manifiesto y se muestra en la app.
-const EXCLUDES: [&str; 5] = [
+const EXCLUDES: [&str; 6] = [
     "El contenido de los repositorios vinculados (solo se guardan sus rutas).",
     "La carpeta de Codex de la app («codex-home/», con el inicio de sesión de Codex).",
+    "La carpeta de Codex para el modelo local («codex-local-home/»).",
     "La salida de los intentos (registros JSONL en «runs/», fuera de la base).",
     "Los worktrees de los intentos (carpetas en «worktrees/»; sus ramas están en el repositorio).",
     "Las carpetas exportadas en Markdown: son una exportación de la planificación, no una copia.",

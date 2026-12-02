@@ -68,9 +68,10 @@ impl TestScenario {
     }
 }
 
-/// Agente real que se lanza por ACP (HU-019: Claude Code; HU-021: Codex). Cada uno tiene su
-/// adaptador en «Sistema → Ejecuciones» y su perfil en el runner (modo que pide permiso,
-/// aislamiento, entorno). La identidad del agente del equipo (nombre, avatar) no depende de él.
+/// Agente real que se lanza por ACP (HU-019: Claude Code; HU-021: Codex; HU-037: Codex con un
+/// modelo local). Cada uno tiene su adaptador en «Sistema → Ejecuciones» y su perfil en el
+/// runner (modo que pide permiso, aislamiento, entorno). La identidad del agente del equipo
+/// (nombre, avatar) no depende de él.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -79,16 +80,20 @@ pub enum AcpAgent {
     ClaudeCode,
     /// Codex vía `@agentclientprotocol/codex-acp`.
     Codex,
+    /// Codex (mismo adaptador y mismo perfil que [`AcpAgent::Codex`]) contra el modelo local de
+    /// `run_settings` (HU-037), con su propia carpeta (`codex-local-home`) y sin cuenta.
+    CodexLocal,
 }
 
 impl AcpAgent {
-    pub const ALL: [Self; 2] = [Self::ClaudeCode, Self::Codex];
+    pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::CodexLocal];
 
     /// Campo de la ruta de su adaptador en `UpdateRunSettingsInput` (errores de validación).
+    /// Codex con modelo local usa el adaptador de Codex.
     pub fn settings_field(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claudeAcpPath",
-            Self::Codex => "codexAcpPath",
+            Self::Codex | Self::CodexLocal => "codexAcpPath",
         }
     }
 
@@ -97,7 +102,13 @@ impl AcpAgent {
         match self {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+            Self::CodexLocal => "Codex con modelo local",
         }
+    }
+
+    /// Agente de Codex (con cuenta o con modelo local): mismo adaptador y mismo perfil.
+    pub fn is_codex(self) -> bool {
+        matches!(self, Self::Codex | Self::CodexLocal)
     }
 }
 
@@ -137,9 +148,9 @@ pub fn codex_home_status(data_dir: &std::path::Path) -> CodexHomeStatus {
     }
 }
 
-/// Ejecutor elegido al pedir el inicio (HU-019, HU-021). JSON con etiqueta `kind`:
-/// `{ "kind": "testProcess", "scenario": "success" }`, `{ "kind": "claudeAcp" }` o
-/// `{ "kind": "codexAcp" }`.
+/// Ejecutor elegido al pedir el inicio (HU-019, HU-021, HU-037). JSON con etiqueta `kind`:
+/// `{ "kind": "testProcess", "scenario": "success" }`, `{ "kind": "claudeAcp" }`,
+/// `{ "kind": "codexAcp" }` o `{ "kind": "codexLocal" }`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export)]
@@ -150,6 +161,8 @@ pub enum RunExecutor {
     ClaudeAcp,
     /// Codex vía ACP con el adaptador configurado en «Sistema → Ejecuciones» (HU-021).
     CodexAcp,
+    /// Codex vía ACP (mismo adaptador) contra el modelo local configurado (HU-037).
+    CodexLocal,
 }
 
 impl RunExecutor {
@@ -159,6 +172,7 @@ impl RunExecutor {
             Self::TestProcess { .. } => "test_process",
             Self::ClaudeAcp => "claude_acp",
             Self::CodexAcp => "codex_acp",
+            Self::CodexLocal => "codex_local",
         }
     }
 
@@ -168,6 +182,7 @@ impl RunExecutor {
             Self::TestProcess { .. } => None,
             Self::ClaudeAcp => Some(AcpAgent::ClaudeCode),
             Self::CodexAcp => Some(AcpAgent::Codex),
+            Self::CodexLocal => Some(AcpAgent::CodexLocal),
         }
     }
 
@@ -175,7 +190,7 @@ impl RunExecutor {
     pub(super) fn scenario(self) -> Option<TestScenario> {
         match self {
             Self::TestProcess { scenario } => Some(scenario),
-            Self::ClaudeAcp | Self::CodexAcp => None,
+            Self::ClaudeAcp | Self::CodexAcp | Self::CodexLocal => None,
         }
     }
 
@@ -187,6 +202,7 @@ impl RunExecutor {
             }),
             ("claude_acp", None) => Ok(Self::ClaudeAcp),
             ("codex_acp", None) => Ok(Self::CodexAcp),
+            ("codex_local", None) => Ok(Self::CodexLocal),
             _ => Err(CoreError::Database(sqlx::Error::Decode(
                 format!("ejecutor desconocido: {executor}").into(),
             ))),
@@ -225,7 +241,8 @@ struct Payload<'a> {
 /// que el supervisor tenga hueco y lo despache, momento en que vuelve a evaluar
 /// `ensure_runnable`.
 ///
-/// Errores: `claudeAcp`/`codexAcp` sin la ruta de su adaptador configurada → `validation`
+/// Errores: `claudeAcp`/`codexAcp`/`codexLocal` sin la ruta de su adaptador configurada, o
+/// `codexLocal` sin la URL del servicio o el nombre del modelo local → `validation`
 /// (`executor`);
 /// intento de otro proyecto o inexistente → `not_found`; no está en cola →
 /// `invalid_run_transition`; ya tiene una petición pendiente → `validation` (`runId`);
@@ -272,16 +289,29 @@ pub async fn start_run(
                         ),
                     });
                 }
-                if let Some(agent) = input.executor.acp_agent()
-                    && load_settings(conn).await?.adapter_path(agent).is_none()
-                {
-                    return Err(CoreError::Validation {
-                        field: "executor",
-                        reason: format!(
-                            "Configura la ruta del adaptador de {} en Sistema → Ejecuciones.",
-                            agent.label()
-                        ),
-                    });
+                if let Some(agent) = input.executor.acp_agent() {
+                    let settings = load_settings(conn).await?;
+                    if settings.adapter_path(agent).is_none() {
+                        return Err(CoreError::Validation {
+                            field: "executor",
+                            reason: format!(
+                                "Configura la ruta del adaptador de {} en Sistema → Ejecuciones.",
+                                if agent.is_codex() {
+                                    "Codex"
+                                } else {
+                                    agent.label()
+                                }
+                            ),
+                        });
+                    }
+                    if agent == AcpAgent::CodexLocal && settings.local_model().is_none() {
+                        return Err(CoreError::Validation {
+                            field: "executor",
+                            reason: "Configura la URL del servicio y el nombre del modelo local \
+                                     en Sistema → Ejecuciones."
+                                .into(),
+                        });
+                    }
                 }
                 let snapshot = load_snapshot(conn, &run.id).await?;
                 let repository = choose_repository(&snapshot, input.repository_id.as_deref())?;

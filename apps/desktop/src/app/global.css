@@ -2406,3 +2406,33 @@ fieldset.run-start__scenarios legend {
   font-size: 0.8125rem;
   color: var(--color-muted);
 }
+
+/* ---------- modelo local (HU-037) ---------- */
+
+.run-settings__local {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 12px;
+  border: 2px solid var(--color-border);
+}
+
+.run-settings__models {
+  display: grid;
+  gap: 8px;
+}
+
+.run-settings__model-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run-settings__model-list .button[aria-pressed="true"] {
+  color: var(--color-bg);
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+}

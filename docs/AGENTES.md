@@ -89,6 +89,31 @@ La app fija el modo `default` (pedir permiso) y falla si no puede o si el agente
 
 La app usa el modo `read-only` de Codex, con una carpeta de Codex y una carpeta personal propias: no carga tu configuración, servidores MCP, reglas ni historial. Se niega a lanzarlo si su carpeta contiene configuración o si el repositorio contiene `.codex/`.
 
+### Codex con modelo local
+
+Codex (el mismo adaptador `codex-acp` 2.5.0) puede trabajar con un modelo que corre en tu equipo, sin cuenta ni suscripción. El aislamiento y las aprobaciones son los mismos que con Codex.
+
+1. Arranca el modelo en Docker, publicado **solo en loopback** (`127.0.0.1`: así no queda abierto a tu red):
+
+   ```sh
+   docker run -d --name kanbania-ollama -p 127.0.0.1:11434:11434 \
+     -v kanbania_ollama:/root/.ollama ollama/ollama
+   docker exec kanbania-ollama ollama pull <modelo>
+   ```
+
+   Verificado con Ollama 0.17.7 y `qwen3:0.6b`. Si lo paras, vuelve a arrancarlo con `docker start kanbania-ollama`.
+2. Configura en «Sistema» → «Ejecuciones» la ruta del adaptador de Codex (la misma que en el apartado anterior), y, en «Modelo local (Codex)», la **Dirección del servicio local** (`http://127.0.0.1:11434/v1`) y el **Modelo** (el de `ollama pull`). «Comprobar servicio local» dice si responde y qué modelos tiene; puedes elegir uno de la lista.
+3. En el detalle de un intento: **Iniciar…** → «Codex con modelo local».
+
+Requisitos y avisos:
+
+- La URL solo admite `http://` con host `127.0.0.1`, `localhost` o `[::1]` y puerto explícito: la app nunca habla con otro equipo. Usa `127.0.0.1` mejor que `localhost`: Codex resuelve `localhost` con el sistema y la app no puede garantizar a qué dirección va.
+- El servicio debe hablar la API **Responses** de OpenAI (`/v1/responses`) y listar sus modelos en `/v1/models` (Ollama lo hace; el Model Runner de Docker, no). El modelo debe admitir **herramientas** (llamadas a funciones); uno muy pequeño apenas las usa y hará poco.
+- Antes de cada intento la app comprueba que el servicio responde y tiene el modelo; si no, el intento falla sin crear el worktree y explica qué falta.
+- Codex usa una carpeta propia (`<datos>/codex-local-home`), distinta de la de tu cuenta: no inicies sesión en ella (si contiene `auth.json`, la app no lo lanza).
+- El modelo local no informa coste: el tope de gasto no se aplica (los tokens sí se registran).
+- **Tráfico propio de Codex**: por su cuenta, Codex intenta sincronizar su catálogo de plugins con github.com y puede conectar con chatgpt.com. Para este agente, la app le da un proxy inexistente (`127.0.0.1:9`) salvo para loopback, de modo que esas conexiones por HTTP(S) fallan; una conexión que ignorase el proxy no quedaría bloqueada (para garantizarlo, usa un cortafuegos).
+
 ### Entorno
 
 El agente se lanza sin shell y con un entorno limpio: nunca recibe `KANBANIA_*`, ni claves como `ANTHROPIC_*`, `CLAUDE_*`, `OPENAI_*` o `CODEX_API_KEY`. Usa tu sesión iniciada (suscripción o saldo).
@@ -110,7 +135,7 @@ Cuando el agente pide permiso (escribir un archivo, ejecutar un comando…), el 
 - **Datos de Kanban IA** (base, copias, `service.json`, otros intentos): ningún agente debe leerlos.
   - Claude Code en **macOS** corre en un sandbox del sistema que le impide leerlos o modificarlos directamente, aunque apruebes el permiso (comprobado). Un comando que apruebes podría lanzar procesos fuera del sandbox (la app bloquea `launchctl`, `open` y `osascript`, pero no es una garantía completa). En **Windows no hay sandbox**: podría leerlos.
   - Codex recibe un perfil de permisos que su propio sandbox aplica a sus comandos (comprobado con `codex sandbox`; en la app, el modelo no llegó a intentar leerlos). Si apruebas que un comando salga del sandbox, ese comando ya no queda limitado. Windows sin comprobar.
-- Los tokens y el coste que informa el agente se ven en la salida, pero **no se guardan** en el intento: se muestran como «no disponible». Codex no informa del coste.
+- Los tokens y el coste **estimado** que informa el agente se guardan en el intento (desde HU-038) y se ven en el detalle, la mesa, el Edificio y el tablero; lo que no informa sale «no disponible». Codex (con cuenta o con modelo local) no informa del coste, así que el tope de gasto no se le aplica.
 - Los adaptadores npm necesitan `node`: si abres la app desde Finder con Node de nvm, indica la **Ruta de node** (ver arriba). Toda la carpeta de ese `node` queda delante del `PATH` del adaptador y de los comandos del agente: con nvm son `node`, `npm`, `npx` y tus paquetes globales; con Homebrew (`/opt/homebrew/bin`), todo lo que hayas instalado ahí.
 - El aislamiento de cada agente depende de opciones propias de su adaptador: vuelve a comprobarlo al cambiar de versión.
 - Un proceso con permisos de tu usuario puede tocar lo que tu usuario puede tocar: los permisos de la app reducen el riesgo, no lo eliminan.

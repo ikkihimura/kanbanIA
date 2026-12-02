@@ -16,7 +16,10 @@
 //!   perfil), se registra la sesión (`record_acp_session`), se envían las instrucciones de la
 //!   instantánea y se espera el fin del turno. No se lanza si el worktree trae configuración
 //!   del agente (perfil: Codex, `.codex` → `AgentConfigInRepository`) ni, en Codex, si su
-//!   carpeta propia trae configuración (`codex_home_config` → `AgentConfigInCodexHome`). Fallo al lanzar → `AdapterMissing` (no existe) o
+//!   carpeta propia trae configuración (`codex_home_config` → `AgentConfigInCodexHome`). Con
+//!   modelo local (HU-037), antes de registrar el worktree se comprueba que el servicio
+//!   responde y tiene el modelo (`LocalModelNotResponding`/`LocalModelMissing`/
+//!   `LocalModelInvalidResponse`). Fallo al lanzar → `AdapterMissing` (no existe) o
 //!   `AdapterSpawnFailed` (otro motivo). Cancelar, el tiempo máximo y el
 //!   apagado envían `session/cancel` y terminan el árbol tras una espera acotada.
 //! - Ante un error del núcleo no se reintenta a ciegas: se registra y la siguiente vuelta relee
@@ -37,11 +40,12 @@ use std::time::Duration;
 use kanbania_core::error::CoreError;
 use kanbania_core::features::runs::{
     self, AcpAgent, AcpSessionInfo, ApprovalAsk, ApprovalDecision, ApprovalResolution, Dispatch,
-    DispatchExecutor, DispatchOutcome, InterruptCause, RUN_OUTPUT_DIR, RecordRunEventInput,
-    RunActivityChange, RunActivityKind, RunChange, RunConversationEntry, RunConversationPage,
-    RunEvent, RunFailure, RunOutcome, RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView,
-    RunParticipant, RunParticipantState, RunParticipantsView, RunSummary, RunUsage,
-    SupervisorToken, TestScenario, WORKTREES_DIR,
+    DispatchExecutor, DispatchOutcome, InterruptCause, LocalModelEndpoint, LocalModelProbe,
+    LocalModelTarget, RUN_OUTPUT_DIR, RecordRunEventInput, RunActivityChange, RunActivityKind,
+    RunChange, RunConversationEntry, RunConversationPage, RunEvent, RunFailure, RunOutcome,
+    RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView, RunParticipant,
+    RunParticipantState, RunParticipantsView, RunSummary, RunUsage, SupervisorToken, TestScenario,
+    WORKTREES_DIR,
 };
 use kanbania_core::platform::storage::Store;
 use tokio::sync::{Notify, watch};
@@ -50,13 +54,15 @@ use tokio::task::JoinSet;
 use crate::acp::{
     AcpClient, AcpFailure, AcpLimits, AcpProfile, AcpStop, AgentDeclaration, CLAUDE_CODE_PROFILE,
     CLAUDE_SANDBOX_AVAILABLE, CLAUDE_SANDBOX_NOTE, CLAUDE_UNCONFINED_NOTE, CODEX_CONFINEMENT_NOTE,
-    CODEX_HOME_NOTE, CODEX_PROFILE, DataConfinement, OpenedSession, PermissionAnswer,
-    PermissionEvent, PermissionPolicy, PermissionReply, ReportedUsage, SubagentDefinition, TurnEnd,
-    clear_codex_plugin_cache, codex_config, codex_env, codex_home_config, configured_node_unusable,
-    effective_path, ensure_codex_home, has_repository_config, missing_node, node_path_env,
-    permission_bridge,
+    CODEX_HOME_NOTE, CODEX_LOCAL_HOME_NOTE, CODEX_PROFILE, DataConfinement, LocalModelConfig,
+    OpenedSession, PermissionAnswer, PermissionEvent, PermissionPolicy, PermissionReply,
+    ReportedUsage, SubagentDefinition, TurnEnd, clear_codex_plugin_cache, codex_config, codex_env,
+    codex_home_config, codex_local_env, codex_local_home_config, codex_local_home_lock,
+    configured_node_unusable, effective_path, ensure_codex_home, has_repository_config,
+    missing_node, node_path_env, permission_bridge, write_codex_local_config,
 };
 use crate::guard::{EXIT_GUARD_ERROR, EXIT_NOT_EXECUTABLE, GuardLauncher};
+use crate::local_model::{ModelsProbe, probe_models};
 use crate::output::{
     AgentKind, MAX_TAIL_LINES, OutputLog, OutputPosition, ParticipantsHook, Stream,
     read_conversation, read_tail,
@@ -201,20 +207,54 @@ pub fn git_config(data_dir: &Path, timeout: Duration) -> GitConfig {
 pub fn acp_profile(agent: AcpAgent) -> &'static AcpProfile {
     match agent {
         AcpAgent::ClaudeCode => &CLAUDE_CODE_PROFILE,
-        AcpAgent::Codex => &CODEX_PROFILE,
+        // HU-037: mismo adaptador, mismo modo, mismas opciones de permiso y mismas
+        // comprobaciones que Codex con cuenta.
+        AcpAgent::Codex | AcpAgent::CodexLocal => &CODEX_PROFILE,
+    }
+}
+
+/// Carpeta propia (`CODEX_HOME`) de un agente de Codex: `codex-home` (con cuenta) o
+/// `codex-local-home` (modelo local, HU-037). Claude Code no tiene.
+fn agent_codex_home(agent: AcpAgent, data_dir: &Path) -> Option<PathBuf> {
+    match agent {
+        AcpAgent::ClaudeCode => None,
+        AcpAgent::Codex => Some(runs::codex_home(data_dir)),
+        AcpAgent::CodexLocal => Some(runs::codex_local_home(data_dir)),
+    }
+}
+
+/// Comprueba el servicio del modelo local (HU-037): `GET <url>/models` por loopback, ≤ 5 s,
+/// sin proxy ni redirecciones. Lo usan el supervisor antes de despachar y «Comprobar servicio
+/// local» del host. El resultado lo valida el núcleo (`LocalModelCheck::from_probe`).
+pub async fn probe_local_model(endpoint: &LocalModelEndpoint) -> LocalModelProbe {
+    match probe_models(
+        &endpoint.socket_addrs(),
+        &endpoint.host_header(),
+        &endpoint.models_path(),
+    )
+    .await
+    {
+        ModelsProbe::Listed(ids) => LocalModelProbe::Listed(ids),
+        ModelsProbe::NotResponding => LocalModelProbe::NotResponding,
+        ModelsProbe::InvalidResponse => LocalModelProbe::InvalidResponse,
     }
 }
 
 /// Variables propias del adaptador de `agent`, además de la lista común de adaptadores (las
 /// mismas al ejecutar y al comprobar el adaptador). Codex: su carpeta propia
-/// (`runs::codex_home`, que se crea 0700 si falta) y [`codex_env`]. E/S bloqueante y breve.
+/// (`runs::codex_home`, o `runs::codex_local_home` con modelo local; se crea 0700 si falta) y
+/// [`codex_env`]; con modelo local, además las variables de proxy de [`codex_local_env`]
+/// (loopback directo, el resto a un agujero negro). E/S bloqueante y breve.
 pub fn adapter_env(agent: AcpAgent, data_dir: &Path) -> std::io::Result<Vec<(OsString, OsString)>> {
-    match agent {
-        AcpAgent::ClaudeCode => Ok(Vec::new()),
-        AcpAgent::Codex => {
-            let home = runs::codex_home(data_dir);
+    match agent_codex_home(agent, data_dir) {
+        None => Ok(Vec::new()),
+        Some(home) => {
             ensure_codex_home(&home)?;
-            Ok(codex_env(&home))
+            let mut env = codex_env(&home);
+            if agent == AcpAgent::CodexLocal {
+                env.extend(codex_local_env());
+            }
+            Ok(env)
         }
     }
 }
@@ -719,6 +759,24 @@ async fn execute(
         )),
     }
 
+    // 0. HU-037 (CA-2): con modelo local, antes de tocar el disco, el servicio debe responder y
+    // tener el modelo.
+    if let DispatchExecutor::Acp {
+        local_model: Some(local),
+        ..
+    } = &dispatch.executor
+        && let Err(failure) = check_local_model(local, &mut log, &token).await
+    {
+        let _ = log.finish();
+        let outcome = if token.is_cancelled() {
+            RunOutcome::Cancelled
+        } else {
+            RunOutcome::Failed(failure)
+        };
+        finish(&shared, &dispatch, outcome).await;
+        return;
+    }
+
     // 1. Registrar el worktree antes de crearlo.
     if let Err(error) = runs::record_worktree(&shared.store, &shared.token, &run_id).await {
         log.write_system(&format!("No se pudo registrar el worktree: {error}"));
@@ -766,11 +824,16 @@ async fn execute(
             node_path,
             instructions,
             subagents,
+            local_model,
         } => {
             let launch = AcpLaunch {
                 agent,
                 adapter_path,
                 node_path,
+                local_model: local_model.map(|local| LocalModelConfig {
+                    base_url: local.endpoint.base_url,
+                    model: local.name,
+                }),
                 instructions,
                 // HU-031: definiciones de la instantánea (el núcleo solo las da con Claude Code).
                 subagents: subagents
@@ -787,6 +850,55 @@ async fn execute(
             run_acp(&shared, &dispatch, log, launch, &cancel, token).await;
         }
     }
+}
+
+/// Comprobación previa del modelo local (HU-037). Escribe en el registro lo que comprobó (la URL
+/// y el modelo los escribió la persona; nunca el cuerpo de la respuesta). Una cancelación
+/// durante la comprobación la interrumpe.
+async fn check_local_model(
+    local: &LocalModelTarget,
+    log: &mut OutputLog,
+    token: &CancelToken,
+) -> Result<(), RunFailure> {
+    let endpoint = &local.endpoint;
+    log.write_system(&format!(
+        "Comprobando el servicio del modelo local en {} (GET {}): modelo «{}».",
+        endpoint.base_url,
+        endpoint.models_path(),
+        local.name
+    ));
+    let mut waiter = token.clone();
+    let probe = tokio::select! {
+        probe = probe_local_model(endpoint) => probe,
+        () = waiter.cancelled() => {
+            log.write_system("Cancelado durante la comprobación del modelo local.");
+            return Err(RunFailure::Internal);
+        }
+    };
+    let check = runs::LocalModelCheck::from_probe(endpoint, Some(&local.name), probe);
+    let (failure, line) = match check.status {
+        runs::LocalModelStatus::Ready => {
+            log.write_system("El servicio local responde y tiene el modelo.");
+            return Ok(());
+        }
+        runs::LocalModelStatus::NotResponding => (
+            RunFailure::LocalModelNotResponding,
+            "El servicio local no responde (no se pudo conectar o no contestó en 5 s). No se \
+             crea el worktree.",
+        ),
+        runs::LocalModelStatus::ModelMissing => (
+            RunFailure::LocalModelMissing,
+            "El servicio local responde, pero su lista de modelos no incluye el configurado. No \
+             se crea el worktree.",
+        ),
+        runs::LocalModelStatus::InvalidResponse => (
+            RunFailure::LocalModelInvalidResponse,
+            "El servicio local no respondió con una lista de modelos compatible. No se crea el \
+             worktree.",
+        ),
+    };
+    log.write_system(line);
+    Err(failure)
 }
 
 /// `preparing → running` tras lanzar. Si ya había una petición de cancelación, cancela en
@@ -895,6 +1007,8 @@ struct AcpLaunch {
     adapter_path: PathBuf,
     /// Ruta de `node` configurada (HU-026): su carpeta va delante del `PATH` del adaptador.
     node_path: Option<PathBuf>,
+    /// Modelo local (HU-037), solo con `AcpAgent::CodexLocal`.
+    local_model: Option<LocalModelConfig>,
     instructions: String,
     /// Subagentes del Equipo que se definen en la sesión (HU-031).
     subagents: Vec<SubagentDefinition>,
@@ -926,17 +1040,23 @@ struct PreparedAcp {
 async fn prepare_acp(
     shared: &Shared,
     agent: AcpAgent,
+    local_model: Option<&LocalModelConfig>,
     worktree: &Path,
     log: &mut OutputLog,
 ) -> Result<PreparedAcp, RunFailure> {
+    if (agent == AcpAgent::CodexLocal) != local_model.is_some() {
+        log.write_system("El intento no trae el modelo local que necesita su agente.");
+        return Err(RunFailure::Internal);
+    }
     let data_dir = shared.config.data_dir.clone();
     let worktree = worktree.to_path_buf();
+    let local = local_model.cloned();
     let checked = tokio::task::spawn_blocking(move || {
         // Configuración del repositorio que el agente cargaría al abrir la sesión (perfil).
         let repository = has_repository_config(acp_profile(agent), &worktree);
         let env = adapter_env(agent, &data_dir);
         // Después de `adapter_env`, que crea la carpeta propia si falta.
-        let home = agent_home_config(agent, &data_dir);
+        let home = agent_home_config(agent, &data_dir, local.as_ref());
         let confinement = DataConfinement::new(&data_dir, &worktree);
         (repository, env, home, confinement)
     })
@@ -977,18 +1097,19 @@ async fn prepare_acp(
         Ok(None) => {}
         Ok(Some(name)) => {
             log.write_system(&format!(
-                "La carpeta de Codex de la app contiene «{name}» (configuración, reglas, \
-                 instrucciones o skills propias): Codex lo cargaría y podría saltarse los permisos. \
-                 No se lanza el adaptador."
+                "La carpeta de Codex de la app contiene «{name}» (configuración, credenciales, \
+                 reglas, instrucciones o skills propias): Codex lo cargaría y podría saltarse los \
+                 permisos. No se lanza el adaptador."
             ));
-            return Err(RunFailure::AgentConfigInCodexHome);
+            return Err(RunFailure::AgentConfigInCodexHome(agent));
         }
         Err(error) => {
             log.write_system(&format!(
-                "No se pudo comprobar la carpeta de Codex de la app: {}. No se lanza el adaptador.",
+                "No se pudo comprobar o preparar la carpeta de Codex de la app: {}. No se lanza el \
+                 adaptador.",
                 error.kind()
             ));
-            return Err(RunFailure::AgentConfigInCodexHome);
+            return Err(RunFailure::AgentConfigInCodexHome(agent));
         }
     }
     // HU-023: sin rutas canónicas no hay aislamiento posible → no se lanza (falla cerrado).
@@ -1005,10 +1126,14 @@ async fn prepare_acp(
     };
     let mut env = env;
     let sandbox = match agent {
-        AcpAgent::Codex => {
-            log.write_system(CODEX_HOME_NOTE);
+        AcpAgent::Codex | AcpAgent::CodexLocal => {
+            log.write_system(if local_model.is_some() {
+                CODEX_LOCAL_HOME_NOTE
+            } else {
+                CODEX_HOME_NOTE
+            });
             log.write_system(CODEX_CONFINEMENT_NOTE);
-            let config = codex_config(&confinement);
+            let config = codex_config(&confinement, local_model);
             for (name, value) in &mut env {
                 if name == "CODEX_CONFIG" {
                     *value = config.clone().into();
@@ -1028,16 +1153,33 @@ async fn prepare_acp(
     Ok(PreparedAcp { env, sandbox })
 }
 
-/// Configuración no admitida en la carpeta propia del agente (Codex: [`codex_home_config`]):
-/// el nombre de la entrada o `None`. E/S bloqueante y breve.
-fn agent_home_config(agent: AcpAgent, data_dir: &Path) -> std::io::Result<Option<&'static str>> {
-    match agent {
-        AcpAgent::ClaudeCode => Ok(None),
-        AcpAgent::Codex => {
-            let home = runs::codex_home(data_dir);
-            clear_codex_plugin_cache(&home)?;
-            codex_home_config(&home)
+/// Configuración no admitida en la carpeta propia del agente (Codex: [`codex_home_config`]; con
+/// modelo local, [`codex_local_home_config`] y después la app escribe su `config.toml`): el
+/// nombre de la entrada o `None`. E/S bloqueante y breve.
+fn agent_home_config(
+    agent: AcpAgent,
+    data_dir: &Path,
+    local: Option<&LocalModelConfig>,
+) -> std::io::Result<Option<&'static str>> {
+    let Some(home) = agent_codex_home(agent, data_dir) else {
+        return Ok(None);
+    };
+    clear_codex_plugin_cache(&home)?;
+    match (agent, local) {
+        (AcpAgent::CodexLocal, Some(local)) => {
+            // Dos intentos a la vez: comprobar y escribir de uno en uno.
+            let _guard = codex_local_home_lock();
+            if let Some(name) = codex_local_home_config(&home)? {
+                return Ok(Some(name));
+            }
+            write_codex_local_config(&home, local)?;
+            Ok(None)
         }
+        (AcpAgent::CodexLocal, None) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sin modelo local",
+        )),
+        _ => codex_home_config(&home),
     }
 }
 
@@ -1072,7 +1214,15 @@ async fn run_acp(
 ) {
     let agent = launch.agent;
     let mut log = log;
-    let mut prepared = match prepare_acp(shared, agent, &launch.worktree, &mut log).await {
+    let mut prepared = match prepare_acp(
+        shared,
+        agent,
+        launch.local_model.as_ref(),
+        &launch.worktree,
+        &mut log,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(failure) => {
             let _ = log.finish();

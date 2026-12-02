@@ -988,3 +988,26 @@ describe("Mesa: coste estimado del intento (HU-038)", () => {
     ).toBeVisible();
   });
 });
+
+describe("Mesa: Codex con modelo local (HU-037)", () => {
+  it("sienta a sus participantes como con cualquier otro agente", async () => {
+    setup({
+      executor: { kind: "codexLocal" },
+      participants: [
+        participant(0, { activity: "Leo el README", activityKind: "tool" }),
+      ],
+    });
+    const item = await screen.findByRole("listitem");
+    expect(within(item).getByText("Ada (A-1)")).toBeVisible();
+    expect(within(item).getByText("Trabajando")).toBeVisible();
+    expect(
+      within(item).getByRole("button", { name: /Pensamiento de Ada/ }),
+    ).toBeVisible();
+    expect(
+      within(item).getByRole("button", {
+        name: "Ver conversación de Ada (A-1)",
+      }),
+    ).toBeVisible();
+    expect(screen.queryByText(/Proceso de prueba/)).toBeNull();
+  });
+});

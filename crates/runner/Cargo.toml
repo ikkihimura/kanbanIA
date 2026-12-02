@@ -26,11 +26,15 @@ test = false
 
 [dependencies]
 dunce = { workspace = true }
+# HU-037: comprobar el servicio del modelo local (`GET /models` por loopback, sin proxy).
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 kanbania-core = { workspace = true, optional = true }
 process-wrap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true }

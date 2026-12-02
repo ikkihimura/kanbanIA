@@ -29,6 +29,7 @@ import type { RunActivityChange } from "../../contracts/generated/RunActivityCha
 import type { RunChange } from "../../contracts/generated/RunChange";
 import type { RunOutputView } from "../../contracts/generated/RunOutputView";
 import type { BuildingOverview } from "../../contracts/generated/BuildingOverview";
+import type { LocalModelCheck } from "../../contracts/generated/LocalModelCheck";
 import type { RunConversationPage } from "../../contracts/generated/RunConversationPage";
 import type { RunParticipantsView } from "../../contracts/generated/RunParticipantsView";
 import type { RunSettings } from "../../contracts/generated/RunSettings";
@@ -499,6 +500,22 @@ export function updateRunSettings(
  * delante del `PATH` del adaptador. Los fallos son `validation` en el campo de ese agente
  * (`claudeAcpPath` o `codexAcpPath`) o en `nodePath` si esa ruta no es válida.
  */
+/**
+ * «Comprobar servicio local» (HU-037): pide la lista de modelos al servicio del modelo local
+ * (solo direcciones del propio equipo) y dice si responde y si tiene el modelo. Con `baseUrl`
+ * o `model` comprueba lo escrito sin guardarlo; sin ellos, lo guardado; con `model` vacío solo
+ * devuelve la lista. Los fallos de formato son `validation` en `localModelBaseUrl` o
+ * `localModelName`. Los nombres de modelos son dato no confiable: texto plano.
+ */
+export function checkLocalModel(
+  input: { baseUrl?: string; model?: string } = {},
+): Promise<LocalModelCheck> {
+  const args: Record<string, unknown> = {};
+  if (input.baseUrl !== undefined) args.baseUrl = input.baseUrl;
+  if (input.model !== undefined) args.model = input.model;
+  return call("check_local_model", args);
+}
+
 export function checkAcpAdapter(
   agent: AcpAgent,
   path?: string,

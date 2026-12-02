@@ -688,6 +688,8 @@ async fn real_codex_refuses_repository_config() {
             retention_days: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+            local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+            local_model_name: kanbania_core::features::runs::TextChange::Keep,
         },
     )
     .await
@@ -944,7 +946,7 @@ async fn real_confined_turn(agent: Real, approve_all: bool) -> Option<(RealTurn,
     if agent == Real::Codex {
         for (name, value) in &mut extra_env {
             if name == "CODEX_CONFIG" {
-                *value = codex_config(&confinement).into();
+                *value = codex_config(&confinement, None).into();
             }
         }
     }

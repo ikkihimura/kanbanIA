@@ -12,6 +12,7 @@
 //!   el árbol de trabajo del repositorio original;
 //! - [`guard`]: guardián que termina el árbol de un intento si la app muere de golpe (Unix);
 //! - [`test_process`]: el proceso de prueba incluido («Proceso de prueba (sin IA)»);
+//! - [`local_model`]: comprobación del servicio del modelo local por loopback (HU-037);
 //! - [`supervisor`]: orquesta el núcleo (`runs::supervisor`) y los procesos.
 //!
 //! Todo lo que produce un proceso o Git es dato no confiable: los mensajes de error que se
@@ -22,6 +23,7 @@ pub mod acp;
 pub mod cleanup;
 mod env;
 pub mod guard;
+pub mod local_model;
 pub mod output;
 pub mod process;
 mod redact;

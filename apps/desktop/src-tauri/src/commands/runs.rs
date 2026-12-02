@@ -7,15 +7,16 @@
 use kanbania_core::error::{CoreError, ErrorPayload};
 use kanbania_core::features::runs::{
     self, AcpAdapterCheck, AcpAgent, CancelRunInput, CodexHomeStatus, CreateRunInput,
-    DecideApprovalInput, NodeCandidate, NodeSearchRoots, RecordWorktreeRemovalInput,
-    RemoveRunWorktreeInput, RunApproval, RunConversationPage, RunDetail, RunOutputView,
-    RunParticipantsView, RunSettings, RunState, RunSummary, RunWorktree, StartRunInput,
-    UpdateRunSettingsInput, WaitingApproval, WorktreeChanges, WorktreeRemoval,
+    DecideApprovalInput, LocalModelCheck, NodeCandidate, NodeSearchRoots,
+    RecordWorktreeRemovalInput, RemoveRunWorktreeInput, RunApproval, RunConversationPage,
+    RunDetail, RunOutputView, RunParticipantsView, RunSettings, RunState, RunSummary, RunWorktree,
+    StartRunInput, UpdateRunSettingsInput, WaitingApproval, WorktreeChanges, WorktreeRemoval,
 };
 use kanbania_core::platform::actor::Actor;
 use kanbania_runner::acp::{node_path_env, probe_adapter};
 use kanbania_runner::supervisor::{
-    adapter_env, git_config, read_run_conversation, read_run_output, read_run_participants,
+    adapter_env, git_config, probe_local_model, read_run_conversation, read_run_output,
+    read_run_participants,
 };
 use kanbania_runner::worktree::{
     DEFAULT_GIT_TIMEOUT, RemoveOutcome, WorktreeError, WorktreeErrorKind, remove_worktree,
@@ -428,6 +429,55 @@ pub async fn check_acp_adapter(
 #[tauri::command]
 pub async fn find_node_candidates() -> Vec<NodeCandidate> {
     runs::find_node_candidates(NodeSearchRoots::from_env()).await
+}
+
+/// «Comprobar servicio local» (HU-037): `GET <url>/models` al servicio del modelo local por
+/// loopback (≤ 5 s, sin proxy ni redirecciones, cuerpo ≤ 1 MiB) y devuelve si responde, si
+/// tiene el modelo y su lista de modelos (validada y recortada por el núcleo). Con `baseUrl`,
+/// esa URL sin guardar (mismas reglas que la configuración; vacía → error); sin ella, la
+/// guardada. Con `model`, ese nombre (vacío = solo la lista); sin él, el guardado (si no hay,
+/// solo la lista). Errores → `validation` en `localModelBaseUrl`/`localModelName`. Solo habla con
+/// `127.0.0.1`, `localhost` o `[::1]`. Nunca para agentes.
+#[tauri::command]
+pub async fn check_local_model(
+    slot: State<'_, StorageSlot>,
+    base_url: Option<String>,
+    model: Option<String>,
+) -> Result<LocalModelCheck, ErrorPayload> {
+    let saved = if base_url.is_none() || model.is_none() {
+        let store = slot.store().await?;
+        Some(
+            runs::get_run_settings(&store)
+                .await
+                .map_err(|e| e.to_payload(None))?,
+        )
+    } else {
+        None
+    };
+    let url = match base_url {
+        Some(typed) => typed,
+        None => saved
+            .as_ref()
+            .and_then(|settings| settings.local_model_base_url.clone())
+            .unwrap_or_default(),
+    };
+    let endpoint = runs::parse_local_model_base_url(&url).map_err(|e| e.to_payload(None))?;
+    let model = match model {
+        Some(typed) if typed.trim().is_empty() => None,
+        Some(typed) => Some(typed),
+        None => saved.and_then(|settings| settings.local_model_name),
+    };
+    let model = model
+        .as_deref()
+        .map(runs::validate_local_model_name)
+        .transpose()
+        .map_err(|e| e.to_payload(None))?;
+    let probe = probe_local_model(&endpoint).await;
+    Ok(LocalModelCheck::from_probe(
+        &endpoint,
+        model.as_deref(),
+        probe,
+    ))
 }
 
 /// Estado de la carpeta de Codex de la app (HU-021): su ruta (para que la persona inicie sesión

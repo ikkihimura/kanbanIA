@@ -1458,3 +1458,136 @@ fn cost_limit_through_ipc() {
     assert_eq!(detail["run"]["costLimitUsdMicros"], 2_500_000);
     tauri::async_runtime::block_on(app.state::<StorageSlot>().close());
 }
+
+/// Servicio de modelos de prueba (HU-037): responde `body` a cada conexión en un hilo propio
+/// y guarda la primera línea de cada petición.
+fn model_server(body: &'static str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = Vec::new();
+            let mut buf = [0_u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            seen.lock()
+                .unwrap()
+                .push(text.lines().next().unwrap_or_default().to_owned());
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (port, requests)
+}
+
+/// HU-037: la URL y el modelo locales se guardan y se quitan por IPC, y «Comprobar servicio
+/// local» habla solo con loopback: con la URL escrita o la guardada, valida la lista que
+/// devuelve el servicio y dice si tiene el modelo o si no responde.
+#[test]
+fn local_model_check_through_ipc() {
+    let data = tempfile::tempdir().unwrap();
+    let app = build_app(data.path());
+    let (port, requests) = model_server(
+        r#"{"object":"list","data":[{"id":"qwen3:0.6b"},{"id":"con espacio"},{"id":"llama3.2"}]}"#,
+    );
+    let url = format!("http://127.0.0.1:{port}/v1");
+    let check = |args: Value| invoke(&app, "check_local_model", args);
+
+    // Sin URL guardada ni escrita; una URL que no es de loopback; un nombre no válido.
+    let none = check(json!({})).unwrap_err();
+    assert_eq!(
+        (none["code"].as_str(), none["field"].as_str()),
+        (Some("validation"), Some("localModelBaseUrl"))
+    );
+    let remote = check(json!({ "baseUrl": "http://example.com:80/v1" })).unwrap_err();
+    assert_eq!(remote["field"], "localModelBaseUrl");
+    let bad_name = check(json!({ "baseUrl": url, "model": "mal nombre" })).unwrap_err();
+    assert_eq!(bad_name["field"], "localModelName");
+    assert!(requests.lock().unwrap().is_empty());
+
+    // Con la URL escrita.
+    let ready = check(json!({ "baseUrl": format!("{url}/"), "model": "qwen3:0.6b" })).unwrap();
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(ready["baseUrl"], url);
+    assert_eq!(ready["model"], "qwen3:0.6b");
+    assert_eq!(ready["models"], json!(["qwen3:0.6b", "llama3.2"]));
+    let missing = check(json!({ "baseUrl": url, "model": "otro" })).unwrap();
+    assert_eq!(missing["status"], "modelMissing");
+    let listed = check(json!({ "baseUrl": url, "model": "" })).unwrap();
+    assert_eq!(
+        (listed["status"].as_str(), &listed["model"]),
+        (Some("ready"), &Value::Null)
+    );
+    assert_eq!(
+        requests.lock().unwrap().first().map(String::as_str),
+        Some("GET /v1/models HTTP/1.1")
+    );
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let down =
+        check(json!({ "baseUrl": format!("http://127.0.0.1:{closed}"), "model": "x" })).unwrap();
+    assert_eq!(down["status"], "notResponding");
+    assert_eq!(down["models"], json!([]));
+
+    // Guardar, comprobar con lo guardado y quitar.
+    let settings = invoke(&app, "get_run_settings", json!({})).unwrap();
+    assert_eq!(settings["localModelBaseUrl"], Value::Null);
+    let input = |url: Value, model: Value, revision: &Value| {
+        json!({ "input": {
+            "expectedRevision": revision,
+            "maxConcurrency": 2,
+            "timeoutMinutes": 30,
+            "claudeAcpPath": null,
+            "codexAcpPath": null,
+            "nodePath": null,
+            "approvalNotifications": false,
+            "localModelBaseUrl": url,
+            "localModelName": model,
+        } })
+    };
+    let rejected = invoke(
+        &app,
+        "update_run_settings",
+        input(
+            json!("https://127.0.0.1:1"),
+            json!("qwen3:0.6b"),
+            &settings["revision"],
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(rejected["field"], "localModelBaseUrl");
+    let saved = invoke(
+        &app,
+        "update_run_settings",
+        input(json!(url), json!("qwen3:0.6b"), &settings["revision"]),
+    )
+    .unwrap();
+    assert_eq!(saved["localModelBaseUrl"], url);
+    assert_eq!(saved["localModelName"], "qwen3:0.6b");
+    let from_saved = check(json!({})).unwrap();
+    assert_eq!(from_saved["status"], "ready");
+    assert_eq!(from_saved["model"], "qwen3:0.6b");
+    let cleared = invoke(
+        &app,
+        "update_run_settings",
+        input(Value::Null, Value::Null, &saved["revision"]),
+    )
+    .unwrap();
+    assert_eq!(cleared["localModelBaseUrl"], Value::Null);
+    assert_eq!(cleared["localModelName"], Value::Null);
+}

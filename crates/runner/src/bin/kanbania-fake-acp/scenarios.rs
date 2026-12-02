@@ -42,6 +42,14 @@
 //! adicionales: `allow_once` solo para todo el turno). La variante Claude falla si recibe
 //! variables de Codex. Al arrancar anota `arranque` en `--log`.
 //!
+//! Codex con **modelo local** (HU-037): si `CODEX_CONFIG` trae `model_provider`, debe ser
+//! exactamente el proveedor de la app (`kanbania-local`, `wire_api = "responses"`, URL `http://`
+//! de loopback, sin `env_key`, `http_headers` ni `requires_openai_auth`), con `model`, un
+//! `config.toml` en `CODEX_HOME` con el mismo proveedor y sin `auth.json`; anota
+//! `modelo_local: <modelo> en <url>`. El resto de la configuración, igual que Codex. Las
+//! variables de proxy solo se admiten con `CODEX_HOME` = `…/codex-local-home` y entonces deben
+//! ser exactamente el agujero negro de la app (anota `proxy: agujero negro salvo loopback`).
+//!
 //! `approval` (HU-020) pide permiso para `touch nota.txt` y espera la respuesta tanto como
 //! haga falta (también durante una cancelación); anota el resultado en `--log`
 //! (`permiso: <optionId>` o `permiso: cancelled`) y, solo si se permitió, crea `nota.txt` en
@@ -95,6 +103,12 @@ const CODEX_ONLY: [&str; 4] = [
 ];
 /// Modelo que declara la variante Codex.
 const CODEX_MODEL: &str = "gpt-falso-1[medium]";
+
+/// Modelo local de `CODEX_CONFIG` (HU-037), si lo hay.
+fn local_model_name() -> Option<String> {
+    let config: Value = serde_json::from_str(&std::env::var("CODEX_CONFIG").ok()?).ok()?;
+    config["model"].as_str().map(str::to_owned)
+}
 
 /// Ejecuta el escenario y devuelve el código de salida.
 pub fn run(args: &[String]) -> i32 {
@@ -182,6 +196,14 @@ impl Fake {
     /// Entorno propio de cada variante (además de la lista común de adaptadores).
     fn check_flavor_env(&self) -> Result<(), String> {
         let var = |name: &str| std::env::var(name).ok();
+        // HU-037: las variables de proxy solo las recibe Codex con modelo local.
+        let local_home = var("CODEX_HOME").is_some_and(|h| h.ends_with("codex-local-home"));
+        let proxies: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, _)| name.to_ascii_lowercase().contains("proxy"))
+            .collect();
+        if !local_home && !proxies.is_empty() {
+            return Err("variables de proxy fuera de Codex con modelo local".into());
+        }
         if !self.codex {
             return match CODEX_ONLY
                 .iter()
@@ -190,6 +212,20 @@ impl Fake {
                 Some(name) => Err(format!("{name} fuera de Codex")),
                 None => Ok(()),
             };
+        }
+        if local_home {
+            let blackhole = proxies.len() == 8
+                && proxies
+                    .iter()
+                    .all(|(name, value)| match name.to_ascii_lowercase().as_str() {
+                        "no_proxy" => value == "127.0.0.1,localhost,::1",
+                        "https_proxy" | "http_proxy" | "all_proxy" => value == "http://127.0.0.1:9",
+                        _ => false,
+                    });
+            if !blackhole {
+                return Err("variables de proxy del modelo local".into());
+            }
+            self.note("proxy: agujero negro salvo loopback");
         }
         let mut names: Vec<String> = std::env::vars_os()
             .map(|(name, _)| name.to_string_lossy().into_owned())
@@ -228,6 +264,25 @@ impl Fake {
         let permissions = base
             .as_object_mut()
             .map(|m| (m.remove("default_permissions"), m.remove("permissions")));
+        // HU-037: proveedor del modelo local (las tres claves juntas o ninguna).
+        let local = base.as_object_mut().map(|m| {
+            (
+                m.remove("model_provider"),
+                m.remove("model_providers"),
+                m.remove("model"),
+                m.remove("check_for_update_on_startup"),
+                m.remove("cli_auth_credentials_store"),
+            )
+        });
+        match local {
+            Some((None, None, None, None, None)) | None => {}
+            Some((Some(provider), Some(providers), Some(model), Some(updates), Some(store)))
+                if updates == false && store == "file" =>
+            {
+                self.check_local_model(&home, &provider, &providers, &model)?;
+            }
+            Some(_) => return Err("CODEX_CONFIG (modelo local incompleto)".into()),
+        }
         if config.is_null()
             || base != expected
             || config["features"]["remote_plugin"] != false
@@ -259,6 +314,7 @@ impl Fake {
                 "backups",
                 "runs",
                 "codex-home",
+                "codex-local-home",
             ]
             .iter()
             .filter_map(|name| root.map(|r| r.join(name)))
@@ -266,7 +322,7 @@ impl Fake {
             .collect();
             let filesystem = profile["filesystem"].as_object();
             let well_formed = filesystem.is_some_and(|f| {
-                required.len() == 5
+                required.len() == 6
                     && required
                         .iter()
                         .all(|p| f.get(p).is_some_and(|a| a == "deny"))
@@ -282,6 +338,50 @@ impl Fake {
                 filesystem.map_or(0, serde_json::Map::len)
             ));
         }
+        Ok(())
+    }
+
+    /// HU-037: el proveedor del modelo local que fija la app, y su `config.toml`.
+    fn check_local_model(
+        &self,
+        home: &str,
+        provider: &Value,
+        providers: &Value,
+        model: &Value,
+    ) -> Result<(), String> {
+        let entry = &providers["kanbania-local"];
+        let url = entry["base_url"].as_str().unwrap_or_default();
+        let loopback = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+            .iter()
+            .any(|prefix| url.starts_with(prefix));
+        let well_formed = provider == "kanbania-local"
+            && providers.as_object().is_some_and(|m| m.len() == 1)
+            && entry.as_object().is_some_and(|m| m.len() == 3)
+            && entry["name"].is_string()
+            && entry["wire_api"] == "responses"
+            && loopback
+            && model.as_str().is_some_and(|m| !m.is_empty());
+        if !well_formed {
+            return Err("CODEX_CONFIG (proveedor del modelo local)".into());
+        }
+        let home = std::path::Path::new(home);
+        if home.join("auth.json").exists() {
+            return Err("auth.json en la carpeta del modelo local".into());
+        }
+        let toml = std::fs::read_to_string(home.join("config.toml")).unwrap_or_default();
+        let model = model.as_str().unwrap_or_default();
+        let matches = toml.contains("model_provider = \"kanbania-local\"")
+            && toml.contains(&format!("model = \"{model}\""))
+            && toml.contains(&format!("base_url = \"{url}\""))
+            && toml.contains("wire_api = \"responses\"")
+            && toml.contains("check_for_update_on_startup = false")
+            && toml.contains("cli_auth_credentials_store = \"file\"")
+            && !toml.contains("env_key")
+            && !toml.contains("requires_openai_auth");
+        if !matches {
+            return Err("config.toml del modelo local".into());
+        }
+        self.note(&format!("modelo_local: {model} en {url}"));
         Ok(())
     }
 
@@ -488,6 +588,9 @@ impl Fake {
         }
         if self.codex {
             // Como `codex-acp` 2.5.0 con `INITIAL_AGENT_MODE=read-only`.
+            // HU-037: con modelo local declara ese modelo, como `codex-acp` («<modelo>[medium]»).
+            let model = local_model_name()
+                .map_or_else(|| CODEX_MODEL.to_owned(), |name| format!("{name}[medium]"));
             send(&json!({"jsonrpc":"2.0","id":id,"result":{
                 "sessionId": SESSION_ID,
                 "modes": {
@@ -500,12 +603,12 @@ impl Fake {
                     ]
                 },
                 "models": {
-                    "currentModelId": CODEX_MODEL,
-                    "availableModels": [{"modelId": CODEX_MODEL, "name": "Modelo falso"}]
+                    "currentModelId": model,
+                    "availableModels": [{"modelId": model, "name": "Modelo falso"}]
                 },
                 "configOptions": [
                     {"id":"mode","name":"Modo","category":"mode","type":"select","currentValue":"read-only","options":[]},
-                    {"id":"model","name":"Modelo","category":"model","type":"select","currentValue":CODEX_MODEL,"options":[]}
+                    {"id":"model","name":"Modelo","category":"model","type":"select","currentValue":model,"options":[]}
                 ]
             }}));
             return None;

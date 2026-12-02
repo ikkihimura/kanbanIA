@@ -2,8 +2,8 @@
 import type { TestScenario } from "./TestScenario";
 
 /**
- * Ejecutor elegido al pedir el inicio (HU-019, HU-021). JSON con etiqueta `kind`:
- * `{ "kind": "testProcess", "scenario": "success" }`, `{ "kind": "claudeAcp" }` o
- * `{ "kind": "codexAcp" }`.
+ * Ejecutor elegido al pedir el inicio (HU-019, HU-021, HU-037). JSON con etiqueta `kind`:
+ * `{ "kind": "testProcess", "scenario": "success" }`, `{ "kind": "claudeAcp" }`,
+ * `{ "kind": "codexAcp" }` o `{ "kind": "codexLocal" }`.
  */
-export type RunExecutor = { "kind": "testProcess", scenario: TestScenario, } | { "kind": "claudeAcp" } | { "kind": "codexAcp" };
+export type RunExecutor = { "kind": "testProcess", scenario: TestScenario, } | { "kind": "claudeAcp" } | { "kind": "codexAcp" } | { "kind": "codexLocal" };

@@ -2190,6 +2190,9 @@ name = "kanbania-runner"
 version = "0.2.0"
 dependencies = [
  "dunce",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "kanbania-core",
  "nix",
  "process-wrap",

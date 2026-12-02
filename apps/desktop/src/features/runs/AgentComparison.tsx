@@ -30,6 +30,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
     values: {
       claudeCode: said("Te pide permiso (Permitir una vez / Rechazar)."),
       codex: said("Te pide permiso (Permitir una vez / Rechazar)."),
+      codexLocal: said("Como Codex: te pide permiso."),
     },
   },
   {
@@ -41,6 +42,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codex: said(
         "Lee sin preguntar, también fuera del worktree, salvo los datos de la app (fila siguiente).",
       ),
+      codexLocal: said("Como Codex."),
     },
   },
   {
@@ -52,6 +54,9 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codex: fromCode(
         "La app le da un perfil de permisos que su sandbox aplica a sus comandos (comprobado con «codex sandbox»; en la app, el modelo no intentó leerlos). Windows sin comprobar. Un comando que apruebes para salir del sandbox ya no queda limitado.",
       ),
+      codexLocal: fromCode(
+        "El mismo perfil de permisos que Codex; con el modelo local no se ha comprobado aparte.",
+      ),
     },
   },
   {
@@ -61,6 +66,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codex: said(
         "Su turno se detiene: Codex no admite «rechazar y continuar» al escribir archivos.",
       ),
+      codexLocal: said("Como Codex: su turno se detiene."),
     },
   },
   {
@@ -68,6 +74,9 @@ export const AGENT_COMPARISON: readonly Row[] = [
     values: {
       claudeCode: said("No comprobado."),
       codex: fromCode("Pide permiso; sin permiso, su sandbox la bloquea."),
+      codexLocal: said(
+        "El modelo solo se consulta en tu equipo. Codex, por su cuenta, se conecta a github.com y a chatgpt.com para sus plugins (observado); la app no puede impedirlo.",
+      ),
     },
   },
   {
@@ -79,6 +88,9 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codex: said(
         "Usa una carpeta de Codex propia de la app, sin tu configuración, servidores MCP, reglas ni historial, sin tus skills (~/.agents) ni los plugins de tu cuenta; solo ve sus skills de sistema. No se lanza si el repositorio contiene .codex/.",
       ),
+      codexLocal: said(
+        "Otra carpeta propia de la app, solo para modelos locales y sin tu cuenta de Codex: no se lanza si contiene credenciales. No recibe subagentes del Equipo.",
+      ),
     },
   },
   {
@@ -86,6 +98,7 @@ export const AGENT_COMPARISON: readonly Row[] = [
     values: {
       claudeCode: said("No comprobado."),
       codex: fromCode("Una, para poner título a la sesión."),
+      codexLocal: said("No comprobado."),
     },
   },
   {
@@ -97,6 +110,9 @@ export const AGENT_COMPARISON: readonly Row[] = [
       codex: said(
         `Informa tokens, pero no coste (${NOT_AVAILABLE}): el tope de gasto no se aplica.`,
       ),
+      codexLocal: said(
+        `Como Codex: tokens sí, coste no (${NOT_AVAILABLE}); el tope de gasto no se aplica.`,
+      ),
     },
   },
   {
@@ -104,11 +120,12 @@ export const AGENT_COMPARISON: readonly Row[] = [
     values: {
       claudeCode: said("No disponible en la app."),
       codex: said("No disponible en la app."),
+      codexLocal: said("No disponible en la app."),
     },
   },
 ];
 
-const AGENTS: readonly AcpAgent[] = ["claudeCode", "codex"];
+const AGENTS: readonly AcpAgent[] = ["claudeCode", "codex", "codexLocal"];
 
 /** Tabla accesible (cabeceras de fila y columna) con las diferencias entre agentes. */
 export function AgentComparison() {

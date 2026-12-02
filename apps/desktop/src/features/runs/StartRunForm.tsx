@@ -26,6 +26,7 @@ import {
   acpAgentOf,
   CLAUDE_ACP_LABEL,
   CODEX_ACP_LABEL,
+  CODEX_LOCAL_LABEL,
   SCENARIOS,
   SCENARIO_LABEL,
   TEST_PROCESS_LABEL,
@@ -81,6 +82,11 @@ export function StartRunForm({
       ready.codexAcpPath !== null &&
       codexHome.state.status === "ready" &&
       codexHome.state.data.signedIn,
+    // Mismo adaptador que Codex, pero sin su sesión: necesita la dirección y el modelo.
+    codexLocal:
+      ready?.codexAcpPath != null &&
+      ready.localModelBaseUrl !== null &&
+      ready.localModelName !== null,
   };
   // Por defecto, el proceso de prueba: no lanza IA ni consume saldo sin elegirlo.
   const [kind, setKind] = useState<ExecutorKind>("testProcess");
@@ -271,7 +277,7 @@ export function StartRunForm({
       {/* El tope se fijó al preparar el intento; aquí se dice qué pasa con el ejecutor elegido. */}
       {costLimitUsdMicros !== null && (
         <p className="run-detail__info">
-          {kind === "codexAcp"
+          {kind === "codexAcp" || kind === "codexLocal"
             ? "Codex no informa coste: el tope no se aplicará."
             : kind === "testProcess"
               ? "El proceso de prueba no gasta: el tope de gasto de este intento no se usa."
@@ -315,6 +321,31 @@ export function StartRunForm({
           10 minutos, se rechaza. En macOS se ejecuta en un sandbox que le
           impide leer directamente los datos de Kanban IA; en Windows, no.
         </p>
+      ) : kind === "codexLocal" ? (
+        <div className="run-detail__info">
+          <p>
+            Lanza Codex en el worktree con las instrucciones de la instantánea,
+            contra el modelo local configurado
+            {ready?.localModelName != null && ready.localModelBaseUrl != null
+              ? ` (${ready.localModelName} en ${ready.localModelBaseUrl})`
+              : ""}
+            . No usa tu cuenta de Codex: tiene una carpeta propia de la app para
+            modelos locales. Antes de lanzarlo, la app comprueba que el servicio
+            responde y que tiene ese modelo; si no, el intento queda «Fallido» y
+            su motivo dice qué falta.
+          </p>
+          <p>
+            Mismas aprobaciones y mismo aislamiento que Codex: cada petición de
+            permiso aparece en el detalle del intento, lee archivos sin
+            preguntar salvo los datos de Kanban IA, y rechazar una escritura
+            detiene su turno. No recibe los subagentes del Equipo.
+          </p>
+          <p>
+            La app solo habla con tu equipo. Codex, por su cuenta, se conecta a
+            github.com y a chatgpt.com para sus plugins (lo hemos observado) y
+            la app no puede impedirlo.
+          </p>
+        </div>
       ) : (
         <div className="run-detail__info">
           <p>
@@ -334,12 +365,12 @@ export function StartRunForm({
       )}
 
       <p className="field__hint">
-        Con Claude Code o Codex, el intento se atribuye al agente del equipo
-        asignado a la historia: su nombre y su avatar no cambian según el
-        ejecutor que elijas.
+        Con Claude Code o Codex (también con modelo local), el intento se
+        atribuye al agente del equipo asignado a la historia: su nombre y su
+        avatar no cambian según el ejecutor que elijas.
       </p>
       <details>
-        <summary>Comparar Claude Code y Codex</summary>
+        <summary>Comparar Claude Code, Codex y Codex con modelo local</summary>
         <AgentComparison />
       </details>
 
@@ -412,11 +443,14 @@ const ACP_OPTIONS: readonly {
 }[] = [
   { agent: "claudeCode", kind: "claudeAcp", label: CLAUDE_ACP_LABEL },
   { agent: "codex", kind: "codexAcp", label: CODEX_ACP_LABEL },
+  { agent: "codexLocal", kind: "codexLocal", label: CODEX_LOCAL_LABEL },
 ];
 
 const ADAPTER_EXECUTABLE: Record<AcpAgent, string> = {
   claudeCode: "claude-agent-acp",
   codex: "codex-acp",
+  // El modelo local usa el mismo adaptador de Codex.
+  codexLocal: "codex-acp",
 };
 
 interface UnavailableProps {
@@ -431,7 +465,8 @@ interface UnavailableProps {
  * configuración lo muestra el formulario una sola vez (sirve para los dos agentes).
  */
 function AcpUnavailable({ id, agent, settings, codexHome }: UnavailableProps) {
-  const name = ACP_AGENT_NAME[agent];
+  // El modelo local usa el adaptador de Codex: se nombra ese, no un adaptador propio.
+  const name = ACP_AGENT_NAME[agent === "codexLocal" ? "codex" : agent];
   if (settings.status === "loading")
     return (
       <p id={id} className="field__hint">
@@ -451,6 +486,20 @@ function AcpUnavailable({ id, agent, settings, codexHome }: UnavailableProps) {
         ventana).
       </p>
     );
+  if (agent === "codexLocal") {
+    const missing = [
+      settings.data.localModelBaseUrl === null
+        ? "la dirección del servicio local"
+        : null,
+      settings.data.localModelName === null ? "el modelo" : null,
+    ].filter((part) => part !== null);
+    return (
+      <p id={id} className="field__hint">
+        No disponible: configura {missing.join(" y ")} en Sistema → Ejecuciones
+        («Modelo local (Codex)»).
+      </p>
+    );
+  }
   // Solo Codex llega aquí: necesita además sesión iniciada en la carpeta de la app.
   if (codexHome.status === "loading")
     return (

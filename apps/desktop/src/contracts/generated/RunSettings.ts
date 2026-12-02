@@ -41,4 +41,14 @@ retentionDays: number,
  * Tope de gasto que la app propone al preparar un intento, en millonésimas de dólar
  * (HU-038; 0,01–1 000 USD). `null` = sin tope. No cambia los intentos ya creados.
  */
-defaultCostLimitUsdMicros: number | null, revision: number, };
+defaultCostLimitUsdMicros: number | null, 
+/**
+ * URL base del servicio del modelo local (HU-037), normalizada: `http://`, host
+ * `127.0.0.1`, `localhost` o `[::1]`, puerto explícito y ruta opcional (p. ej.
+ * `http://127.0.0.1:11434/v1`). `null` = no configurado.
+ */
+localModelBaseUrl: string | null, 
+/**
+ * Nombre del modelo en ese servicio (HU-037; p. ej. `qwen3:0.6b`). `null` = no configurado.
+ */
+localModelName: string | null, revision: number, };

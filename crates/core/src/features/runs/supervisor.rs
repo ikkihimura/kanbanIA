@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sqlx::SqliteConnection;
 
 use super::approval::close_orphaned_approvals;
+use super::local_model::LocalModelTarget;
 use super::run::{RunState, RunSummary, require_run_any, transition, validate_id};
 use super::runnable::ensure_runnable;
 use super::settings::load_settings;
@@ -107,6 +108,10 @@ pub enum DispatchExecutor {
         /// con Claude Code; con cualquier otro agente va vacía (y las instrucciones no los
         /// anuncian).
         subagents: Vec<DispatchSubagent>,
+        /// Modelo local (HU-037): solo con `AcpAgent::CodexLocal`, leído de la configuración al
+        /// despachar y ya validado (URL de loopback y nombre). El supervisor comprueba que el
+        /// servicio responde y tiene el modelo antes de crear el worktree.
+        local_model: Option<LocalModelTarget>,
     },
 }
 
@@ -215,8 +220,20 @@ pub enum RunFailure {
     /// lanza.
     AgentConfigInRepository(AcpAgent),
     /// ACP (Codex, HU-021): la carpeta de Codex de la app (`CODEX_HOME`) contiene configuración
-    /// (`config.toml`, reglas, `AGENTS.md`…) que Codex cargaría: no se lanza.
-    AgentConfigInCodexHome,
+    /// (`config.toml`, reglas, `AGENTS.md`…) que Codex cargaría: no se lanza. Con modelo local
+    /// (HU-037), la carpeta es `codex-local-home` y su `config.toml` lo escribe la app.
+    AgentConfigInCodexHome(AcpAgent),
+    /// HU-037: falta la URL del servicio o el nombre del modelo local (se quitaron tras pedir el
+    /// inicio).
+    LocalModelNotConfigured,
+    /// HU-037: el servicio del modelo local no responde (no se pudo conectar o no contestó a
+    /// tiempo). El motivo incluye la URL configurada (la escribió la persona).
+    LocalModelNotResponding,
+    /// HU-037: el servicio responde, pero su lista de modelos no incluye el configurado.
+    LocalModelMissing,
+    /// HU-037: el servicio responde, pero no con una lista de modelos compatible con la API de
+    /// OpenAI.
+    LocalModelInvalidResponse,
 }
 
 impl RunFailure {
@@ -241,7 +258,7 @@ impl RunFailure {
                 "No se pudo lanzar el adaptador de Claude Code configurado. Consulta el registro \
                  del intento."
             }
-            Self::AdapterSpawnFailed(AcpAgent::Codex) => {
+            Self::AdapterSpawnFailed(AcpAgent::Codex | AcpAgent::CodexLocal) => {
                 "No se pudo lanzar el adaptador de Codex configurado. Consulta el registro del \
                  intento."
             }
@@ -260,6 +277,10 @@ impl RunFailure {
             Self::AgentAuthRequired(AcpAgent::Codex) => {
                 "Codex necesita iniciar sesión en la carpeta de Codex de la app: usa el comando \
                  que muestra Sistema → Ejecuciones."
+            }
+            Self::AgentAuthRequired(AcpAgent::CodexLocal) => {
+                "Codex pidió iniciar sesión pese a usar el modelo local: la app no inicia sesión \
+                 por su cuenta. Comprueba la versión del adaptador de Codex."
             }
             Self::AgentModeUnavailable => {
                 "El agente no permite fijar un modo que pida permiso antes de actuar: no se \
@@ -286,17 +307,33 @@ impl RunFailure {
             Self::AdapterMissing(AcpAgent::ClaudeCode) => {
                 "No se encontró el adaptador de Claude Code configurado o no es ejecutable."
             }
-            Self::AdapterMissing(AcpAgent::Codex) => {
+            Self::AdapterMissing(AcpAgent::Codex | AcpAgent::CodexLocal) => {
                 "No se encontró el adaptador de Codex configurado o no es ejecutable."
             }
-            Self::AgentConfigInRepository(AcpAgent::Codex) => {
+            Self::AgentConfigInRepository(AcpAgent::Codex | AcpAgent::CodexLocal) => {
                 "El repositorio contiene configuración de Codex (.codex/), que podría saltarse los \
                  permisos o lanzar programas: la app no ejecuta Codex en él."
             }
-            Self::AgentConfigInCodexHome => {
+            Self::AgentConfigInCodexHome(AcpAgent::Codex | AcpAgent::ClaudeCode) => {
                 "La carpeta de Codex de la app contiene configuración (config.toml, reglas, \
                  AGENTS.md…) que podría saltarse los permisos: bórrala o vuelve a crear la \
                  carpeta e inicia sesión de nuevo."
+            }
+            Self::AgentConfigInCodexHome(AcpAgent::CodexLocal) => {
+                "La carpeta codex-local-home contiene credenciales o configuración (reglas, \
+                 AGENTS.md, skills…) que podría saltarse los permisos: bórrala y reinténtalo."
+            }
+            Self::LocalModelNotConfigured => {
+                "Configura la URL del servicio y el nombre del modelo local en Sistema → \
+                 Ejecuciones."
+            }
+            Self::LocalModelNotResponding => {
+                "El servicio del modelo local no responde. Arráncalo y vuelve a intentarlo."
+            }
+            Self::LocalModelMissing => "El servicio local no tiene el modelo configurado.",
+            Self::LocalModelInvalidResponse => {
+                "El servicio local no respondió con una lista de modelos compatible con la API \
+                 de OpenAI (GET /models)."
             }
             Self::AgentConfigInRepository(AcpAgent::ClaudeCode) => {
                 "El repositorio contiene configuración del agente que podría saltarse los \
@@ -509,7 +546,7 @@ async fn prepare(
     let settings = load_settings(conn).await?;
     let executor = match executor {
         RunExecutor::TestProcess { scenario } => DispatchExecutor::TestProcess(scenario),
-        RunExecutor::ClaudeAcp | RunExecutor::CodexAcp => {
+        RunExecutor::ClaudeAcp | RunExecutor::CodexAcp | RunExecutor::CodexLocal => {
             let Some(agent) = executor.acp_agent() else {
                 return Err(CoreError::Database(sqlx::Error::Decode(
                     "ejecutor ACP sin agente".into(),
@@ -520,6 +557,17 @@ async fn prepare(
                 return Ok(Prepared::Rejected(
                     RunFailure::AdapterMissing(agent).reason().to_owned(),
                 ));
+            };
+            // HU-037: la persona pudo quitar la URL o el modelo después de pedir el inicio.
+            let local_model = if agent == AcpAgent::CodexLocal {
+                let Some(target) = settings.local_model() else {
+                    return Ok(Prepared::Rejected(
+                        RunFailure::LocalModelNotConfigured.reason().to_owned(),
+                    ));
+                };
+                Some(target)
+            } else {
+                None
             };
             let snapshot = load_snapshot(conn, &run.id).await?;
             // Solo Claude Code recibe definiciones de subagentes (Codex: `multi_agent`
@@ -543,6 +591,7 @@ async fn prepare(
                 node_path: settings.node_path.as_deref().map(PathBuf::from),
                 instructions: agent_instructions(&snapshot, repository_id, !subagents.is_empty()),
                 subagents,
+                local_model,
             }
         }
     };
@@ -562,6 +611,47 @@ async fn prepare(
         cost_limit_usd_micros: run.cost_limit_usd_micros,
     })))
 }
+
+/// Motivo de `RunOutcome::Failed`. Los fallos del modelo local (HU-037) nombran la URL y el
+/// modelo de la configuración vigente (los escribió la persona; nunca la respuesta del
+/// servicio). Si ya no están configurados, el motivo genérico.
+async fn failure_reason(
+    conn: &mut SqliteConnection,
+    failure: RunFailure,
+) -> Result<String, CoreError> {
+    let local = match failure {
+        RunFailure::LocalModelNotResponding
+        | RunFailure::LocalModelMissing
+        | RunFailure::LocalModelInvalidResponse => load_settings(conn).await?.local_model(),
+        _ => None,
+    };
+    let detailed = match (failure, local) {
+        (RunFailure::LocalModelNotResponding, Some(local)) => Some(format!(
+            "El servicio del modelo local no responde en {}. Arráncalo (p. ej. `docker start \
+             kanbania-ollama`) y vuelve a intentarlo.",
+            local.endpoint.base_url
+        )),
+        (RunFailure::LocalModelMissing, Some(local)) => Some(format!(
+            "El servicio local de {} no tiene el modelo {}: descárgalo o corrige el nombre en \
+             Sistema → Ejecuciones.",
+            local.endpoint.base_url, local.name
+        )),
+        (RunFailure::LocalModelInvalidResponse, Some(local)) => Some(format!(
+            "El servicio de {} no respondió con una lista de modelos compatible (GET /models): \
+             comprueba la URL (p. ej. que termine en /v1).",
+            local.endpoint.base_url
+        )),
+        _ => None,
+    };
+    // El motivo admite 200 caracteres: con una URL o un nombre largos, el genérico (nunca uno
+    // cortado).
+    Ok(detailed
+        .filter(|text| text.chars().count() <= MAX_REASON_CHARS)
+        .unwrap_or_else(|| failure.reason().to_owned()))
+}
+
+/// Longitud máxima de `runs.end_reason` (también la impone la base).
+const MAX_REASON_CHARS: usize = 200;
 
 /// Motivo de `RunOutcome::CostLimitReached`, con el tope del intento.
 fn cost_limit_reason(limit: Option<i64>) -> String {
@@ -835,7 +925,9 @@ pub async fn finish_run(
                         })?;
                         (RunState::Cancelled, reason)
                     }
-                    RunOutcome::Failed(failure) => (RunState::Failed, failure.reason().to_owned()),
+                    RunOutcome::Failed(failure) => {
+                        (RunState::Failed, failure_reason(conn, failure).await?)
+                    }
                     RunOutcome::CostLimitReached => (
                         RunState::Failed,
                         cost_limit_reason(run.cost_limit_usd_micros),

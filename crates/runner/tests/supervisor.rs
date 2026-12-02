@@ -326,6 +326,8 @@ impl Env {
                 retention_days: None,
                 approval_notifications: false,
                 default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
+                local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
+                local_model_name: kanbania_core::features::runs::TextChange::Keep,
             },
         )
         .await
