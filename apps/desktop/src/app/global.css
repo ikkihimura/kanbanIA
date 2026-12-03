@@ -1707,29 +1707,114 @@ fieldset.run-start__scenarios legend {
 }
 
 /*
- * Asientos alrededor de la mesa: el coordinador en la cabecera (fila 1), la mesa en la columna
- * central (pseudo-elemento, decorativa) y los subagentes alternando a izquierda y derecha en
- * orden de lanzamiento. El orden del DOM (y de tabulación) es coordinador, subagente 1, 2…
+ * Sala de la mesa (HU-040): escena cenital al estilo de los RPG de 16 bits, dibujada solo con
+ * CSS (pared con ventanas, zócalo y suelo de baldosas; sin imágenes). El coordinador va en la
+ * cabecera (fila 1), la mesa en la columna central (pseudo-elemento, decorativa) y los
+ * subagentes alternan a izquierda y derecha en orden de lanzamiento. El orden del DOM (y de
+ * tabulación) es coordinador, subagente 1, 2…
  */
 .mesa__seats {
+  --room-ink: #2c2238;
+  --room-floor: #ead9aa;
+  --room-floor-line: #d3bf8c;
+
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(72px, 200px) minmax(0, 1fr);
   gap: 16px;
   margin: 0;
-  padding: 0;
+  padding: 68px 16px 24px;
   list-style: none;
+  border: 4px solid var(--room-ink);
+  border-radius: 8px;
+  background:
+    linear-gradient(#c9ecfa, #8fd0f0) 36px 12px / 40px 24px no-repeat,
+    linear-gradient(#f8f8ee, #f8f8ee) 32px 8px / 48px 32px no-repeat,
+    linear-gradient(#c9ecfa, #8fd0f0) right 36px top 12px / 40px 24px no-repeat,
+    linear-gradient(#f8f8ee, #f8f8ee) right 32px top 8px / 48px 32px no-repeat,
+    linear-gradient(#5a4130, #5a4130) 0 48px / 100% 4px no-repeat,
+    linear-gradient(#8ccab2, #6fae96) 0 0 / 100% 48px no-repeat,
+    linear-gradient(to right, var(--room-floor-line) 2px, transparent 2px) 0
+      52px / 32px 32px,
+    linear-gradient(to bottom, var(--room-floor-line) 2px, transparent 2px) 0
+      52px / 32px 32px,
+    var(--room-floor);
 }
 
+/* Mesa de madera vista desde arriba, con canto frontal, dos hojas y una taza. */
 .mesa__seats::before {
   content: "";
   grid-column: 2;
   grid-row: 2 / span 4;
   min-height: 112px;
-  border: 2px solid var(--color-border);
-  background: var(--color-surface-raised);
-  box-shadow:
-    inset 0 0 0 var(--pixel) var(--color-surface),
-    var(--pixel) var(--pixel) 0 0 var(--color-bg);
+  border: 4px solid var(--room-ink);
+  border-bottom-width: 16px;
+  border-bottom-color: #8a5428;
+  border-radius: 8px;
+  outline: 4px solid var(--room-ink);
+  outline-offset: -4px;
+  background:
+    linear-gradient(#fbfbf2, #fbfbf2) 16px 16px / 20px 24px no-repeat,
+    linear-gradient(#fbfbf2, #fbfbf2) right 16px bottom 16px / 20px 24px
+      no-repeat,
+    linear-gradient(#b64a4a, #b64a4a) right 20px top 16px / 8px 8px no-repeat,
+    linear-gradient(#e2ab6a, #e2ab6a) 0 0 / 100% 4px no-repeat,
+    #cf8f4e;
+  box-shadow: 0 8px 0 0 rgb(44 34 56 / 25%);
+}
+
+/* Sobre el suelo claro, el foco lleva un borde oscuro para que se vea siempre. */
+.mesa__seats :focus-visible {
+  box-shadow: 0 0 0 6px var(--room-ink);
+}
+
+/* Los textos van en placas, como las cajas de texto del género. */
+.mesa__seats .mesa__name,
+.mesa__seats .mesa__role,
+.mesa__seats .mesa__open-hint {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--color-surface);
+}
+
+.mesa__seats .mesa__name {
+  border: 2px solid var(--color-text);
+  box-shadow: 0 0 0 2px var(--room-ink);
+}
+
+.mesa__seats .badge {
+  box-shadow: 0 0 0 2px var(--room-ink);
+}
+
+.character-sprite {
+  flex: none;
+  max-width: 100%;
+  height: auto;
+  image-rendering: pixelated;
+}
+
+.character-sprite--generic {
+  color: #8d8aa8;
+}
+
+.character-sprite__shadow {
+  fill: #2c2238;
+  opacity: 0.25;
+}
+
+/* Quien trabaja se mueve en dos cuadros; esperando permiso o terminado, quieto. */
+.mesa__seat--working .character-sprite {
+  animation: character-bob 0.9s steps(1) infinite;
+}
+
+@keyframes character-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+
+  50% {
+    transform: translateY(-4px);
+  }
 }
 
 .mesa__seat {
@@ -1829,6 +1914,8 @@ fieldset.run-start__scenarios legend {
   font-weight: 700;
   line-height: 1;
   cursor: pointer;
+  border-radius: 8px;
+  border-color: #2c2238;
 }
 
 .thought__bubble--alert {
@@ -1870,14 +1957,14 @@ fieldset.run-start__scenarios legend {
 .thought__puff {
   width: 8px;
   height: 8px;
-  border: 2px solid var(--color-border);
+  border: 2px solid #2c2238;
+  border-radius: 50%;
   background: var(--color-text);
 }
 
 .thought__puff--small {
-  width: 4px;
-  height: 4px;
-  border: none;
+  width: 6px;
+  height: 6px;
 }
 
 /* Desplegado: cubre al personaje sin mover la escena y nunca se sale de su asiento. */
@@ -1899,6 +1986,10 @@ fieldset.run-start__scenarios legend {
   color: var(--color-text);
   font-size: 0.875rem;
   text-align: left;
+  border-radius: 8px;
+  box-shadow:
+    inset 0 0 0 2px var(--color-border),
+    0 0 0 2px #2c2238;
 }
 
 .thought__line {
@@ -1935,7 +2026,8 @@ fieldset.run-start__scenarios legend {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .thought__dot {
+  .thought__dot,
+  .mesa__seat--working .character-sprite {
     animation: none;
   }
 }

@@ -27,6 +27,7 @@ import {
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { ModalPortal } from "../../shared/ui/ModalLayer";
 import { useUnexpiredClaims } from "../claims/useUnexpiredClaims";
+import { CharacterSprite } from "../team/CharacterSprite";
 import { GenericFigure } from "../team/GenericFigure";
 import { PixelAvatar } from "../team/PixelAvatar";
 import { RunConversationDialog } from "./RunConversationDialog";
@@ -612,7 +613,7 @@ function Seat({
     <li
       ref={item}
       tabIndex={-1}
-      className={`mesa__seat${head ? " mesa__seat--head" : ""}`}
+      className={`mesa__seat mesa__seat--${state}${head ? " mesa__seat--head" : ""}`}
     >
       <div className="mesa__bubble-slot">
         {state !== "finished" && (
@@ -638,16 +639,7 @@ function Seat({
           onOpenConversation(name, !head && name !== role ? role : null);
         }}
       >
-        {agent !== null ? (
-          <PixelAvatar
-            spec={agent.avatar}
-            name={agent.name}
-            size={64}
-            decorative
-          />
-        ) : (
-          <GenericFigure />
-        )}
+        <CharacterSprite spec={agent?.avatar ?? null} />
         <strong className="mesa__name">{name}</strong>
         <span className="mesa__open-hint">Ver conversación</span>
       </button>

@@ -147,6 +147,15 @@ function headMask(head: number): Grid {
 export function renderAvatar(spec: AvatarSpec): Grid {
   // Índices fuera de rango (no deberían llegar: el núcleo valida) caen en un color neutro.
   const bg = BACKGROUNDS[spec.background]?.color ?? "#2a2a52";
+  return drawBust(spec, bg, spec.head >= 2 ? "#7a8499" : "#4b4b8f");
+}
+
+/** Busto 16×16 (cabeza, cuello y hombros) sobre `bg`; `null` = sin fondo. */
+function drawBust(
+  spec: AvatarSpec,
+  bg: string | null,
+  shoulders: string,
+): Grid {
   const skin = SKINS[spec.skin]?.color ?? "#e8b48a";
   const hairColor = HAIR_COLORS[spec.hairColor]?.color ?? "#1d1b2c";
   const robot = spec.head >= 2;
@@ -155,7 +164,7 @@ export function renderAvatar(spec: AvatarSpec): Grid {
   );
 
   // Hombros.
-  rect(grid, 2, 13, 13, 15, robot ? "#7a8499" : "#4b4b8f");
+  rect(grid, 2, 13, 13, 15, shoulders);
   rect(grid, 6, 12, 9, 12, skin);
 
   // Cabeza con contorno.
@@ -309,6 +318,79 @@ export function renderAvatar(spec: AvatarSpec): Grid {
   }
 
   return grid;
+}
+
+/** Tamaño del personaje de cuerpo entero, con un píxel de margen para el contorno. */
+export const CHARACTER_WIDTH = SIZE + 2;
+export const CHARACTER_HEIGHT = 26;
+
+const BODY_ROWS = CHARACTER_HEIGHT - 2 - SIZE;
+
+/** Oscurece un color `#rrggbb` (sombras de la ropa). */
+function shade(color: string, factor: number): string {
+  const channel = (i: number) =>
+    Math.round(parseInt(color.slice(i, i + 2), 16) * factor)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${channel(1)}${channel(3)}${channel(5)}`;
+}
+
+/**
+ * Personaje de cuerpo entero (18×26) para las escenas: el mismo busto del avatar, sin fondo,
+ * sobre un cuerpo pequeño cuya ropa toma el color de fondo del avatar, y todo con contorno
+ * oscuro. Sprite original dibujado por código, como el resto del catálogo.
+ */
+export function renderCharacter(spec: AvatarSpec): Grid {
+  const shirt = BACKGROUNDS[spec.background]?.color ?? "#2a2a52";
+  const skin = SKINS[spec.skin]?.color ?? "#e8b48a";
+  const robot = spec.head >= 2;
+  const fold = shade(shirt, 0.7);
+  const legs = robot ? "#7a8499" : "#3a3a5c";
+  const body: Grid = Array.from({ length: BODY_ROWS }, () =>
+    Array<string | null>(SIZE).fill(null),
+  );
+  // Torso y brazos; el pliegue separa los brazos del tronco.
+  rect(body, 2, 0, 13, 1, shirt);
+  rect(body, 4, 2, 11, 2, shirt);
+  rect(body, 4, 0, 4, 2, fold);
+  rect(body, 11, 0, 11, 2, fold);
+  // Manos.
+  rect(body, 2, 2, 3, 2, skin);
+  rect(body, 12, 2, 13, 2, skin);
+  // Cinturón, piernas y calzado.
+  rect(body, 4, 3, 11, 3, shade(legs, 0.6));
+  rect(body, 4, 4, 7, 6, legs);
+  rect(body, 8, 4, 11, 6, legs);
+  rect(body, 7, 5, 8, 6, shade(legs, 0.6));
+  rect(body, 3, 7, 7, 7, robot ? GRILL : "#5a3a22");
+  rect(body, 8, 7, 12, 7, robot ? GRILL : "#5a3a22");
+
+  const inner = [...drawBust(spec, null, shirt), ...body];
+  const out: Grid = Array.from({ length: CHARACTER_HEIGHT }, () =>
+    Array<string | null>(CHARACTER_WIDTH).fill(null),
+  );
+  const at = (x: number, y: number) => inner[y]?.[x] ?? null;
+  // El contorno rodea lo que tiene color; la cabeza ya trae el suyo y no se engrosa.
+  const solid = (x: number, y: number) => {
+    const cell = at(x, y);
+    return cell !== null && cell !== INK;
+  };
+  for (let y = -1; y <= inner.length; y++) {
+    for (let x = -1; x <= SIZE; x++) {
+      const own = at(x, y);
+      const row = out[y + 1];
+      if (!row) continue;
+      if (own !== null) row[x + 1] = own;
+      else if (
+        solid(x - 1, y) ||
+        solid(x + 1, y) ||
+        solid(x, y - 1) ||
+        solid(x, y + 1)
+      )
+        row[x + 1] = INK;
+    }
+  }
+  return out;
 }
 
 /** Descripción textual para lectores de pantalla. */
