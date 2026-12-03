@@ -2243,7 +2243,12 @@ fieldset.run-start__scenarios legend {
   background: var(--color-bg);
 }
 
+/* Edificio con el estilo de la sala de la mesa (HU-041): mismos colores y baldosas. */
 .building {
+  --room-ink: #2c2238;
+  --room-floor: #ead9aa;
+  --room-floor-line: #d3bf8c;
+
   display: grid;
   max-width: 960px;
   margin: 0 auto;
@@ -2257,17 +2262,32 @@ fieldset.run-start__scenarios legend {
 .building__antenna {
   width: var(--pixel);
   height: 24px;
-  background: var(--color-border);
+  background: var(--room-ink);
+  box-shadow: 0 0 0 2px var(--color-border);
 }
 
 .building__sign {
   padding: 4px 16px;
-  border: 2px solid var(--color-border);
+  border: 4px solid var(--room-ink);
   border-bottom: none;
+  border-radius: 8px 8px 0 0;
   background: var(--color-surface);
   font-family: var(--font-mono);
   letter-spacing: 0.2em;
   color: var(--color-accent);
+}
+
+/* Tejado de tejas bajo el rótulo. */
+.building__roof::after {
+  content: "";
+  justify-self: stretch;
+  height: 20px;
+  border: 4px solid var(--room-ink);
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  background:
+    linear-gradient(to right, #a8402c 2px, transparent 2px) 0 0 / 16px 100%,
+    linear-gradient(#e0694c, #c8553d);
 }
 
 .building__floors {
@@ -2275,8 +2295,13 @@ fieldset.run-start__scenarios legend {
   margin: 0;
   padding: 0;
   list-style: none;
-  border: 2px solid var(--color-border);
+  border: 4px solid var(--room-ink);
   border-inline-width: calc(2 * var(--pixel));
+}
+
+/* Sobre el suelo claro, el foco lleva un borde oscuro para que se vea siempre. */
+.building :focus-visible {
+  box-shadow: 0 0 0 6px var(--room-ink);
 }
 
 /* Una planta: franja con su forjado (borde inferior grueso). */
@@ -2284,8 +2309,15 @@ fieldset.run-start__scenarios legend {
   display: grid;
   gap: 8px;
   padding: 12px;
-  background: var(--color-surface-raised);
-  border-bottom: var(--pixel) solid var(--color-border);
+  border-bottom: var(--pixel) solid var(--room-ink);
+  background:
+    linear-gradient(#5a4130, #5a4130) 0 40px / 100% 4px no-repeat,
+    linear-gradient(#8ccab2, #6fae96) 0 0 / 100% 40px no-repeat,
+    linear-gradient(to right, var(--room-floor-line) 2px, transparent 2px) 0
+      44px / 32px 32px,
+    linear-gradient(to bottom, var(--room-floor-line) 2px, transparent 2px) 0
+      44px / 32px 32px,
+    var(--room-floor);
 }
 
 .floor:last-child {
@@ -2294,7 +2326,17 @@ fieldset.run-start__scenarios legend {
 
 /* Planta tranquila: luces apagadas. */
 .floor--quiet {
-  background: var(--color-surface);
+  --room-floor: #5f5a66;
+  --room-floor-line: #524d5a;
+
+  background:
+    linear-gradient(#2c2238, #2c2238) 0 40px / 100% 4px no-repeat,
+    linear-gradient(#3f5a5c, #37504f) 0 0 / 100% 40px no-repeat,
+    linear-gradient(to right, var(--room-floor-line) 2px, transparent 2px) 0
+      44px / 32px 32px,
+    linear-gradient(to bottom, var(--room-floor-line) 2px, transparent 2px) 0
+      44px / 32px 32px,
+    var(--room-floor);
 }
 
 .floor__plate {
@@ -2311,12 +2353,18 @@ fieldset.run-start__scenarios legend {
   gap: 8px;
   max-width: 100%;
   padding: 2px 8px;
-  border: 2px solid var(--color-border);
+  border: 2px solid var(--color-text);
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px var(--room-ink);
   background: var(--color-bg);
   color: var(--color-text);
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.floor .badge {
+  box-shadow: 0 0 0 2px var(--room-ink);
 }
 
 .floor__enter:hover {
@@ -2357,7 +2405,11 @@ fieldset.run-start__scenarios legend {
 
 .floor__quiet-text,
 .floor__more {
+  justify-self: start;
   margin: 0;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--color-surface);
   color: var(--color-muted);
 }
 
@@ -2379,8 +2431,10 @@ fieldset.run-start__scenarios legend {
   width: 100%;
   height: 100%;
   padding: 8px;
-  border: 2px solid var(--color-border);
-  border-top: var(--pixel) solid var(--color-accent);
+  border: 4px solid var(--room-ink);
+  border-top: calc(2 * var(--pixel)) solid var(--color-accent);
+  border-radius: 8px;
+  box-shadow: 0 4px 0 0 rgb(44 34 56 / 25%);
   background: var(--color-surface);
   color: var(--color-text);
   font: inherit;
@@ -2403,6 +2457,21 @@ fieldset.run-start__scenarios legend {
 
 .room--waiting:hover {
   border-color: var(--color-warn);
+}
+
+/* Los personajes de la habitación, de pie sobre una alfombra. */
+.room__scene {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 4px;
+  justify-self: stretch;
+  padding: 8px 8px 4px;
+  border: 2px solid var(--room-ink);
+  border-radius: 4px;
+  background:
+    linear-gradient(#b85c5c, #b85c5c) 0 100% / 100% 12px no-repeat,
+    var(--room-floor);
 }
 
 .room__story {
@@ -2431,15 +2500,18 @@ fieldset.run-start__scenarios legend {
 .building__ground {
   display: grid;
   justify-items: center;
-  border-bottom: var(--pixel) solid var(--color-border);
+  border-bottom: calc(2 * var(--pixel)) solid #5fae58;
 }
 
 .building__door {
   width: 48px;
   height: 32px;
-  border: 2px solid var(--color-border);
+  border: 4px solid var(--room-ink);
   border-bottom: none;
-  background: var(--color-surface);
+  border-radius: 8px 8px 0 0;
+  background:
+    linear-gradient(#f2d16b, #f2d16b) right 6px top 14px / 4px 4px no-repeat,
+    #a86a3a;
 }
 
 .building-table {

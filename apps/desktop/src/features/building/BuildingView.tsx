@@ -6,8 +6,7 @@ import { listAgents } from "../../shared/ipc/commands";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { formatDateTime } from "../../shared/ui/format";
 import { describeCost } from "../runs/runFormat";
-import { GenericFigure } from "../team/GenericFigure";
-import { PixelAvatar } from "../team/PixelAvatar";
+import { CharacterSprite } from "../team/CharacterSprite";
 import {
   agentLabel,
   plural,
@@ -355,30 +354,18 @@ function Room({
         <span className="story-number">#{run.storyNumber}</span>{" "}
         {run.storyTitle}
       </span>
+      {/* Escena: el coordinador y los subagentes del Equipo, de cuerpo entero (decorativo). */}
+      <span className="room__scene">
+        <CharacterSprite spec={coordinator.agent?.avatar ?? null} scale={3} />
+        {people.subagents.map((agent) => (
+          <CharacterSprite key={agent.id} spec={agent.avatar} scale={2} />
+        ))}
+      </span>
       <span className="room__people">
-        {coordinator.agent !== null ? (
-          <PixelAvatar
-            spec={coordinator.agent.avatar}
-            name={coordinator.agent.name}
-            size={32}
-            decorative
-          />
-        ) : (
-          <GenericFigure size={32} />
-        )}
         <span className="room__coordinator">{coordinator.name}</span>
       </span>
       {subagentsText(people) !== null && (
         <span className="room__people room__people--subagents">
-          {people.subagents.map((agent) => (
-            <PixelAvatar
-              key={agent.id}
-              spec={agent.avatar}
-              name={agent.name}
-              size={16}
-              decorative
-            />
-          ))}
           <span className="room__subagents">
             {people.subagents.length > 0 &&
               people.subagents.map(agentLabel).join(", ")}

@@ -240,7 +240,11 @@ describe("Edificio: plantas", () => {
     expect(within(fresh).queryByText(/Última actividad/)).toBeNull();
 
     // Nada de personajes ni estados simulados.
-    expect(container.querySelector(".pixel-avatar")).toBeNull();
+    expect(
+      container.querySelector(
+        ".character-sprite:not(.character-sprite--generic)",
+      ),
+    ).toBeNull();
     expect(screen.queryByTestId("generic-figure")).toBeNull();
     expect(container.querySelector(".room")).toBeNull();
     expect(
@@ -270,7 +274,11 @@ describe("Edificio: plantas", () => {
     expect(within(first).getByText("#7")).toBeVisible();
     expect(within(first).queryByTestId("generic-figure")).toBeNull();
     // Subagentes: el del Equipo con su avatar pequeño y los genéricos contados.
-    expect(first.querySelectorAll(".pixel-avatar")).toHaveLength(2);
+    expect(
+      first.querySelectorAll(
+        ".character-sprite:not(.character-sprite--generic)",
+      ),
+    ).toHaveLength(2);
     expect(within(first).getByText(/Beto \(A-2\)/)).toBeVisible();
     expect(within(first).getByText(/\+2 genéricos/)).toBeVisible();
     expect(within(first).getByText("En ejecución")).toBeVisible();
@@ -283,7 +291,9 @@ describe("Edificio: plantas", () => {
     // Coordinador que ya no está en el Equipo: su nombre con la silueta, sin avatar de nadie.
     expect(within(second).getByText("Zoe (A-9)")).toBeVisible();
     expect(within(second).getByTestId("generic-figure")).toBeVisible();
-    expect(second.querySelector(".pixel-avatar")).toBeNull();
+    expect(
+      second.querySelector(".character-sprite:not(.character-sprite--generic)"),
+    ).toBeNull();
     expect(within(second).getByText("Espera permiso")).toBeVisible();
     expect(within(second).queryByText(/genérico/)).toBeNull();
 
@@ -812,7 +822,11 @@ describe("Edificio: relecturas", () => {
     mocked.listAgents.mockRejectedValueOnce(new Error("fallo"));
     const { container } = setup([BUSY]);
     expect(await screen.findByText("Nombre del intento (A-1)")).toBeVisible();
-    expect(container.querySelector(".pixel-avatar")).toBeNull();
+    expect(
+      container.querySelector(
+        ".character-sprite:not(.character-sprite--generic)",
+      ),
+    ).toBeNull();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /No se pudo leer el Equipo/,
     );
