@@ -2587,6 +2587,26 @@ fieldset.run-start__scenarios legend {
   font-size: 0.8125rem;
 }
 
+/* Suelo de baldosas con los colores de la sala (HU-040): solo dibujo, sin texto encima. */
+.card__run-scene {
+  --room-ink: #2c2238;
+  --room-floor: #ead9aa;
+  --room-floor-line: #d3bf8c;
+
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 3px 6px 1px;
+  border: 2px solid var(--room-ink);
+  border-radius: 4px;
+  background:
+    linear-gradient(to right, var(--room-floor-line) 1px, transparent 1px) 0 0 /
+      8px 8px,
+    linear-gradient(to bottom, var(--room-floor-line) 1px, transparent 1px) 0
+      0 / 8px 8px,
+    var(--room-floor);
+}
+
 .card__run-label,
 .card__run-more {
   font-family: var(--font-mono);

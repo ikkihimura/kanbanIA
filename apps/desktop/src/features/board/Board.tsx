@@ -38,7 +38,7 @@ import { useUnexpiredClaims } from "../claims/useUnexpiredClaims";
 import { describeCost, formatCost } from "../runs/runFormat";
 import { useRunChanges } from "../runs/useRunChanges";
 import { PRIORITY_LABEL } from "../stories/priorities";
-import { GenericFigure } from "../team/GenericFigure";
+import { CharacterSprite } from "../team/CharacterSprite";
 import { PixelAvatar } from "../team/PixelAvatar";
 import { AcceptDialog } from "./AcceptDialog";
 import {
@@ -926,25 +926,17 @@ function CardRun({
       <span className="visually-hidden">{sentence}</span>
       <span className="card__run-visual" aria-hidden="true">
         <span className="card__run-label">Intento #{run.runNumber}</span>
-        {people.coordinator.agent !== null ? (
-          <PixelAvatar
-            spec={people.coordinator.agent.avatar}
-            name={people.coordinator.agent.name}
-            size={16}
-            decorative
+        {/* Escena con el estilo de la Mesa y el Edificio (HU-043): personajes de cuerpo entero
+            sobre baldosas. Quien no está en el Equipo es la silueta genérica. */}
+        <span className="card__run-scene">
+          <CharacterSprite
+            spec={people.coordinator.agent?.avatar ?? null}
+            scale={1}
           />
-        ) : (
-          <GenericFigure size={16} />
-        )}
-        {people.subagents.map((agent) => (
-          <PixelAvatar
-            key={agent.id}
-            spec={agent.avatar}
-            name={agent.name}
-            size={16}
-            decorative
-          />
-        ))}
+          {people.subagents.map((agent) => (
+            <CharacterSprite key={agent.id} spec={agent.avatar} scale={1} />
+          ))}
+        </span>
         {extra > 0 && <span className="card__run-more">+{extra}</span>}
         <span className={runBadgeClass(run)}>{status}</span>
         {/* Solo si el agente lo informó: «no disponible» alargaría la tarjeta y ya está en la

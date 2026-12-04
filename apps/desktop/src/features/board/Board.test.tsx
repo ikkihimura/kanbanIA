@@ -881,7 +881,10 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
     const sentence =
       "Intento #2 en ejecución: Ada (A-1) y 4 subagentes (Beto (A-2), 1 del Equipo, 2 genéricos). Coste estimado: no disponible (sin tope)";
     await within(item(1)).findByText(sentence);
-    expect(first.querySelectorAll(".pixel-avatar")).toHaveLength(2);
+    // Personajes de cuerpo entero sobre el suelo de la franja (HU-043), no avatares cuadrados.
+    const scene = first.querySelector(".card__run-scene");
+    expect(scene?.querySelectorAll(".character-sprite")).toHaveLength(2);
+    expect(first.querySelector(".pixel-avatar")).toBeNull();
     expect(within(item(1)).queryByTestId("generic-figure")).toBeNull();
     expect(within(item(1)).getByText("Intento #2")).toBeInTheDocument();
     expect(within(item(1)).getByText("+3")).toBeInTheDocument();
@@ -908,14 +911,19 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
       ),
     ).toBeInTheDocument();
     expect(second.querySelector(".pixel-avatar")).toBeNull();
-    expect(within(item(2)).getByTestId("generic-figure")).toBeInTheDocument();
+    expect(second.querySelectorAll(".character-sprite")).toHaveLength(1);
+    expect(within(item(2)).getByTestId("generic-figure")).toHaveClass(
+      "character-sprite--generic",
+    );
     expect(within(item(2)).queryByText(/^\+/)).toBeNull();
 
     // Sin intento en marcha: ni franja ni personajes ni estados (tampoco los de otro proyecto).
     for (const number of [3, 4]) {
       expect(strip(number)).toBeNull();
       expect(item(number)).not.toHaveTextContent(/Intento #/);
-      expect(item(number).querySelector(".pixel-avatar")).toBeNull();
+      expect(
+        item(number).querySelector(".pixel-avatar, .character-sprite"),
+      ).toBeNull();
     }
     expect(screen.queryByText(/Intento #99/)).toBeNull();
     expect(container.querySelector("[style]")).toBeNull();
@@ -1116,7 +1124,9 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
       /Intento #|En ejecución|Espera permiso|Preparando|Cancelando/,
     );
     expect(
-      item(2).querySelector(".pixel-avatar, [data-testid='generic-figure']"),
+      item(2).querySelector(
+        ".pixel-avatar, .character-sprite, [data-testid='generic-figure']",
+      ),
     ).toBeNull();
 
     // Reclamo e intento a la vez: cada uno con su rótulo, en elementos distintos.
