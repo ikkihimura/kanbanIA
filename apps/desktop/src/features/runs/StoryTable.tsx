@@ -42,6 +42,7 @@ import {
 } from "./runFormat";
 import { useRunActivity } from "./useRunActivity";
 import { useRunChanges } from "./useRunChanges";
+import { WalkableRoom } from "./WalkableRoom";
 
 /** Estados en los que el intento tiene (o está a punto de tener) un proceso en marcha. */
 const WORKING_STATES: ReadonlySet<RunState> = new Set<RunState>([
@@ -523,40 +524,44 @@ function RunScene({
           </p>
         ) : (
           <>
-            <ul
-              role="list"
-              className="mesa__seats"
-              aria-label={`Participantes del intento #${String(run.number)}`}
-            >
-              {seated.map((participant) => (
-                <Seat
-                  key={participant.index}
-                  participant={participant}
-                  run={run}
-                  terminal={terminal}
-                  onOpenConversation={(name, seatLabel) => {
-                    onOpenConversation({
-                      runId: run.id,
-                      runNumber: run.number,
-                      participant: participant.index,
-                      name,
-                      seatLabel,
-                      outputRemovedAt: ready.detail.outputRemovedAt,
-                    });
-                  }}
-                  teamLoaded={agents !== null}
-                  agent={
-                    agents?.find(
-                      (a) =>
-                        a.id ===
-                        (participant.index === 0
-                          ? run.agentId
-                          : participant.agentId),
-                    ) ?? null
-                  }
-                />
-              ))}
-            </ul>
+            <WalkableRoom>
+              <ul
+                role="list"
+                className="mesa__seats"
+                aria-label={`Participantes del intento #${String(run.number)}`}
+              >
+                {seated.map((participant) => (
+                  <Seat
+                    key={participant.index}
+                    participant={participant}
+                    run={run}
+                    terminal={terminal}
+                    onOpenConversation={(name, seatLabel) => {
+                      onOpenConversation({
+                        runId: run.id,
+                        runNumber: run.number,
+                        participant: participant.index,
+                        name,
+                        seatLabel,
+                        outputRemovedAt: ready.detail.outputRemovedAt,
+                      });
+                    }}
+                    teamLoaded={agents !== null}
+                    agent={
+                      agents?.find(
+                        (a) =>
+                          a.id ===
+                          (participant.index === 0
+                            ? run.agentId
+                            : participant.agentId),
+                      ) ?? null
+                    }
+                  />
+                ))}
+                {/* La mesa: mueble decorativo, al final para no alterar el orden de los asientos. */}
+                <li className="mesa__table" aria-hidden="true" />
+              </ul>
+            </WalkableRoom>
             {ready.view.overflow && (
               <p className="field__hint">
                 El agente lanzó más subagentes de los que se distinguen: la
@@ -639,7 +644,7 @@ function Seat({
           onOpenConversation(name, !head && name !== role ? role : null);
         }}
       >
-        <CharacterSprite spec={agent?.avatar ?? null} />
+        <CharacterSprite spec={agent?.avatar ?? null} pose="sitting" />
         <strong className="mesa__name">{name}</strong>
         <span className="mesa__open-hint">Ver conversación</span>
       </button>

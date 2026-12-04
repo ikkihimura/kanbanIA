@@ -335,17 +335,27 @@ function shade(color: string, factor: number): string {
   return `#${channel(1)}${channel(3)}${channel(5)}`;
 }
 
+export type CharacterPose = "standing" | "sitting";
+
+const CHAIR = "#a86a3a";
+const CHAIR_DARK = "#7a4a26";
+
 /**
  * Personaje de cuerpo entero (18×26) para las escenas: el mismo busto del avatar, sin fondo,
  * sobre un cuerpo pequeño cuya ropa toma el color de fondo del avatar, y todo con contorno
- * oscuro. Sprite original dibujado por código, como el resto del catálogo.
+ * oscuro. Sentado, va en una silla de madera vista de frente (respaldo a los lados, piernas
+ * dobladas). Sprite original dibujado por código, como el resto del catálogo.
  */
-export function renderCharacter(spec: AvatarSpec): Grid {
+export function renderCharacter(
+  spec: AvatarSpec,
+  pose: CharacterPose = "standing",
+): Grid {
   const shirt = BACKGROUNDS[spec.background]?.color ?? "#2a2a52";
   const skin = SKINS[spec.skin]?.color ?? "#e8b48a";
   const robot = spec.head >= 2;
   const fold = shade(shirt, 0.7);
   const legs = robot ? "#7a8499" : "#3a3a5c";
+  const shoes = robot ? GRILL : "#5a3a22";
   const body: Grid = Array.from({ length: BODY_ROWS }, () =>
     Array<string | null>(SIZE).fill(null),
   );
@@ -357,15 +367,33 @@ export function renderCharacter(spec: AvatarSpec): Grid {
   // Manos.
   rect(body, 2, 2, 3, 2, skin);
   rect(body, 12, 2, 13, 2, skin);
-  // Cinturón, piernas y calzado.
-  rect(body, 4, 3, 11, 3, shade(legs, 0.6));
-  rect(body, 4, 4, 7, 6, legs);
-  rect(body, 8, 4, 11, 6, legs);
-  rect(body, 7, 5, 8, 6, shade(legs, 0.6));
-  rect(body, 3, 7, 7, 7, robot ? GRILL : "#5a3a22");
-  rect(body, 8, 7, 12, 7, robot ? GRILL : "#5a3a22");
+  const bust = drawBust(spec, null, shirt);
+  if (pose === "sitting") {
+    // Asiento a los lados de los muslos, pies colgando y patas de la silla.
+    rect(body, 2, 3, 13, 4, CHAIR);
+    rect(body, 4, 3, 11, 4, legs);
+    rect(body, 7, 3, 8, 4, shade(legs, 0.6));
+    rect(body, 4, 5, 7, 5, shoes);
+    rect(body, 8, 5, 11, 5, shoes);
+    rect(body, 2, 5, 3, 7, CHAIR_DARK);
+    rect(body, 12, 5, 13, 7, CHAIR_DARK);
+    // Postes del respaldo, solo donde no hay personaje.
+    for (let y = 9; y < SIZE + 3; y++) {
+      const row = y < SIZE ? bust[y] : body[y - SIZE];
+      if (!row) continue;
+      for (const x of [1, 14]) row[x] ??= y === 9 ? CHAIR_DARK : CHAIR;
+    }
+  } else {
+    // Cinturón, piernas y calzado.
+    rect(body, 4, 3, 11, 3, shade(legs, 0.6));
+    rect(body, 4, 4, 7, 6, legs);
+    rect(body, 8, 4, 11, 6, legs);
+    rect(body, 7, 5, 8, 6, shade(legs, 0.6));
+    rect(body, 3, 7, 7, 7, shoes);
+    rect(body, 8, 7, 12, 7, shoes);
+  }
 
-  const inner = [...drawBust(spec, null, shirt), ...body];
+  const inner = [...bust, ...body];
   const out: Grid = Array.from({ length: CHARACTER_HEIGHT }, () =>
     Array<string | null>(CHARACTER_WIDTH).fill(null),
   );
@@ -390,6 +418,53 @@ export function renderCharacter(spec: AvatarSpec): Grid {
         row[x + 1] = INK;
     }
   }
+  return out;
+}
+
+/** Forma de la silueta genérica: no corresponde al avatar de ningún agente del Equipo. */
+const GENERIC_SPEC: AvatarSpec = {
+  head: 0,
+  skin: 0,
+  eyes: 0,
+  mouth: 1,
+  hair: 0,
+  hairColor: 0,
+  accessory: 0,
+  background: 0,
+};
+
+export interface PixelRun {
+  x: number;
+  y: number;
+  w: number;
+  color: string;
+}
+
+/**
+ * El personaje como tramos horizontales de un color (un `rect` de SVG por tramo). Sin `spec`
+ * es la silueta genérica: solo la forma, con contorno y un relleno `currentColor`.
+ */
+export function characterRuns(
+  spec: AvatarSpec | null,
+  pose: CharacterPose = "standing",
+): PixelRun[] {
+  const tone = (cell: string | null | undefined) =>
+    cell == null || spec !== null
+      ? (cell ?? null)
+      : cell === INK
+        ? INK
+        : "currentColor";
+  const out: PixelRun[] = [];
+  renderCharacter(spec ?? GENERIC_SPEC, pose).forEach((row, y) => {
+    let x = 0;
+    while (x < row.length) {
+      const color = tone(row[x]);
+      let end = x;
+      while (end + 1 < row.length && tone(row[end + 1]) === color) end++;
+      if (color) out.push({ x, y, w: end - x + 1, color });
+      x = end + 1;
+    }
+  });
   return out;
 }
 

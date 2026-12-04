@@ -1741,8 +1741,7 @@ fieldset.run-start__scenarios legend {
 }
 
 /* Mesa de madera vista desde arriba, con canto frontal, dos hojas y una taza. */
-.mesa__seats::before {
-  content: "";
+.mesa__table {
   grid-column: 2;
   grid-row: 2 / span 4;
   min-height: 112px;
@@ -1760,6 +1759,31 @@ fieldset.run-start__scenarios legend {
     linear-gradient(#e2ab6a, #e2ab6a) 0 0 / 100% 4px no-repeat,
     #cf8f4e;
   box-shadow: 0 8px 0 0 rgb(44 34 56 / 25%);
+}
+
+/* La sala envuelve la lista de asientos; sobre ella camina el personaje de la persona. */
+.mesa__room {
+  position: relative;
+  border-radius: 8px;
+}
+
+.mesa__walker {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.mesa__walker-target {
+  fill: none;
+  stroke: #2c2238;
+  stroke-width: 2;
+  stroke-dasharray: 4 4;
+}
+
+.mesa__near {
+  min-height: 1.5em;
+  margin: 0;
 }
 
 /* Sobre el suelo claro, el foco lleva un borde oscuro para que se vea siempre. */
@@ -2013,7 +2037,7 @@ fieldset.run-start__scenarios legend {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .mesa__seats::before {
+  .mesa__table {
     grid-column: 1 / -1;
     grid-row: 2;
     min-height: 24px;
