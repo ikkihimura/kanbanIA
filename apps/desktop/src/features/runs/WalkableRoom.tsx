@@ -9,15 +9,20 @@ import {
   useRef,
   useState,
 } from "react";
-import { getUserProfile } from "../../shared/ipc/commands";
-import { useIpcResource } from "../../shared/ipc/useIpcResource";
-import { CharacterPixels } from "../team/CharacterSprite";
 import {
   CHARACTER_HEIGHT,
   CHARACTER_WIDTH,
   type CharacterFacing,
   type CharacterStep,
 } from "../team/avatarCatalog";
+import {
+  KEY_STEP_MS,
+  PlayerCharacter,
+  STEP_MS,
+  facingOf,
+  nextStep,
+  prefersReducedMotion,
+} from "../team/PlayerCharacter";
 import {
   type Rect,
   type RoomGrid,
@@ -34,11 +39,6 @@ const ROOM_BORDER = 4;
 const WALL_HEIGHT = 52;
 /** Píxeles de pantalla por píxel del personaje de la persona. */
 const PLAYER_SCALE = 2;
-/** Tiempo por baldosa al caminar hacia un clic. */
-const STEP_MS = 110;
-
-/** Lo que dura a la vista el cuadro de paso de un movimiento con las flechas. */
-const KEY_STEP_MS = 160;
 /** Salas recordadas en la sesión (ver `rememberedTiles`). */
 const MAX_REMEMBERED_ROOMS = 200;
 
@@ -56,15 +56,6 @@ function remember(roomKey: string, tile: Tile) {
     if (!oldest.done) rememberedTiles.delete(oldest.value);
   }
 }
-
-/** Hacia dónde mira al ir de una baldosa a la contigua. */
-function facingOf(dx: number, dy: number): CharacterFacing {
-  if (dx < 0) return "left";
-  if (dx > 0) return "right";
-  return dy < 0 ? "up" : "down";
-}
-
-const nextStep = (step: CharacterStep): CharacterStep => (step === 1 ? 2 : 1);
 
 const ARROWS: Record<string, readonly [number, number]> = {
   ArrowUp: [0, -1],
@@ -87,13 +78,6 @@ interface Layout {
   grid: RoomGrid;
   /** Personajes con los que se puede hablar y su sitio, en píxeles del suelo. */
   seats: { button: HTMLButtonElement; rect: Rect }[];
-}
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
 }
 
 /** Mide la sala: suelo, obstáculos (mesa, personajes, textos) y con quién se puede hablar. */
@@ -399,7 +383,9 @@ export function WalkableRoom({
                 height={TILE - 8}
               />
             )}
-            <Player
+            <PlayerCharacter
+              className="mesa__player"
+              scale={PLAYER_SCALE}
               x={
                 layout.originX +
                 position.col * TILE +
@@ -427,36 +413,5 @@ export function WalkableRoom({
           `Estás junto a ${neighbour.name}: pulsa Intro para ver su conversación.`}
       </p>
     </>
-  );
-}
-
-/** El personaje de la persona, con el avatar de su perfil (Equipo). */
-function Player({
-  x,
-  y,
-  facing,
-  step,
-}: {
-  x: number;
-  y: number;
-  facing: CharacterFacing;
-  step: CharacterStep;
-}) {
-  const profile = useIpcResource(getUserProfile);
-  // Sin perfil leído no se dibuja a nadie: nunca un avatar inventado.
-  if (profile.state.status !== "ready") return null;
-  return (
-    <g
-      className="mesa__player"
-      data-facing={facing}
-      data-step={step}
-      transform={`translate(${String(x)} ${String(y)}) scale(${String(PLAYER_SCALE)})`}
-    >
-      <CharacterPixels
-        spec={profile.state.data.avatar}
-        facing={facing}
-        step={step}
-      />
-    </g>
   );
 }

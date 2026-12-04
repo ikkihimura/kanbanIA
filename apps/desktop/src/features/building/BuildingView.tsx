@@ -17,6 +17,7 @@ import {
   type RunPeople,
 } from "./floorRun";
 import { useBuildingOverview } from "./useBuildingOverview";
+import { WalkableBuilding } from "./WalkableBuilding";
 
 // Las pruebas y quien monta la pantalla siguen importándolas de aquí.
 export { BUILDING_BATCH_MS, BUILDING_POLL_MS } from "./useBuildingOverview";
@@ -244,17 +245,19 @@ function Building({ floors, team, onOpenProject, onOpenStory }: FloorsProps) {
         <span className="building__antenna" />
         <span className="building__sign">KANBAN IA</span>
       </div>
-      <ol role="list" className="building__floors" aria-label="Plantas">
-        {floors.map((floor) => (
-          <Floor
-            key={floor.projectId}
-            floor={floor}
-            team={team}
-            onOpenProject={onOpenProject}
-            onOpenStory={onOpenStory}
-          />
-        ))}
-      </ol>
+      <WalkableBuilding>
+        <ol role="list" className="building__floors" aria-label="Plantas">
+          {floors.map((floor) => (
+            <Floor
+              key={floor.projectId}
+              floor={floor}
+              team={team}
+              onOpenProject={onOpenProject}
+              onOpenStory={onOpenStory}
+            />
+          ))}
+        </ol>
+      </WalkableBuilding>
       <div className="building__ground" aria-hidden="true">
         <span className="building__door" />
       </div>
@@ -271,7 +274,10 @@ function Floor({
   const quiet = floor.runs.length === 0;
   const badges = floorBadges(floor);
   return (
-    <li className={`floor${quiet ? " floor--quiet" : ""}`}>
+    <li
+      className={`floor${quiet ? " floor--quiet" : ""}`}
+      data-project={floor.projectId}
+    >
       <div className="floor__plate">
         <button
           type="button"
@@ -328,6 +334,8 @@ function Floor({
           )}
         </>
       )}
+      {/* Pasillo por el que camina el personaje de la persona (HU-045): solo dibujo. */}
+      <div className="floor__corridor" aria-hidden="true" />
     </li>
   );
 }

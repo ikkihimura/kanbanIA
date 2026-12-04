@@ -2521,6 +2521,53 @@ fieldset.run-start__scenarios legend {
   color: var(--color-muted);
 }
 
+/* ---------- recorrido del edificio (HU-045) ---------- */
+
+.building__walk {
+  position: relative;
+}
+
+.building__walker {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* Pasillo al pie de cada planta: una alfombra sobre las baldosas, de lado a lado. */
+.floor__corridor {
+  height: 60px;
+  margin: 4px -12px -12px;
+  border-top: 4px solid var(--room-floor-line);
+  background: linear-gradient(#b85c5c, #b85c5c) 0 100% / 100% 12px no-repeat;
+  cursor: pointer;
+}
+
+.floor--quiet .floor__corridor {
+  background: linear-gradient(#6a4a55, #6a4a55) 0 100% / 100% 12px no-repeat;
+}
+
+.building__walk-door {
+  fill: #a86a3a;
+  stroke: #2c2238;
+  stroke-width: 4;
+}
+
+.building__walk-knob {
+  fill: #f2d16b;
+}
+
+.building__walk-stair {
+  fill: #c9c2d6;
+  stroke: #2c2238;
+  stroke-width: 2;
+}
+
+.building__near {
+  min-height: 1.5em;
+  margin: 0;
+}
+
 .building__ground {
   display: grid;
   justify-items: center;
