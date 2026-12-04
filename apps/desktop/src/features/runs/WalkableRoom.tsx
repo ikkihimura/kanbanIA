@@ -12,7 +12,12 @@ import {
 import { getUserProfile } from "../../shared/ipc/commands";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { CharacterPixels } from "../team/CharacterSprite";
-import { CHARACTER_HEIGHT, CHARACTER_WIDTH } from "../team/avatarCatalog";
+import {
+  CHARACTER_HEIGHT,
+  CHARACTER_WIDTH,
+  type CharacterFacing,
+  type CharacterStep,
+} from "../team/avatarCatalog";
 import {
   type Rect,
   type RoomGrid,
@@ -31,6 +36,35 @@ const WALL_HEIGHT = 52;
 const PLAYER_SCALE = 2;
 /** Tiempo por baldosa al caminar hacia un clic. */
 const STEP_MS = 110;
+
+/** Lo que dura a la vista el cuadro de paso de un movimiento con las flechas. */
+const KEY_STEP_MS = 160;
+/** Salas recordadas en la sesión (ver `rememberedTiles`). */
+const MAX_REMEMBERED_ROOMS = 200;
+
+/**
+ * Última baldosa del personaje en cada sala, mientras dure la sesión de la app (HU-044): es
+ * estado de la vista, nunca se guarda en la base. La clave la da quien monta la sala.
+ */
+const rememberedTiles = new Map<string, Tile>();
+
+function remember(roomKey: string, tile: Tile) {
+  rememberedTiles.delete(roomKey);
+  rememberedTiles.set(roomKey, tile);
+  if (rememberedTiles.size > MAX_REMEMBERED_ROOMS) {
+    const oldest = rememberedTiles.keys().next();
+    if (!oldest.done) rememberedTiles.delete(oldest.value);
+  }
+}
+
+/** Hacia dónde mira al ir de una baldosa a la contigua. */
+function facingOf(dx: number, dy: number): CharacterFacing {
+  if (dx < 0) return "left";
+  if (dx > 0) return "right";
+  return dy < 0 ? "up" : "down";
+}
+
+const nextStep = (step: CharacterStep): CharacterStep => (step === 1 ? 2 : 1);
 
 const ARROWS: Record<string, readonly [number, number]> = {
   ArrowUp: [0, -1],
@@ -156,17 +190,37 @@ function neighbourOf(layout: Layout, tile: Tile): Neighbour | null {
 }
 
 /**
- * Sala por la que la persona mueve su propio personaje (HU-043): con las flechas (con la sala
+ * Sala por la que la persona mueve su propio personaje (HU-042): con las flechas (con la sala
  * enfocada) o haciendo clic en una baldosa. Junto a un agente, Intro abre su conversación (el
  * mismo botón del personaje). Es una capa añadida: no cambia el orden de tabulación ni los
- * controles de la mesa, y sin medidas (pruebas sin maquetación) no dibuja nada.
+ * controles de la mesa, y sin medidas (pruebas sin maquetación) no dibuja nada. El personaje
+ * mira hacia donde se mueve y alterna dos cuadros de paso (HU-044); con `roomKey`, la sala
+ * recuerda su baldosa durante la sesión.
  */
-export function WalkableRoom({ children }: { children: ReactNode }) {
+export function WalkableRoom({
+  children,
+  roomKey,
+}: {
+  children: ReactNode;
+  /** Identifica la sala para recordar la posición (p. ej. el id de la historia). */
+  roomKey?: string;
+}) {
   const id = useId();
   const room = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<Layout | null>(null);
-  const [tile, setTile] = useState<Tile | null>(null);
+  const [tile, setTile] = useState<Tile | null>(() =>
+    roomKey === undefined ? null : (rememberedTiles.get(roomKey) ?? null),
+  );
   const [path, setPath] = useState<Tile[]>([]);
+  const [facing, setFacing] = useState<CharacterFacing>("down");
+  const [step, setStep] = useState<CharacterStep>(0);
+  const stepReset = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (stepReset.current !== null) clearTimeout(stepReset.current);
+    },
+    [],
+  );
 
   const remeasure = useCallback(() => {
     if (room.current === null) return;
@@ -211,21 +265,36 @@ export function WalkableRoom({ children }: { children: ReactNode }) {
             tile?.row ?? grid.rows - 1,
           );
 
-  // Camina una baldosa cada `STEP_MS` hacia donde se hizo clic.
+  const col = position?.col ?? null;
+  const row = position?.row ?? null;
+  // La sala recuerda dónde quedó el personaje (solo en esta sesión).
+  useEffect(() => {
+    if (roomKey !== undefined && col !== null && row !== null)
+      remember(roomKey, { col, row });
+  }, [roomKey, col, row]);
+
+  // Camina una baldosa cada `STEP_MS` hacia donde se hizo clic, mirando hacia donde va y
+  // alternando los dos cuadros de paso; al llegar se queda quieto.
   useEffect(() => {
     if (path.length === 0) return;
     const timer = setTimeout(() => {
       const [next, ...rest] = path;
       if (next === undefined || grid === null) return;
       if (isFree(grid, next.col, next.row)) {
+        if (col !== null && row !== null)
+          setFacing(facingOf(next.col - col, next.row - row));
+        setStep(rest.length === 0 ? 0 : nextStep);
         setTile(next);
         setPath(rest);
-      } else setPath([]);
+      } else {
+        setStep(0);
+        setPath([]);
+      }
     }, STEP_MS);
     return () => {
       clearTimeout(timer);
     };
-  }, [path, grid]);
+  }, [path, grid, col, row]);
 
   const neighbour =
     layout !== null && position !== null && path.length === 0
@@ -236,12 +305,26 @@ export function WalkableRoom({ children }: { children: ReactNode }) {
     // Solo con la sala enfocada: dentro de un botón o un globo, las teclas son suyas.
     if (event.target !== event.currentTarget) return;
     if (grid === null || position === null) return;
-    const step = ARROWS[event.key];
-    if (step !== undefined) {
+    const move = ARROWS[event.key];
+    if (move !== undefined) {
       event.preventDefault();
       setPath([]);
-      const next = { col: position.col + step[0], row: position.row + step[1] };
-      if (isFree(grid, next.col, next.row)) setTile(next);
+      // Mira hacia donde se le pide aunque no pueda pasar.
+      setFacing(facingOf(move[0], move[1]));
+      if (stepReset.current !== null) clearTimeout(stepReset.current);
+      const next = { col: position.col + move[0], row: position.row + move[1] };
+      if (isFree(grid, next.col, next.row)) {
+        setTile(next);
+        if (!prefersReducedMotion()) {
+          // Un cuadro de paso por pulsación; al soltar, vuelve a estar quieto.
+          setStep(nextStep);
+          stepReset.current = setTimeout(() => {
+            setStep(0);
+          }, KEY_STEP_MS);
+          return;
+        }
+      }
+      setStep(0);
       return;
     }
     if ((event.key === "Enter" || event.key === " ") && neighbour !== null) {
@@ -267,12 +350,21 @@ export function WalkableRoom({ children }: { children: ReactNode }) {
     };
     if (target.row < 0 || target.col < 0) return;
     const route = findPath(grid, position, target);
+    if (stepReset.current !== null) clearTimeout(stepReset.current);
     if (prefersReducedMotion()) {
-      // Sin animación: aparece en el destino.
+      // Sin animación: aparece en el destino, mirando hacia donde habría llegado.
       setPath([]);
+      setStep(0);
       const last = route.at(-1);
-      if (last !== undefined) setTile(last);
-    } else setPath(route);
+      if (last !== undefined) {
+        const before = route.at(-2) ?? position;
+        setFacing(facingOf(last.col - before.col, last.row - before.row));
+        setTile(last);
+      }
+    } else {
+      if (route.length > 0) setStep(1);
+      setPath(route);
+    }
   };
 
   return (
@@ -318,6 +410,8 @@ export function WalkableRoom({ children }: { children: ReactNode }) {
                 (position.row + 1) * TILE -
                 CHARACTER_HEIGHT * PLAYER_SCALE
               }
+              facing={facing}
+              step={step}
             />
           </svg>
         )}
@@ -337,16 +431,32 @@ export function WalkableRoom({ children }: { children: ReactNode }) {
 }
 
 /** El personaje de la persona, con el avatar de su perfil (Equipo). */
-function Player({ x, y }: { x: number; y: number }) {
+function Player({
+  x,
+  y,
+  facing,
+  step,
+}: {
+  x: number;
+  y: number;
+  facing: CharacterFacing;
+  step: CharacterStep;
+}) {
   const profile = useIpcResource(getUserProfile);
   // Sin perfil leído no se dibuja a nadie: nunca un avatar inventado.
   if (profile.state.status !== "ready") return null;
   return (
     <g
       className="mesa__player"
+      data-facing={facing}
+      data-step={step}
       transform={`translate(${String(x)} ${String(y)}) scale(${String(PLAYER_SCALE)})`}
     >
-      <CharacterPixels spec={profile.state.data.avatar} />
+      <CharacterPixels
+        spec={profile.state.data.avatar}
+        facing={facing}
+        step={step}
+      />
     </g>
   );
 }

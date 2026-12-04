@@ -96,4 +96,45 @@ describe("personaje de cuerpo entero", () => {
     ] as const)
       expect(character[y + 1]?.[x + 1]).toBe(avatar[y]?.[x]);
   });
+
+  it("de lado, de espaldas y al caminar son dibujos distintos del mismo tamaño (HU-044)", () => {
+    const INK = "#14142b";
+    const front = renderCharacter(spec);
+    const back = renderCharacter(spec, "standing", { facing: "up" });
+    const left = renderCharacter(spec, "standing", { facing: "left" });
+    const right = renderCharacter(spec, "standing", { facing: "right" });
+    for (const grid of [back, left, right]) {
+      expect(grid).toHaveLength(CHARACTER_HEIGHT);
+      for (const row of grid) expect(row).toHaveLength(CHARACTER_WIDTH);
+      expect(grid).not.toEqual(front);
+    }
+    // De espaldas no hay cara: donde estaban los ojos y la boca no queda tinta.
+    for (const [x, y] of [
+      [6, 7],
+      [9, 7],
+      [7, 10],
+    ] as const) {
+      expect(front[y + 1]?.[x + 1]).toBe(INK);
+      expect(back[y + 1]?.[x + 1]).not.toBe(INK);
+    }
+    // La derecha es la izquierda reflejada.
+    expect(right).toEqual(left.map((row) => [...row].reverse()));
+
+    // Dos cuadros de paso, distintos entre sí y del personaje quieto, en cada orientación.
+    for (const facing of ["down", "up", "left", "right"] as const) {
+      const still = renderCharacter(spec, "standing", { facing });
+      const one = renderCharacter(spec, "standing", { facing, step: 1 });
+      const two = renderCharacter(spec, "standing", { facing, step: 2 });
+      expect(one).not.toEqual(still);
+      expect(one).not.toEqual(two);
+      // La cabeza no cambia al caminar.
+      expect(one.slice(0, 14)).toEqual(still.slice(0, 14));
+    }
+  });
+
+  it("sentado siempre va de frente y quieto", () => {
+    expect(
+      renderCharacter(spec, "sitting", { facing: "left", step: 1 }),
+    ).toEqual(renderCharacter(spec, "sitting"));
+  });
 });

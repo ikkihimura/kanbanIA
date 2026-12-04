@@ -98,6 +98,8 @@ const GRILL = "#5a5a6e";
 type Grid = (string | null)[][];
 
 const SIZE = 16;
+/** De lado solo se ve la cara hasta esta columna (la mitad delantera de la cabeza). */
+const SIDE_FACE_LIMIT = 6;
 
 function rect(
   grid: Grid,
@@ -150,12 +152,22 @@ export function renderAvatar(spec: AvatarSpec): Grid {
   return drawBust(spec, bg, spec.head >= 2 ? "#7a8499" : "#4b4b8f");
 }
 
-/** Busto 16×16 (cabeza, cuello y hombros) sobre `bg`; `null` = sin fondo. */
+/** Hacia dónde mira el personaje de cuerpo entero: abajo = de frente (hacia quien mira). */
+export type CharacterFacing = "down" | "up" | "left" | "right";
+
+/**
+ * Busto 16×16 (cabeza, cuello y hombros) sobre `bg`; `null` = sin fondo. De espaldas (`up`)
+ * no hay cara y el pelo cubre la nuca; de lado (`left`) se ve media cara y el pelo cubre la
+ * parte de atrás (el lado derecho se obtiene reflejando el izquierdo).
+ */
 function drawBust(
   spec: AvatarSpec,
   bg: string | null,
   shoulders: string,
+  facing: "down" | "up" | "left" = "down",
 ): Grid {
+  const back = facing === "up";
+  const side = facing === "left";
   const skin = SKINS[spec.skin]?.color ?? "#e8b48a";
   const hairColor = HAIR_COLORS[spec.hairColor]?.color ?? "#1d1b2c";
   const robot = spec.head >= 2;
@@ -163,8 +175,9 @@ function drawBust(
     Array<string | null>(SIZE).fill(bg),
   );
 
-  // Hombros.
-  rect(grid, 2, 13, 13, 15, shoulders);
+  // Hombros (de lado, el cuerpo es más estrecho).
+  if (side) rect(grid, 5, 13, 10, 15, shoulders);
+  else rect(grid, 2, 13, 13, 15, shoulders);
   rect(grid, 6, 12, 9, 12, skin);
 
   // Cabeza con contorno.
@@ -185,9 +198,15 @@ function drawBust(
     }
   }
   if (robot) {
-    // Remaches.
-    dot(grid, spec.head === 2 ? 4 : 5, 10, GRILL);
-    dot(grid, spec.head === 2 ? 11 : 10, 10, GRILL);
+    if (back) {
+      // Rejilla de ventilación en la nuca.
+      rect(grid, 6, 6, 9, 9, GRILL);
+      for (let y = 6; y <= 9; y += 2) rect(grid, 6, y, 9, y, INK);
+    } else {
+      // Remaches (de lado solo se ve el de delante).
+      dot(grid, spec.head === 2 ? 4 : 5, 10, GRILL);
+      if (!side) dot(grid, spec.head === 2 ? 11 : 10, 10, GRILL);
+    }
   }
 
   // Pelo o tocado.
@@ -196,24 +215,35 @@ function drawBust(
       rect(grid, 4, 2, 11, 3, hairColor);
       dot(grid, 4, 4, hairColor);
       dot(grid, 11, 4, hairColor);
+      if (back) rect(grid, 4, 4, 11, 6, hairColor);
+      if (side) rect(grid, 9, 4, 11, 6, hairColor);
       break;
     case 2: // largo
       rect(grid, 4, 2, 11, 3, hairColor);
-      rect(grid, 3, 4, 4, 12, hairColor);
+      // De lado, el mechón de delante no tapa la cara.
+      if (!side) rect(grid, 3, 4, 4, 12, hairColor);
       rect(grid, 11, 4, 12, 12, hairColor);
+      if (back) rect(grid, 4, 4, 11, 12, hairColor);
+      if (side) rect(grid, 9, 4, 11, 12, hairColor);
       break;
     case 3: // rizado
       for (let x = 3; x <= 12; x += 2) rect(grid, x, 1, x, 3, hairColor);
       rect(grid, 4, 2, 11, 3, hairColor);
       dot(grid, 3, 5, hairColor);
       dot(grid, 12, 5, hairColor);
+      if (back) rect(grid, 4, 4, 11, 7, hairColor);
+      if (side) rect(grid, 9, 4, 11, 7, hairColor);
       break;
     case 4: // cresta
       rect(grid, 7, 0, 8, 3, hairColor);
+      if (back) rect(grid, 7, 4, 8, 8, hairColor);
       break;
     case 5: // gorra
       rect(grid, 4, 1, 11, 3, hairColor);
-      rect(grid, 9, 4, 13, 4, hairColor);
+      // La visera apunta hacia donde mira; de espaldas no se ve.
+      if (side) rect(grid, 2, 4, 6, 4, hairColor);
+      else if (!back) rect(grid, 9, 4, 13, 4, hairColor);
+      else rect(grid, 4, 4, 11, 4, hairColor);
       dot(grid, 7, 1, WHITE);
       break;
     case 6: // antena
@@ -224,76 +254,87 @@ function drawBust(
       rect(grid, 4, 1, 11, 4, hairColor);
       rect(grid, 3, 3, 12, 4, hairColor);
       dot(grid, 5, 2, WHITE);
+      if (back) rect(grid, 4, 5, 11, 7, hairColor);
+      if (side) rect(grid, 9, 5, 11, 7, hairColor);
       break;
     default:
       break;
   }
 
+  // La cara (ojos, boca, gafas) se dibuja aparte: de frente va tal cual; de lado, desplazada
+  // y recortada a la mitad delantera de la cabeza; de espaldas no se ve.
+  const face: Grid =
+    facing === "down"
+      ? grid
+      : Array.from({ length: SIZE }, () =>
+          Array<string | null>(SIZE).fill(null),
+        );
+
   // Ojos.
   switch (spec.eyes) {
     case 0:
-      dot(grid, 6, 7, INK);
-      dot(grid, 9, 7, INK);
+      dot(face, 6, 7, INK);
+      dot(face, 9, 7, INK);
       break;
     case 1:
-      rect(grid, 5, 6, 6, 7, WHITE);
-      rect(grid, 9, 6, 10, 7, WHITE);
-      dot(grid, 6, 7, INK);
-      dot(grid, 9, 7, INK);
+      rect(face, 5, 6, 6, 7, WHITE);
+      rect(face, 9, 6, 10, 7, WHITE);
+      dot(face, 6, 7, INK);
+      dot(face, 9, 7, INK);
       break;
     case 2:
-      dot(grid, 5, 7, INK);
-      dot(grid, 6, 6, INK);
-      dot(grid, 7, 7, INK);
-      dot(grid, 8, 7, INK);
-      dot(grid, 9, 6, INK);
-      dot(grid, 10, 7, INK);
+      dot(face, 5, 7, INK);
+      dot(face, 6, 6, INK);
+      dot(face, 7, 7, INK);
+      dot(face, 8, 7, INK);
+      dot(face, 9, 6, INK);
+      dot(face, 10, 7, INK);
       break;
     case 3:
-      rect(grid, 5, 7, 6, 7, INK);
-      rect(grid, 9, 7, 10, 7, INK);
+      rect(face, 5, 7, 6, 7, INK);
+      rect(face, 9, 7, 10, 7, INK);
       break;
     case 4:
-      rect(grid, 4, 6, 11, 7, VISOR);
-      rect(grid, 5, 6, 6, 6, WHITE);
+      rect(face, 4, 6, 11, 7, VISOR);
+      rect(face, 5, 6, 6, 6, WHITE);
       break;
     default:
-      rect(grid, 5, 6, 6, 7, INK);
-      rect(grid, 9, 6, 10, 7, INK);
-      dot(grid, 5, 6, ACCENT);
-      dot(grid, 9, 6, ACCENT);
+      rect(face, 5, 6, 6, 7, INK);
+      rect(face, 9, 6, 10, 7, INK);
+      dot(face, 5, 6, ACCENT);
+      dot(face, 9, 6, ACCENT);
   }
 
   // Boca.
   switch (spec.mouth) {
     case 0:
-      dot(grid, 6, 9, INK);
-      dot(grid, 9, 9, INK);
-      rect(grid, 7, 10, 8, 10, INK);
+      dot(face, 6, 9, INK);
+      dot(face, 9, 9, INK);
+      rect(face, 7, 10, 8, 10, INK);
       break;
     case 1:
-      rect(grid, 6, 10, 9, 10, INK);
+      rect(face, 6, 10, 9, 10, INK);
       break;
     case 2:
-      rect(grid, 6, 9, 9, 9, INK);
-      rect(grid, 6, 10, 9, 10, TONGUE);
+      rect(face, 6, 9, 9, 9, INK);
+      rect(face, 6, 10, 9, 10, TONGUE);
       break;
     case 3:
-      rect(grid, 5, 9, 10, 10, GRILL);
-      for (let x = 6; x <= 9; x += 2) rect(grid, x, 9, x, 10, INK);
+      rect(face, 5, 9, 10, 10, GRILL);
+      for (let x = 6; x <= 9; x += 2) rect(face, x, 9, x, 10, INK);
       break;
     default:
-      rect(grid, 7, 9, 8, 10, INK);
+      rect(face, 7, 9, 8, 10, INK);
   }
 
   // Accesorio.
   switch (spec.accessory) {
     case 1: // gafas
       for (const x0 of [4, 8]) {
-        rect(grid, x0, 5, x0 + 3, 5, INK);
-        rect(grid, x0, 8, x0 + 3, 8, INK);
-        rect(grid, x0, 6, x0, 7, INK);
-        rect(grid, x0 + 3, 6, x0 + 3, 7, INK);
+        rect(face, x0, 5, x0 + 3, 5, INK);
+        rect(face, x0, 8, x0 + 3, 8, INK);
+        rect(face, x0, 6, x0, 7, INK);
+        rect(face, x0 + 3, 6, x0 + 3, 7, INK);
       }
       break;
     case 2: // auriculares
@@ -304,17 +345,32 @@ function drawBust(
       rect(grid, 13, 6, 14, 9, ACCENT);
       break;
     case 3: // bufanda
-      rect(grid, 3, 12, 12, 13, SCARF);
-      rect(grid, 10, 14, 11, 15, SCARF);
+      if (side) {
+        // De lado, ceñida al cuerpo estrecho y con el cabo a la espalda.
+        rect(grid, 5, 12, 10, 13, SCARF);
+        rect(grid, 10, 14, 10, 15, SCARF);
+      } else {
+        rect(grid, 3, 12, 12, 13, SCARF);
+        rect(grid, 10, 14, 11, 15, SCARF);
+      }
       break;
     case 4: // pendiente
-      dot(grid, 12, 10, GOLD);
+      if (!back) dot(grid, 12, 10, GOLD);
       break;
     case 5: // insignia
-      rect(grid, 10, 14, 11, 15, GOLD);
+      if (!back && !side) rect(grid, 10, 14, 11, 15, GOLD);
       break;
     default:
       break;
+  }
+
+  if (side) {
+    for (let y = 0; y < SIZE; y++) {
+      for (let x = 1; x <= SIDE_FACE_LIMIT + 1; x++) {
+        const cell = face[y]?.[x];
+        if (cell != null && mask[y]?.[x - 1]) dot(grid, x - 1, y, cell);
+      }
+    }
   }
 
   return grid;
@@ -337,6 +393,15 @@ function shade(color: string, factor: number): string {
 
 export type CharacterPose = "standing" | "sitting";
 
+/** Cuadro al caminar: 0 = quieto; 1 y 2 = los dos cuadros de paso. */
+export type CharacterStep = 0 | 1 | 2;
+
+/** Orientación y cuadro de paso de un personaje de pie (sentado siempre va de frente). */
+export interface CharacterView {
+  facing?: CharacterFacing;
+  step?: CharacterStep;
+}
+
 const CHAIR = "#a86a3a";
 const CHAIR_DARK = "#7a4a26";
 
@@ -349,7 +414,11 @@ const CHAIR_DARK = "#7a4a26";
 export function renderCharacter(
   spec: AvatarSpec,
   pose: CharacterPose = "standing",
+  view: CharacterView = {},
 ): Grid {
+  const facing = pose === "sitting" ? "down" : (view.facing ?? "down");
+  const step = pose === "sitting" ? 0 : (view.step ?? 0);
+  const side = facing === "left" || facing === "right";
   const shirt = BACKGROUNDS[spec.background]?.color ?? "#2a2a52";
   const skin = SKINS[spec.skin]?.color ?? "#e8b48a";
   const robot = spec.head >= 2;
@@ -359,15 +428,22 @@ export function renderCharacter(
   const body: Grid = Array.from({ length: BODY_ROWS }, () =>
     Array<string | null>(SIZE).fill(null),
   );
-  // Torso y brazos; el pliegue separa los brazos del tronco.
-  rect(body, 2, 0, 13, 1, shirt);
-  rect(body, 4, 2, 11, 2, shirt);
-  rect(body, 4, 0, 4, 2, fold);
-  rect(body, 11, 0, 11, 2, fold);
-  // Manos.
-  rect(body, 2, 2, 3, 2, skin);
-  rect(body, 12, 2, 13, 2, skin);
-  const bust = drawBust(spec, null, shirt);
+  if (side) {
+    // De lado: tronco estrecho y un brazo por delante.
+    rect(body, 5, 0, 10, 2, shirt);
+    rect(body, 7, 0, 8, 1, fold);
+    rect(body, 7, 2, 8, 2, skin);
+  } else {
+    // Torso y brazos; el pliegue separa los brazos del tronco.
+    rect(body, 2, 0, 13, 1, shirt);
+    rect(body, 4, 2, 11, 2, shirt);
+    rect(body, 4, 0, 4, 2, fold);
+    rect(body, 11, 0, 11, 2, fold);
+    // Manos.
+    rect(body, 2, 2, 3, 2, skin);
+    rect(body, 12, 2, 13, 2, skin);
+  }
+  const bust = drawBust(spec, null, shirt, side ? "left" : facing);
   if (pose === "sitting") {
     // Asiento a los lados de los muslos, pies colgando y patas de la silla.
     rect(body, 2, 3, 13, 4, CHAIR);
@@ -383,17 +459,35 @@ export function renderCharacter(
       if (!row) continue;
       for (const x of [1, 14]) row[x] ??= y === 9 ? CHAIR_DARK : CHAIR;
     }
+  } else if (side) {
+    rect(body, 5, 3, 10, 3, shade(legs, 0.6));
+    if (step === 1) {
+      // Zancada: una pierna delante y otra detrás.
+      rect(body, 5, 4, 10, 4, legs);
+      rect(body, 4, 5, 6, 6, legs);
+      rect(body, 9, 5, 11, 6, legs);
+      rect(body, 3, 7, 6, 7, shoes);
+      rect(body, 8, 7, 11, 7, shoes);
+    } else {
+      rect(body, 6, 4, 9, 6, legs);
+      rect(body, 5, 7, 9, 7, shoes);
+    }
   } else {
-    // Cinturón, piernas y calzado.
+    // Cinturón, piernas y calzado; al dar un paso, una pierna se levanta un píxel.
+    const lift = (leg: 1 | 2) => (step === leg ? 1 : 0);
     rect(body, 4, 3, 11, 3, shade(legs, 0.6));
-    rect(body, 4, 4, 7, 6, legs);
-    rect(body, 8, 4, 11, 6, legs);
-    rect(body, 7, 5, 8, 6, shade(legs, 0.6));
-    rect(body, 3, 7, 7, 7, shoes);
-    rect(body, 8, 7, 12, 7, shoes);
+    rect(body, 4, 4, 7, 6 - lift(1), legs);
+    rect(body, 8, 4, 11, 6 - lift(2), legs);
+    rect(body, 7, 5, 7, 6 - lift(1), shade(legs, 0.6));
+    rect(body, 8, 5, 8, 6 - lift(2), shade(legs, 0.6));
+    rect(body, 3, 7 - lift(1), 7, 7 - lift(1), shoes);
+    rect(body, 8, 7 - lift(2), 12, 7 - lift(2), shoes);
   }
 
-  const inner = [...bust, ...body];
+  const drawn = [...bust, ...body];
+  // Mirando a la derecha es el mismo dibujo reflejado.
+  const inner =
+    facing === "right" ? drawn.map((row) => [...row].reverse()) : drawn;
   const out: Grid = Array.from({ length: CHARACTER_HEIGHT }, () =>
     Array<string | null>(CHARACTER_WIDTH).fill(null),
   );
@@ -447,6 +541,7 @@ export interface PixelRun {
 export function characterRuns(
   spec: AvatarSpec | null,
   pose: CharacterPose = "standing",
+  view: CharacterView = {},
 ): PixelRun[] {
   const tone = (cell: string | null | undefined) =>
     cell == null || spec !== null
@@ -455,7 +550,7 @@ export function characterRuns(
         ? INK
         : "currentColor";
   const out: PixelRun[] = [];
-  renderCharacter(spec ?? GENERIC_SPEC, pose).forEach((row, y) => {
+  renderCharacter(spec ?? GENERIC_SPEC, pose, view).forEach((row, y) => {
     let x = 0;
     while (x < row.length) {
       const color = tone(row[x]);

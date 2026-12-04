@@ -25,9 +25,9 @@ function rectOf(el: Element): [number, number, number, number] {
 
 const onTalk = vi.fn();
 
-function renderRoom() {
+function renderRoom(roomKey?: string) {
   return render(
-    <WalkableRoom>
+    <WalkableRoom {...(roomKey === undefined ? {} : { roomKey })}>
       <ul className="mesa__seats">
         <li className="mesa__seat">
           <button
@@ -162,5 +162,90 @@ describe("sala por la que camina la persona", () => {
     expect(
       screen.getByRole("group", { name: "Sala de la mesa" }),
     ).not.toHaveAttribute("tabindex");
+  });
+
+  it("mira hacia donde se mueve (aunque no pueda pasar) y da un paso que termina quieto (HU-044)", async () => {
+    renderRoom();
+    const room = screen.getByRole("group", { name: "Sala de la mesa" });
+    const me = await player();
+    expect(me).toHaveAttribute("data-facing", "down");
+    expect(me).toHaveAttribute("data-step", "0");
+
+    room.focus();
+    fireEvent.keyDown(room, { key: "ArrowLeft" });
+    expect(me).toHaveAttribute("data-facing", "left");
+    expect(me.getAttribute("data-step")).not.toBe("0");
+    await vi.waitFor(() => {
+      expect(me).toHaveAttribute("data-step", "0");
+    });
+
+    // Contra la mesa: no avanza, pero se gira y no da ningún paso.
+    fireEvent.keyDown(room, { key: "ArrowRight" });
+    fireEvent.keyDown(room, { key: "ArrowUp" });
+    const before = me.getAttribute("transform");
+    fireEvent.keyDown(room, { key: "ArrowUp" });
+    expect(me.getAttribute("transform")).toBe(before);
+    expect(me).toHaveAttribute("data-facing", "up");
+    expect(me).toHaveAttribute("data-step", "0");
+    expect(document.querySelector("[style]")).toBeNull();
+  });
+
+  it("con movimiento reducido solo cambia la orientación, sin cuadros de paso", async () => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({ matches: true })),
+    );
+    renderRoom();
+    const room = screen.getByRole("group", { name: "Sala de la mesa" });
+    const me = await player();
+    room.focus();
+    fireEvent.keyDown(room, { key: "ArrowRight" });
+    expect(me).toHaveAttribute("data-facing", "right");
+    expect(me).toHaveAttribute("data-step", "0");
+    // Clic en la baldosa (0, 5): llega mirando a la izquierda.
+    fireEvent.click(room, { clientX: 4 + 10, clientY: 56 + 5 * 32 + 10 });
+    expect(me.getAttribute("transform")).toBe("translate(2 196) scale(2)");
+    expect(me).toHaveAttribute("data-facing", "left");
+    expect(me).toHaveAttribute("data-step", "0");
+    vi.unstubAllGlobals();
+  });
+
+  it("un clic lo hace caminar paso a paso hasta la baldosa y allí se queda quieto", async () => {
+    renderRoom();
+    const room = screen.getByRole("group", { name: "Sala de la mesa" });
+    const me = await player();
+    // Baldosa (2, 5): tres pasos a la izquierda.
+    fireEvent.click(room, {
+      clientX: 4 + 2 * 32 + 10,
+      clientY: 56 + 5 * 32 + 10,
+    });
+    expect(me.getAttribute("transform")).toBe("translate(162 196) scale(2)");
+    await vi.waitFor(() => {
+      expect(me.getAttribute("transform")).toBe("translate(66 196) scale(2)");
+    });
+    expect(me).toHaveAttribute("data-facing", "left");
+    expect(me).toHaveAttribute("data-step", "0");
+  });
+
+  it("recuerda la baldosa de cada sala durante la sesión", async () => {
+    const first = renderRoom("historia-1");
+    const room = screen.getByRole("group", { name: "Sala de la mesa" });
+    const me = await player();
+    room.focus();
+    fireEvent.keyDown(room, { key: "ArrowLeft" });
+    fireEvent.keyDown(room, { key: "ArrowLeft" });
+    expect(me.getAttribute("transform")).toBe("translate(98 196) scale(2)");
+    first.unmount();
+
+    // Otra sala empieza en la puerta; la misma, donde se quedó.
+    const other = renderRoom("historia-2");
+    expect((await player()).getAttribute("transform")).toBe(
+      "translate(162 196) scale(2)",
+    );
+    other.unmount();
+    renderRoom("historia-1");
+    expect((await player()).getAttribute("transform")).toBe(
+      "translate(98 196) scale(2)",
+    );
   });
 });

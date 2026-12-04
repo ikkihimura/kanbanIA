@@ -3,7 +3,9 @@ import type { AvatarSpec } from "../../contracts/generated/AvatarSpec";
 import {
   CHARACTER_HEIGHT,
   CHARACTER_WIDTH,
+  type CharacterFacing,
   type CharacterPose,
+  type CharacterStep,
   characterRuns,
 } from "./avatarCatalog";
 
@@ -14,6 +16,10 @@ interface Props {
   scale?: number;
   /** Sentado en una silla (mesa) o de pie. */
   pose?: CharacterPose;
+  /** Hacia dónde mira (solo de pie). */
+  facing?: CharacterFacing;
+  /** Cuadro de paso al caminar (solo de pie); 0 = quieto. */
+  step?: CharacterStep;
 }
 
 /**
@@ -40,8 +46,13 @@ export function CharacterSprite({ spec, scale = 4, pose = "standing" }: Props) {
 export function CharacterPixels({
   spec,
   pose = "standing",
-}: Pick<Props, "spec" | "pose">) {
-  const runs = useMemo(() => characterRuns(spec, pose), [spec, pose]);
+  facing = "down",
+  step = 0,
+}: Pick<Props, "spec" | "pose" | "facing" | "step">) {
+  const runs = useMemo(
+    () => characterRuns(spec, pose, { facing, step }),
+    [spec, pose, facing, step],
+  );
   return (
     <>
       {/* Sombra en el suelo. */}

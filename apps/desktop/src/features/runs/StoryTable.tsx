@@ -524,7 +524,7 @@ function RunScene({
           </p>
         ) : (
           <>
-            <WalkableRoom>
+            <WalkableRoom roomKey={run.storyId}>
               <ul
                 role="list"
                 className="mesa__seats"
