@@ -755,7 +755,19 @@ mod tests {
             std::thread::spawn(move || {
                 let mut reads = 0;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+                    let text = match std::fs::read_to_string(home.join("config.toml")) {
+                        Ok(text) => text,
+                        // En Windows, abrir el archivo en el instante en que otro hilo lo
+                        // sustituye puede dar «acceso denegado»: no es un archivo a medias.
+                        // El lector reintenta; lo leído se sigue comprobando entero.
+                        Err(e)
+                            if cfg!(windows)
+                                && e.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            continue;
+                        }
+                        Err(e) => panic!("{e}"),
+                    };
                     assert!(text.ends_with("wire_api = \"responses\"\n"), "{text}");
                     reads += 1;
                 }
