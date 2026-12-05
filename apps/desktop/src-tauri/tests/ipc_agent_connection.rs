@@ -69,6 +69,8 @@ fn step<'a>(connection: &'a Value, kind: &str) -> &'a Value {
         .unwrap()
 }
 
+// Solo lo usan los adaptadores en shell de la parte Unix de la prueba.
+#[cfg(unix)]
 fn save_adapters(app: &App<MockRuntime>, claude: Option<&Path>, codex: Option<&Path>) {
     let settings = invoke(app, "get_run_settings", json!({})).unwrap();
     invoke(
