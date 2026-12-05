@@ -1,11 +1,12 @@
 //! «Comprobar adaptador» (HU-019): lanza el adaptador con el mismo entorno que una ejecución,
-//! hace solo `initialize` y termina su árbol. No crea sesión ni envía instrucciones.
+//! hace solo `initialize` y termina su árbol. No crea sesión ni envía instrucciones. Desde
+//! HU-046 puede preguntar además por la sesión del propio agente (`auth/status`).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::client::{AcpClient, AgentDeclaration};
+use super::client::{AcpClient, AgentDeclaration, AuthState};
 use super::{AcpFailure, AcpLimits, AcpStop};
 use crate::process::{ProcessSpec, RunningProcess, SpawnErrorKind, cancel_pair};
 
@@ -64,6 +65,19 @@ impl std::fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
+/// Límite de la petición `auth/status` (HU-046): el adaptador de Claude Code acota su propia
+/// consulta a 5 s.
+const AUTH_STATUS_LIMIT: Duration = Duration::from_secs(10);
+
+/// Lo que se observó al comprobar un adaptador preguntando también por su sesión (HU-046).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterProbe {
+    pub declared: AgentDeclaration,
+    /// Respuesta a `auth/status`; `None` si el agente no anuncia esa capacidad (no se le
+    /// pregunta). Solo el estado: nunca cuentas, correos ni etiquetas.
+    pub session: Option<AuthState>,
+}
+
 /// Lanza `program` (absoluto, sin shell) en `cwd`, hace `initialize` con el límite `limit` y
 /// termina su árbol. `args` solo se usa en pruebas (la app no pasa argumentos). `extra_env`:
 /// las variables propias del agente, las mismas que en una ejecución (Codex: [`super::codex_env`]),
@@ -76,6 +90,33 @@ pub async fn probe_adapter(
     extra_env: Vec<(OsString, OsString)>,
     limit: Duration,
 ) -> Result<AgentDeclaration, ProbeError> {
+    probe(program, args, cwd, extra_env, limit, false)
+        .await
+        .map(|probe| probe.declared)
+}
+
+/// [`probe_adapter`] y, si el agente anuncia `agentCapabilities.auth.status`, la petición
+/// `auth/status` (HU-046): si el propio agente tiene sesión iniciada. Tampoco crea sesión ni
+/// envía instrucciones. Si esa petición falla o no llega a tiempo, la sesión es
+/// [`AuthState::Unknown`] (la comprobación del adaptador no falla por ello).
+pub async fn probe_adapter_session(
+    program: PathBuf,
+    args: Vec<OsString>,
+    cwd: PathBuf,
+    extra_env: Vec<(OsString, OsString)>,
+    limit: Duration,
+) -> Result<AdapterProbe, ProbeError> {
+    probe(program, args, cwd, extra_env, limit, true).await
+}
+
+async fn probe(
+    program: PathBuf,
+    args: Vec<OsString>,
+    cwd: PathBuf,
+    extra_env: Vec<(OsString, OsString)>,
+    limit: Duration,
+    ask_session: bool,
+) -> Result<AdapterProbe, ProbeError> {
     let path_var = super::effective_path(&extra_env);
     let check = program.clone();
     // Si el disco no responde a tiempo, lo decide el lanzamiento.
@@ -93,10 +134,15 @@ pub async fn probe_adapter(
         args,
         cwd,
         extra_env,
-        timeout: limit,
+        // Con la pregunta por la sesión, el proceso vive algo más que `initialize`.
+        timeout: if ask_session {
+            limit + AUTH_STATUS_LIMIT
+        } else {
+            limit
+        },
         grace: PROBE_GRACE,
-        // Sin guardián (HU-024): solo `initialize`, sin sesión ni trabajo, ≤ 30 s; si la app
-        // muere, el adaptador ve cerrada su entrada.
+        // Sin guardián (HU-024): solo `initialize` (y `auth/status`), sin sesión ni trabajo,
+        // ≤ 40 s; si la app muere, el adaptador ve cerrada su entrada.
         guard: None,
         secret_env: None,
     };
@@ -115,15 +161,26 @@ pub async fn probe_adapter(
     // Nadie cancela la comprobación: el límite de tiempo basta.
     let (_keep, mut token) = cancel_pair();
     let result = client.initialize(&mut token, process.deadline()).await;
+    let session = match &result {
+        Ok(declared) if ask_session && declared.auth_status => Some(
+            client
+                .auth_status(AUTH_STATUS_LIMIT, &mut token, process.deadline())
+                .await
+                .unwrap_or(AuthState::Unknown),
+        ),
+        _ => None,
+    };
     client.close_input();
     drop(client);
     let _ = process.close(Duration::ZERO).await;
-    result.map_err(|stop| match stop {
-        AcpStop::TimedOut => ProbeError::TimedOut,
-        AcpStop::Cancelled | AcpStop::CostLimitReached => ProbeError::RequestFailed,
-        AcpStop::Failed(AcpFailure::Disconnected) => ProbeError::Disconnected,
-        AcpStop::Failed(AcpFailure::VersionUnsupported) => ProbeError::VersionUnsupported,
-        AcpStop::Failed(AcpFailure::Protocol) => ProbeError::Protocol,
-        AcpStop::Failed(_) => ProbeError::RequestFailed,
-    })
+    result
+        .map(|declared| AdapterProbe { declared, session })
+        .map_err(|stop| match stop {
+            AcpStop::TimedOut => ProbeError::TimedOut,
+            AcpStop::Cancelled | AcpStop::CostLimitReached => ProbeError::RequestFailed,
+            AcpStop::Failed(AcpFailure::Disconnected) => ProbeError::Disconnected,
+            AcpStop::Failed(AcpFailure::VersionUnsupported) => ProbeError::VersionUnsupported,
+            AcpStop::Failed(AcpFailure::Protocol) => ProbeError::Protocol,
+            AcpStop::Failed(_) => ProbeError::RequestFailed,
+        })
 }

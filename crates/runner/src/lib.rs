@@ -13,6 +13,7 @@
 //! - [`guard`]: guardián que termina el árbol de un intento si la app muere de golpe (Unix);
 //! - [`test_process`]: el proceso de prueba incluido («Proceso de prueba (sin IA)»);
 //! - [`local_model`]: comprobación del servicio del modelo local por loopback (HU-037);
+//! - [`connection`]: asistente de conexión (HU-046): estado de cada vía e inicio de sesión;
 //! - [`supervisor`]: orquesta el núcleo (`runs::supervisor`) y los procesos.
 //!
 //! Todo lo que produce un proceso o Git es dato no confiable: los mensajes de error que se
@@ -21,6 +22,8 @@
 pub mod acp;
 #[cfg(feature = "supervisor")]
 pub mod cleanup;
+#[cfg(feature = "supervisor")]
+pub mod connection;
 mod env;
 pub mod guard;
 pub mod local_model;

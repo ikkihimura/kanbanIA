@@ -2,7 +2,7 @@
 //! entorno vacío más una lista permitida, árbol de procesos propio, límite de tiempo y
 //! cancelación.
 //!
-//! Dos modos:
+//! Tres modos:
 //! - normal ([`RunningProcess::spawn`]): `stdin` nulo; stdout y stderr van línea a línea a un
 //!   [`OutputLog`]; [`RunningProcess::wait`] aplica el tiempo máximo y la cancelación;
 //! - protocolo ([`RunningProcess::spawn_protocol`], HU-019): stdin y stdout en tubería para
@@ -13,7 +13,9 @@
 //!   [`RunningProcess::deadline`]), que termina con [`RunningProcess::close`]. El entorno
 //!   añade las variables de adaptador; nunca `KANBANIA_*`, `ANTHROPIC_*` ni `CLAUDE_*`, salvo
 //!   la única variable secreta explícita de [`SecretEnv`] (HU-039: `ANTHROPIC_API_KEY` para
-//!   Claude Code con clave de API).
+//!   Claude Code con clave de API);
+//! - descartado ([`RunningProcess::spawn_discarded`], HU-046): el entorno de un adaptador, sin
+//!   entrada y con stdout y stderr descartados sin leerse (inicio de sesión de un agente).
 //!
 //! Uso en dos fases, para que quien supervisa pueda registrar «en ejecución» justo después de
 //! lanzar.
@@ -319,6 +321,8 @@ impl std::fmt::Debug for RunningProcess {
 enum Mode {
     Logged,
     Protocol,
+    /// Entorno y reglas de un adaptador (como `Protocol`), sin ninguna tubería (HU-046).
+    Discarded,
 }
 
 impl RunningProcess {
@@ -383,6 +387,16 @@ impl RunningProcess {
                 sink,
             },
         ))
+    }
+
+    /// Sin entrada ni salida (HU-046, inicio de sesión de un agente): el entorno y las
+    /// prohibiciones son los de un adaptador (como el modo protocolo, sin variable secreta),
+    /// `stdin` es nulo y stdout y stderr **se descartan sin leerse** (pueden llevar URL con
+    /// códigos y correos: nunca llegan a un registro, a la UI ni a la salida de la app). Se
+    /// espera con [`RunningProcess::wait`].
+    pub fn spawn_discarded(spec: ProcessSpec) -> Result<Self, SpawnError> {
+        let tree = launch(&spec, Mode::Discarded)?;
+        Ok(Self::start(tree, None, None, &spec, false).0)
     }
 
     /// Arranca los lectores (stdout si se indica, y stderr) y el escritor de un árbol lanzado.
@@ -508,20 +522,23 @@ fn launch(spec: &ProcessSpec, mode: Mode) -> Result<ProcessTree, SpawnError> {
         .current_dir(&spec.cwd)
         .env_clear()
         .envs(allowed_env());
-    if mode == Mode::Protocol {
+    if mode != Mode::Logged {
         command.envs(adapter_extra_env());
     }
     command.envs(spec.extra_env.iter().map(|(k, v)| (k, v)));
     if let Some(secret) = &spec.secret_env {
         command.env(secret.name, secret.value.as_str());
     }
-    command
-        .stdin(match mode {
-            Mode::Logged => Stdio::null(),
-            Mode::Protocol => Stdio::piped(),
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    match mode {
+        Mode::Logged => command.stdin(Stdio::null()),
+        Mode::Protocol => command.stdin(Stdio::piped()),
+        Mode::Discarded => command.stdin(Stdio::null()),
+    };
+    if mode == Mode::Discarded {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    } else {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
     ProcessTree::spawn(command).map_err(|error| SpawnError {
         kind: match error.kind() {
             std::io::ErrorKind::NotFound => SpawnErrorKind::NotFound,
@@ -616,7 +633,7 @@ fn validate(spec: &ProcessSpec, mode: Mode) -> Result<(), String> {
     let is_scrub = |name: &OsString, value: &OsString| {
         name == CLAUDE_SUBPROCESS_ENV_SCRUB.0 && value == CLAUDE_SUBPROCESS_ENV_SCRUB.1
     };
-    if mode == Mode::Protocol
+    if mode != Mode::Logged
         && let Some((name, _)) = spec.extra_env.iter().find(|(name, value)| {
             is_adapter_forbidden(name) && !(with_api_key && is_scrub(name, value))
         })

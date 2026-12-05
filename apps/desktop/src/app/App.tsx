@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import { AppInfoPanel } from "../features/app-info/AppInfoPanel";
 import { BackupPanel } from "../features/backup/BackupPanel";
 import { RetentionPanel } from "../features/runs/RetentionPanel";
-import { RunSettingsPanel } from "../features/runs/RunSettingsPanel";
+import { RunSettingsWithAssistant } from "../features/runs/ConnectionAssistant";
 import { CloseConfirmDialog } from "./CloseConfirmDialog";
 import { GearIcon } from "./GearIcon";
 import { SystemDialog, type SystemTab } from "./SystemDialog";
@@ -122,7 +122,7 @@ export function App() {
           panels={{
             storage: <StoragePanel {...storage} />,
             backups: <BackupPanel canCreate {...backupProps} />,
-            runs: <RunSettingsPanel key={generation} />,
+            runs: <RunSettingsWithAssistant key={generation} />,
             retention: <RetentionPanel key={generation} />,
             about: <AppInfoPanel />,
           }}

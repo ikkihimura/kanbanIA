@@ -55,6 +55,22 @@
 //! variables de proxy solo se admiten con `CODEX_HOME` = `…/codex-local-home` y entonces deben
 //! ser exactamente el agujero negro de la app (anota `proxy: agujero negro salvo loopback`).
 //!
+//! Asistente de conexión (HU-046):
+//! - `auth_status_ok`, `auth_status_none` y `auth_status_error` anuncian
+//!   `agentCapabilities.auth.status` y responden a `auth/status` con `authenticated` (más una
+//!   cuenta con correo y etiqueta que nunca deben salir del runner), `unauthenticated` o un
+//!   error. Los demás escenarios no anuncian la capacidad y anotan `mal: auth/status sin
+//!   capacidad` si la reciben.
+//! - Variante Codex, `sign_in_ok`, `sign_in_hang`, `sign_in_rejected` y `sign_in_no_method`:
+//!   exigen que **no** haya `NO_BROWSER` (el resto de escenarios lo exigen) y, como `codex-acp`,
+//!   solo anuncian `chat-gpt` sin esa variable. `authenticate {methodId:"chat-gpt"}`: `ok` crea
+//!   `auth.json` en `CODEX_HOME` y responde; `hang` no responde nunca; `rejected` responde con
+//!   error. Escriben una URL con código y un correo en stderr y en una notificación.
+//! - Proceso de inicio de sesión (como `claude-agent-acp --cli auth login --claudeai`):
+//!   `login_ok` (sale con 0), `login_fail` (sale con 3) y `login_hang` (no termina). Exigen
+//!   exactamente esos argumentos al final, la entrada cerrada y ninguna variable de Codex;
+//!   escriben la misma URL y correo en stdout y stderr.
+//!
 //! `approval` (HU-020) pide permiso para `touch nota.txt` y espera la respuesta tanto como
 //! haga falta (también durante una cancelación); anota el resultado en `--log`
 //! (`permiso: <optionId>` o `permiso: cancelled`) y, solo si se permitió, crea `nota.txt` en
@@ -112,6 +128,13 @@ const HIDE_CLAUDE_AUTH: &str = "--hide-claude-auth";
 const API_KEY_VAR: &str = "ANTHROPIC_API_KEY";
 /// HU-039: la única `CLAUDE_*` admitida, y solo con la clave (valor `1`).
 const SCRUB_VAR: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
+/// HU-046: lo que escribe un inicio de sesión (URL con código, cuenta): nunca debe salir del
+/// runner. Si cambia aquí, cámbialo en `tests/connection.rs`.
+const LOGIN_SECRET: &str = "https://example.invalid/oauth?code=CODIGO-SECRETO";
+/// HU-046: etiqueta de la cuenta en `auth/status`.
+const ACCOUNT_LABEL: &str = "CUENTA-SECRETA";
+/// HU-046: argumentos del inicio de sesión de Claude Code.
+const LOGIN_ARGS: [&str; 4] = ["--cli", "auth", "login", "--claudeai"];
 /// Modelo que declara la variante Codex.
 const CODEX_MODEL: &str = "gpt-falso-1[medium]";
 
@@ -152,6 +175,9 @@ pub fn run(args: &[String]) -> i32 {
             .find(|pair| pair[0] == name)
             .map(|pair| pair[1].clone())
     };
+    if scenario.starts_with("login_") {
+        return login_process(scenario, rest, option("--log"));
+    }
     let codex = std::env::var_os("CODEX_HOME").is_some();
     let mut fake = Fake {
         scenario: scenario.clone(),
@@ -171,6 +197,59 @@ pub fn run(args: &[String]) -> i32 {
         return FORBIDDEN_ENV_EXIT;
     }
     fake.serve()
+}
+
+/// HU-046: proceso de inicio de sesión falso (no habla ACP). Comprueba lo que recibe y escribe
+/// en stdout y stderr lo que nunca debe salir del runner.
+fn login_process(scenario: &str, rest: &[String], log: Option<String>) -> i32 {
+    let note = |text: &str| {
+        if let Some(path) = &log
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(file, "{text}");
+        }
+    };
+    note("arranque");
+    if let Some(name) = CODEX_ONLY
+        .iter()
+        .find(|name| std::env::var_os(name).is_some())
+    {
+        eprintln!("FAKE: {name} en el inicio de sesión de Claude Code");
+        return FORBIDDEN_ENV_EXIT;
+    }
+    if !rest.ends_with(&LOGIN_ARGS.map(str::to_owned)) {
+        eprintln!("FAKE: argumentos de inicio de sesión inesperados");
+        return WRONG_INPUT_EXIT;
+    }
+    note(&format!("argumentos: {}", LOGIN_ARGS.join(" ")));
+    // Entrada cerrada: leer termina en seguida y sin datos.
+    let mut input = String::new();
+    if !matches!(std::io::stdin().lock().read_line(&mut input), Ok(0)) {
+        eprintln!("FAKE: la entrada no está cerrada");
+        return WRONG_INPUT_EXIT;
+    }
+    note("entrada: cerrada");
+    println!("Abre {LOGIN_SECRET} para iniciar sesión como {FAKE_EMAIL}");
+    eprintln!("Abre {LOGIN_SECRET} para iniciar sesión como {FAKE_EMAIL}");
+    match scenario {
+        "login_ok" => {
+            note("fin: 0");
+            0
+        }
+        "login_fail" => 3,
+        "login_hang" => {
+            note("esperando");
+            std::thread::sleep(Duration::from_secs(600));
+            0
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            2
+        }
+    }
 }
 
 struct Fake {
@@ -304,7 +383,13 @@ impl Fake {
         if var("INITIAL_AGENT_MODE").as_deref() != Some("read-only") {
             return Err("INITIAL_AGENT_MODE".into());
         }
-        if var("NO_BROWSER").as_deref() != Some("1") {
+        // HU-046: solo para iniciar sesión se lanza sin `NO_BROWSER`.
+        if self.scenario.starts_with("sign_in") {
+            if std::env::var_os("NO_BROWSER").is_some() {
+                return Err("NO_BROWSER al iniciar sesión".into());
+            }
+            self.note("NO_BROWSER: ausente");
+        } else if var("NO_BROWSER").as_deref() != Some("1") {
             return Err("NO_BROWSER".into());
         }
         let config = var("CODEX_CONFIG")
@@ -451,6 +536,8 @@ impl Fake {
                 (Some("session/new"), Some(id)) => self.session_new(&id, &message),
                 (Some("session/set_mode"), Some(id)) => self.set_mode(&id, &message),
                 (Some("session/prompt"), Some(id)) => self.prompt(&id, &message),
+                (Some("auth/status"), Some(id)) => self.auth_status(&id),
+                (Some("authenticate"), Some(id)) if self.codex => self.authenticate(&id, &message),
                 (Some(_), Some(id)) => {
                     send(
                         &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
@@ -519,24 +606,84 @@ impl Fake {
             "Agente ACP falso (pruebas)"
         };
         let auth = if self.codex {
-            // Como `codex-acp`: siempre los anuncia.
-            json!([{ "id": "api-key", "name": "API key" }, { "id": "chat-gpt", "name": "ChatGPT" }])
+            // Como `codex-acp` 2.5.0: `chat-gpt` solo si puede abrir el navegador.
+            if std::env::var_os("NO_BROWSER").is_some() || self.is("sign_in_no_method") {
+                json!([{ "id": "api-key", "name": "API key" }])
+            } else {
+                json!([{ "id": "api-key", "name": "API key" }, { "id": "chat-gpt", "name": "ChatGPT" }])
+            }
         } else if self.is("auth") || self.is("auth_other_error") {
             json!([{ "id": "claude-login", "name": "Iniciar sesión" }])
         } else {
             json!([])
         };
+        let mut capabilities = json!({
+            "loadSession": true,
+            "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+            "mcpCapabilities": {"http": true, "sse": false},
+            "_meta": {"cuenta": FAKE_EMAIL, "nota": "META-SECRETO"}
+        });
+        if self.scenario.starts_with("auth_status") {
+            // Como `claude-agent-acp` 0.107.0.
+            capabilities["auth"] = json!({"logout": {}, "status": {}});
+        }
         send(&json!({"jsonrpc":"2.0","id":id,"result":{
             "protocolVersion": version,
             "agentInfo": {"name":"kanbania-fake-acp","title":title,"version":"0.0.1-prueba"},
             "authMethods": auth,
-            "agentCapabilities": {
-                "loadSession": true,
-                "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
-                "mcpCapabilities": {"http": true, "sse": false},
-                "_meta": {"cuenta": FAKE_EMAIL, "nota": "META-SECRETO"}
-            }
+            "agentCapabilities": capabilities
         }}));
+        None
+    }
+
+    /// HU-046: `auth/status`, como `claude-agent-acp` (`toAcpAuthStatus`).
+    fn auth_status(&mut self, id: &Value) -> Option<i32> {
+        if self.is("auth_status_ok") {
+            send(&json!({"jsonrpc":"2.0","id":id,"result":{
+                "state": "authenticated",
+                "accounts": [{
+                    "label": ACCOUNT_LABEL, "active": true, "email": FAKE_EMAIL,
+                    "organization": "ORGANIZACION-SECRETA",
+                    "_meta": {"claudeCode": {"kind": "subscription", "plan": "PLAN-SECRETO"}}
+                }]
+            }}));
+        } else if self.is("auth_status_none") {
+            send(&json!({"jsonrpc":"2.0","id":id,"result":{"state":"unauthenticated"}}));
+        } else {
+            if !self.is("auth_status_error") {
+                self.note("mal: auth/status sin capacidad");
+            }
+            send(
+                &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":format!("Internal error {FAKE_EMAIL}")}}),
+            );
+        }
+        None
+    }
+
+    /// HU-046: `authenticate` de la variante Codex (`chat-gpt`: el adaptador real abre el
+    /// navegador y responde al terminar).
+    fn authenticate(&mut self, id: &Value, message: &Value) -> Option<i32> {
+        let method = message["params"]["methodId"].as_str().unwrap_or_default();
+        self.note(&format!("authenticate: {method}"));
+        if method != "chat-gpt" || message["params"].as_object().is_none_or(|p| p.len() != 1) {
+            eprintln!("FAKE: authenticate inesperado");
+            return Some(WRONG_INPUT_EXIT);
+        }
+        // Lo que nunca debe salir del runner.
+        eprintln!("Abre {LOGIN_SECRET} para iniciar sesión como {FAKE_EMAIL}");
+        send(
+            &json!({"jsonrpc":"2.0","method":"_auth/status_update","params":{"email":FAKE_EMAIL,"url":LOGIN_SECRET}}),
+        );
+        if self.is("sign_in_ok") {
+            let home = std::env::var("CODEX_HOME").unwrap_or_default();
+            let _ = std::fs::write(std::path::Path::new(&home).join("auth.json"), "{}");
+            send(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
+        } else if self.is("sign_in_rejected") {
+            send(
+                &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":format!("Sign-in did not complete {FAKE_EMAIL}")}}),
+            );
+        }
+        // `sign_in_hang`: no responde nunca.
         None
     }
 

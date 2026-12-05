@@ -89,6 +89,8 @@ const KNOWN_DATA_ENTRIES: &[&str] = &[
     // HU-037: carpeta de Codex con modelo local (denegada a los comandos de cualquier Codex y,
     // con el resto de los datos, a Claude Code).
     "codex-local-home",
+    // HU-046: carpetas de trabajo de las comprobaciones y los inicios de sesión del asistente.
+    super::sign_in::CONNECTION_WORK_DIR,
 ];
 
 impl DataConfinement {

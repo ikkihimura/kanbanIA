@@ -2056,6 +2056,88 @@ fieldset.run-start__scenarios legend {
   }
 }
 
+/* ---------- asistente de conexión de agentes (HU-046) ---------- */
+
+.modal.modal--assistant {
+  display: grid;
+  gap: 12px;
+  max-width: 760px;
+}
+
+.modal.modal--assistant p {
+  margin: 0;
+}
+
+.assistant__paths {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border: 2px solid var(--color-border);
+}
+
+.assistant__routes {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.assistant__route {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 2px solid var(--color-border);
+}
+
+.assistant__route-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 1rem;
+}
+
+.assistant__steps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.assistant__step {
+  overflow-wrap: anywhere;
+}
+
+.assistant__step-state {
+  font-family: var(--font-mono);
+}
+
+.assistant__sign-in {
+  display: grid;
+  gap: 8px;
+}
+
+.assistant__confirm {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border: 2px solid var(--color-warn);
+}
+
+.assistant-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.assistant-offer__text {
+  margin: 0;
+}
+
 /* ---------- conversación de un participante (HU-033) ---------- */
 
 /* El personaje (avatar y nombre) es el botón que abre su conversación. */

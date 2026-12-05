@@ -2616,7 +2616,11 @@ async fn probe_with_the_codex_environment() {
         declared.title.as_deref(),
         Some("Agente ACP falso tipo Codex (pruebas)")
     );
-    assert_eq!(declared.auth_methods, 2);
+    // Como `codex-acp`: con `NO_BROWSER` (una ejecución o la comprobación) no ofrece el inicio
+    // de sesión con el navegador.
+    assert_eq!(declared.auth_methods, 1);
+    assert_eq!(declared.auth_method_ids, ["api-key"]);
+    assert!(!declared.auth_status);
 }
 
 /// Carrera: la persona rechaza una edición de Codex (`cancel`, que terminaría el turno) y

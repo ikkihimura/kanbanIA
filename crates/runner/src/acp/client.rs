@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::process::{ChildStdin, ChildStdout};
@@ -47,8 +48,29 @@ pub struct AgentDeclaration {
     /// Claves conocidas (`loadSession`, `image`, `audio`, `embeddedContext`, `mcpHttp`,
     /// `mcpSse`) que el agente declaró como `true`.
     pub capabilities: Vec<&'static str>,
-    /// Métodos de autenticación anunciados (solo cuántos: la app nunca autentica).
+    /// Métodos de autenticación anunciados (cuántos).
     pub auth_methods: usize,
+    /// Identificadores de esos métodos (HU-046): solo los que son ASCII corto, como mucho
+    /// [`MAX_AUTH_METHODS`]. Nunca nombres, descripciones ni `_meta`.
+    pub auth_method_ids: Vec<String>,
+    /// El agente anuncia `agentCapabilities.auth.status` (HU-046): admite la petición
+    /// `auth/status`.
+    pub auth_status: bool,
+}
+
+/// Identificadores de métodos de autenticación que se conservan de `initialize`.
+pub const MAX_AUTH_METHODS: usize = 16;
+/// Longitud máxima de un identificador de método de autenticación.
+const MAX_AUTH_METHOD_ID_BYTES: usize = 64;
+
+/// Lo que respondió el agente a `auth/status` (HU-046). Solo el estado: las cuentas (etiqueta,
+/// correo, organización, plan) nunca se leen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthState {
+    Authenticated,
+    Unauthenticated,
+    /// El agente no lo sabe, respondió otra cosa o devolvió un error.
+    Unknown,
 }
 
 /// Sesión abierta con el modo del perfil ya fijado.
@@ -310,8 +332,101 @@ impl AcpClient {
                 .get("authMethods")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len),
+            auth_method_ids: declared_auth_method_ids(result.get("authMethods")),
+            auth_status: result
+                .get("agentCapabilities")
+                .and_then(|capabilities| capabilities.get("auth"))
+                .and_then(|auth| auth.get("status"))
+                .is_some_and(|status| status.is_object() || status.as_bool() == Some(true)),
         };
         Ok(declaration)
+    }
+
+    /// `auth/status` (HU-046; solo si el agente anunció [`AgentDeclaration::auth_status`]): si
+    /// el propio agente tiene una sesión iniciada. No crea sesión ni llama al modelo. De la
+    /// respuesta solo se lee `state`; un error JSON-RPC, otro valor o no responder en `limit`
+    /// → [`AuthState::Unknown`]. `Err` solo si se canceló, venció `deadline` o se perdió el
+    /// canal.
+    pub async fn auth_status(
+        &mut self,
+        limit: Duration,
+        cancel: &mut CancelToken,
+        deadline: Instant,
+    ) -> Result<AuthState, AcpStop> {
+        match self
+            .request("auth/status", json!({}), Some(limit), cancel, deadline)
+            .await
+        {
+            Ok(Ok(result)) => Ok(match result.get("state").and_then(Value::as_str) {
+                Some("authenticated") => AuthState::Authenticated,
+                Some("unauthenticated") => AuthState::Unauthenticated,
+                _ => AuthState::Unknown,
+            }),
+            Ok(Err(_)) | Err(Wait::PhaseTimeout) => Ok(AuthState::Unknown),
+            Err(Wait::Cancel) => Err(AcpStop::Cancelled),
+            Err(Wait::Deadline) => Err(AcpStop::TimedOut),
+            Err(Wait::CostLimit) => Err(AcpStop::CostLimitReached),
+            Err(Wait::Failed(failure)) => Err(AcpStop::Failed(failure)),
+        }
+    }
+
+    /// `authenticate {methodId}` (HU-046): pide al agente que inicie sesión con uno de los
+    /// métodos que anunció (p. ej. `chat-gpt` en Codex: abre el navegador él mismo y espera).
+    /// Sin límite propio: espera hasta la respuesta, la cancelación o `deadline`. La respuesta
+    /// no se lee (solo si fue un error); mientras tanto, las peticiones del agente se rechazan
+    /// (`-32601`) y de sus notificaciones solo se anota el nombre. Error JSON-RPC →
+    /// [`AcpFailure::AuthRequired`].
+    pub async fn authenticate(
+        &mut self,
+        method_id: &str,
+        cancel: &mut CancelToken,
+        deadline: Instant,
+    ) -> Result<(), AcpStop> {
+        match self
+            .request(
+                "authenticate",
+                json!({ "methodId": method_id }),
+                None,
+                cancel,
+                deadline,
+            )
+            .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            // El mensaje del agente no se copia: puede llevar datos de la cuenta.
+            Ok(Err(_)) => Err(AcpStop::Failed(AcpFailure::AuthRequired)),
+            Err(Wait::Cancel) => Err(AcpStop::Cancelled),
+            Err(Wait::Deadline) => Err(AcpStop::TimedOut),
+            Err(Wait::CostLimit) => Err(AcpStop::CostLimitReached),
+            Err(Wait::PhaseTimeout) => Err(AcpStop::Failed(AcpFailure::RequestFailed)),
+            Err(Wait::Failed(failure)) => Err(AcpStop::Failed(failure)),
+        }
+    }
+
+    /// Envía una petición y espera su respuesta como mucho `phase` (sin él, hasta `deadline`).
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        phase: Option<Duration>,
+        cancel: &mut CancelToken,
+        deadline: Instant,
+    ) -> Result<Result<Value, RpcError>, Wait> {
+        if cancel.is_cancelled() {
+            return Err(Wait::Cancel);
+        }
+        let id = self.take_id();
+        self.write_cancel = Some(cancel.clone());
+        self.write_deadline = Some(deadline);
+        if let Err(failure) = self.send(&jsonrpc::request(id, method, params)).await {
+            return Err(match interrupted_write(cancel, deadline, failure) {
+                AcpStop::Cancelled => Wait::Cancel,
+                AcpStop::TimedOut => Wait::Deadline,
+                _ => Wait::Failed(failure),
+            });
+        }
+        let phase = phase.map(|limit| Instant::now() + limit);
+        self.await_response(id, phase, deadline, Some(cancel)).await
     }
 
     /// `session/new` (cwd = worktree, sin servidores MCP) y `session/set_mode` al modo del
@@ -1442,6 +1557,27 @@ fn interrupted_write(cancel: &CancelToken, deadline: Instant, failure: AcpFailur
     } else {
         AcpStop::Failed(failure)
     }
+}
+
+/// Identificadores de los métodos de autenticación anunciados: texto ASCII imprimible corto,
+/// sin repetir y como mucho [`MAX_AUTH_METHODS`] (dato no confiable).
+fn declared_auth_method_ids(methods: Option<&Value>) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for method in methods.and_then(Value::as_array).into_iter().flatten() {
+        let Some(id) = method.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let valid = !id.is_empty()
+            && id.len() <= MAX_AUTH_METHOD_ID_BYTES
+            && id.bytes().all(|b| b.is_ascii_graphic());
+        if valid && !ids.iter().any(|known| known == id) {
+            ids.push(id.to_owned());
+        }
+        if ids.len() == MAX_AUTH_METHODS {
+            break;
+        }
+    }
+    ids
 }
 
 /// Capacidades conocidas declaradas como `true` (sin `_meta` ni extensiones).

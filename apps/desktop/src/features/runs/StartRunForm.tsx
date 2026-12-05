@@ -1,4 +1,5 @@
 import { useId, useRef, useState, type Ref } from "react";
+import { ConnectionOffer } from "./ConnectionAssistant";
 import type { AcpAgent } from "../../contracts/generated/AcpAgent";
 import type { ApiKeyStatus } from "../../contracts/generated/ApiKeyStatus";
 import type { CodexHomeStatus } from "../../contracts/generated/CodexHomeStatus";
@@ -234,6 +235,14 @@ export function StartRunForm({
             </button>
           </div>
         )}
+        {/* Asistente de conexión (HU-046): al cerrarlo se vuelve a leer lo que pudo cambiar. */}
+        <ConnectionOffer
+          onClose={() => {
+            settings.run(getRunSettings, { keepData: true });
+            codexHome.run(getCodexHomeStatus, { keepData: true });
+            apiKey.run(getApiKeyStatus, { keepData: true });
+          }}
+        />
         {ACP_OPTIONS.map(({ agent, kind: optionKind, label }) => {
           const reasonId =
             settings.state.status === "error"

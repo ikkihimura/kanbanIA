@@ -12,6 +12,7 @@ mod storage;
 
 use std::path::PathBuf;
 
+pub use commands::agent_connection::SignInSlot;
 pub use exit_guard::{CONFIRM_CLOSE_EVENT, ExitGuard};
 pub use run_supervisor::{
     RUN_ACTIVITY_EVENT, RUN_CHANGE_EVENT, RunSupervisorSlot, TestProcessProgram,
@@ -28,6 +29,7 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
         .manage(ExitGuard::default())
         .manage(ServiceSlot::default())
         .manage(RunSupervisorSlot::default())
+        .manage(SignInSlot::default())
         .invoke_handler(tauri::generate_handler![
             commands::exit::set_unsaved_changes,
             commands::exit::discard_and_close,
@@ -115,6 +117,9 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             commands::runs::check_local_model,
             commands::runs::find_node_candidates,
             commands::runs::get_codex_home_status,
+            commands::agent_connection::check_agent_connection,
+            commands::agent_connection::start_agent_sign_in,
+            commands::agent_connection::cancel_agent_sign_in,
         ])
 }
 
@@ -210,6 +215,10 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
+            // HU-046: un inicio de sesión en curso se cancela y su árbol se mata.
+            if let Some(sign_in) = handle.try_state::<SignInSlot>() {
+                tauri::async_runtime::block_on(sign_in.stop());
+            }
             // Primero los procesos (y marcar `interrupted`), con el almacén aún abierto.
             if let Some(runs) = handle.try_state::<RunSupervisorSlot>() {
                 tauri::async_runtime::block_on(runs.stop());

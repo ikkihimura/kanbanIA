@@ -15,6 +15,8 @@ import type { StoryActivity } from "../../contracts/generated/StoryActivity";
 import type { StoryActivityInput } from "../../contracts/generated/StoryActivityInput";
 import type { AcpAdapterCheck } from "../../contracts/generated/AcpAdapterCheck";
 import type { AcpAgent } from "../../contracts/generated/AcpAgent";
+import type { AgentConnection } from "../../contracts/generated/AgentConnection";
+import type { SignInOutcome } from "../../contracts/generated/SignInOutcome";
 import type { CodexHomeStatus } from "../../contracts/generated/CodexHomeStatus";
 import type { ApiKeyStatus } from "../../contracts/generated/ApiKeyStatus";
 import type { NodeCandidate } from "../../contracts/generated/NodeCandidate";
@@ -565,6 +567,39 @@ export function deleteAnthropicApiKey(): Promise<ApiKeyStatus> {
 /** Solo si hay una clave guardada; nunca la clave ni parte de ella. */
 export function getApiKeyStatus(): Promise<ApiKeyStatus> {
   return call("get_api_key_status");
+}
+
+// --- asistente de conexión de agentes (HU-046) ---
+
+/**
+ * Estado de conexión de una vía de agente, comprobado ahora: pasos `adapter` y `node` (lanza el
+ * adaptador configurado y hace solo `initialize`) y lo propio de la vía: `session` (Claude Code:
+ * lo que informa su adaptador; Codex: si hay credenciales guardadas en su carpeta de la app),
+ * `apiKey` o `localModel`. No abre sesión ni gasta. `ready` = ningún paso `missing` ni `failed`
+ * (`unknown` = no se pudo comprobar; se tolera). Los mensajes son texto fijo del núcleo. Puede
+ * tardar (hasta ~40 s si el adaptador no responde).
+ */
+export function checkAgentConnection(
+  agent: AcpAgent,
+): Promise<AgentConnection> {
+  return call("check_agent_connection", { agent });
+}
+
+/**
+ * Inicia sesión con la suscripción (`claudeCode` o `codex`; otro agente → `validation` en
+ * `agent`): la app lanza el adaptador, que abre el navegador, y la promesa se resuelve cuando
+ * termina (hasta 5 min) con `completed`, `cancelled`, `timedOut` o `failed`. Solo uno a la vez
+ * (otro → `validation` en `agent`); sin adaptador o node válidos → `validation` en
+ * `claudeAcpPath`/`codexAcpPath` o `nodePath`. Tras `completed`, vuelve a llamar a
+ * `checkAgentConnection`. Nunca devuelve lo que escribe el proceso.
+ */
+export function startAgentSignIn(agent: AcpAgent): Promise<SignInOutcome> {
+  return call("start_agent_sign_in", { agent });
+}
+
+/** Cancela el inicio de sesión en curso; `false` si no había ninguno. */
+export function cancelAgentSignIn(): Promise<boolean> {
+  return call("cancel_agent_sign_in");
 }
 
 // --- permisos del agente (HU-020) ---

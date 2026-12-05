@@ -554,7 +554,7 @@ const FOCUSABLE = [
 ].join(", ");
 
 /** Ciclo de tabulación dentro del diálogo, aunque el entorno no respete `inert`. */
-function keepFocusInside(event: KeyboardEvent<HTMLElement>) {
+export function keepFocusInside(event: KeyboardEvent<HTMLElement>) {
   const focusable = Array.from(
     event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE),
   );

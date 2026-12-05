@@ -877,7 +877,7 @@ function LocalModelSection({
   );
 }
 
-function AdapterField({
+export function AdapterField({
   agent,
   executable,
   nodePath,
@@ -989,7 +989,7 @@ interface NodeFieldProps {
  * encontradas en las ubicaciones habituales (no ejecuta ni guarda nada); elegir una solo
  * rellena el campo, que se valida al guardar como cualquier otro.
  */
-function NodeField({ value, error, onChange }: NodeFieldProps) {
+export function NodeField({ value, error, onChange }: NodeFieldProps) {
   const id = useId();
   const search = useMutation(searchNode);
   const [found, setFound] = useState<NodeCandidate[] | null>(null);

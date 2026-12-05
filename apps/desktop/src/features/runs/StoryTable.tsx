@@ -42,6 +42,7 @@ import {
 } from "./runFormat";
 import { useRunActivity } from "./useRunActivity";
 import { useRunChanges } from "./useRunChanges";
+import { ConnectionOffer } from "./ConnectionAssistant";
 import { WalkableRoom } from "./WalkableRoom";
 
 /** Estados en los que el intento tiene (o está a punto de tener) un proceso en marcha. */
@@ -368,6 +369,8 @@ function TableContent({
           Esta historia todavía no tiene intentos: la mesa está vacía. Prepara
           uno en la pestaña «Historia».
         </p>
+        {/* Sin ningún adaptador configurado, ofrece el asistente de conexión (HU-046). */}
+        <ConnectionOffer onlyWhenDisconnected />
         {claim !== null && <OutsideTable claim={claim} agents={agents} />}
       </>
     );

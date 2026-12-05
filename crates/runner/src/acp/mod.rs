@@ -47,11 +47,14 @@ mod participants;
 mod permission;
 mod probe;
 mod profile;
+mod sign_in;
 mod usage;
 
 use std::time::Duration;
 
-pub use client::{AcpClient, AgentDeclaration, OpenedSession, TurnEnd};
+pub use client::{
+    AcpClient, AgentDeclaration, AuthState, MAX_AUTH_METHODS, OpenedSession, TurnEnd,
+};
 pub use confine::{
     CLAUDE_SANDBOX_AVAILABLE, CLAUDE_SANDBOX_NOTE, CLAUDE_UNCONFINED_NOTE, CODEX_CONFINEMENT_NOTE,
     CODEX_PERMISSIONS_PROFILE, DATA_DIR_SANDBOX_PROFILE, DataConfinement, SANDBOX_EXEC,
@@ -63,7 +66,7 @@ pub use permission::{
     MAX_PENDING_PERMISSIONS, MAX_SCOPE_CHARS, PermissionAnswer, PermissionAsk, PermissionBridge,
     PermissionEvent, PermissionPolicy, PermissionReply, permission_bridge,
 };
-pub use probe::{ProbeError, probe_adapter};
+pub use probe::{AdapterProbe, ProbeError, probe_adapter, probe_adapter_session};
 pub use profile::{
     AcpProfile, BLACKHOLE_PROXY, CLAUDE_CODE_PROFILE, CODEX_AUTH_FILE, CODEX_CONFIG,
     CODEX_HOME_DENYLIST, CODEX_HOME_NOTE, CODEX_LOCAL_CONFIG_FILE, CODEX_LOCAL_HOME_NOTE,
@@ -74,6 +77,11 @@ pub use profile::{
     codex_home_config, codex_local_env, codex_local_home_config, codex_local_home_lock,
     ensure_codex_home, has_repository_config, is_subagent_handle, local_model_config,
     write_codex_local_config,
+};
+pub use sign_in::{
+    CLAUDE_LOGIN_ARGS, CODEX_CHATGPT_METHOD, SIGN_IN_GRACE, SIGN_IN_LIMIT, SignInEnd,
+    SignInFailure, SignInGate, SignInPermit, SignInSpec, SignInWorkdir, codex_sign_in_env,
+    sign_in_with_acp, sign_in_with_process,
 };
 pub use usage::ReportedUsage;
 
@@ -124,7 +132,8 @@ pub enum AcpFailure {
     Protocol,
     /// `initialize` respondió con otra versión de protocolo.
     VersionUnsupported,
-    /// El agente exige autenticarse (la app nunca autentica).
+    /// El agente exige autenticarse (en un intento la app nunca autentica), o rechazó el
+    /// inicio de sesión pedido desde el asistente de conexión (HU-046).
     AuthRequired,
     /// No hay el modo que exige el perfil, no se pudo fijar, o el agente lo abandonó.
     ModeUnavailable,

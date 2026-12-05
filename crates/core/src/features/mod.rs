@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod agent_activity;
+pub mod agent_connection;
 pub mod agent_reports;
 pub mod agent_work;
 pub mod api_keys;
