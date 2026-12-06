@@ -2065,3 +2065,142 @@ fn instructions_through_ipc() {
     );
     tauri::async_runtime::block_on(app.state::<StorageSlot>().close());
 }
+
+/// HU-049 por IPC: crear e iniciar en un paso con la indicación de la persona, con el supervisor
+/// real del host y el proceso de prueba. Sin supervisor no se crea nada; una indicación vacía
+/// llega con su campo; el reintento devuelve el mismo intento; avisa con `run-change`.
+#[test]
+fn start_new_run_through_ipc() {
+    use std::sync::{Arc, Mutex};
+    use tauri::Listener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("datos");
+    std::fs::create_dir(&data).unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "original\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "inicial"]);
+
+    let app = build_app(&data);
+    app.manage(kanbania_desktop_lib::TestProcessProgram(Some(
+        env!("CARGO_BIN_EXE_kanbania-desktop").into(),
+    )));
+    let events: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sink = events.clone();
+    app.listen_any(kanbania_desktop_lib::RUN_CHANGE_EVENT, move |event| {
+        sink.lock()
+            .unwrap()
+            .push(serde_json::from_str(event.payload()).unwrap());
+    });
+
+    let pid = invoke(
+        &app,
+        "create_project",
+        json!({ "input": { "requestId": "p", "name": "P" } }),
+    )
+    .unwrap()["id"]
+        .clone();
+    invoke(
+        &app,
+        "link_repository",
+        json!({ "input": { "requestId": "l", "projectId": pid, "path": repo.to_str().unwrap() } }),
+    )
+    .unwrap();
+    let agent = invoke(
+        &app,
+        "create_agent",
+        json!({ "input": {
+            "requestId": "a", "name": "Bot", "role": "", "provider": "", "model": "m1",
+            "capabilities": [],
+            "avatar": { "head": 0, "skin": 0, "eyes": 0, "mouth": 0, "hair": 0,
+                        "hairColor": 0, "accessory": 0, "background": 0 },
+        } }),
+    )
+    .unwrap();
+    let story = invoke(
+        &app,
+        "create_story",
+        json!({ "input": { "requestId": "s", "projectId": pid, "title": "H" } }),
+    )
+    .unwrap();
+    invoke(
+        &app,
+        "set_story_agent",
+        json!({ "input": { "projectId": pid, "storyId": story["id"], "agentId": agent["id"] } }),
+    )
+    .unwrap();
+    let input = |request: &str, instruction: &str| {
+        json!({ "input": {
+            "requestId": request, "projectId": pid, "storyId": story["id"],
+            "instruction": instruction,
+            "executor": { "kind": "testProcess", "scenario": "success" },
+        } })
+    };
+    let story_runs = || {
+        invoke(
+            &app,
+            "list_story_runs",
+            json!({ "projectId": pid, "storyId": story["id"] }),
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
+    };
+
+    // Sin supervisor no se crea nada.
+    let unavailable = invoke(&app, "start_new_run", input("n0", "Empieza")).unwrap_err();
+    assert_eq!(unavailable["code"], "validation");
+    assert_eq!(unavailable["field"], "executor");
+    assert_eq!(unavailable["requestId"], "n0");
+    assert_eq!(story_runs(), 0);
+
+    tauri::async_runtime::block_on(kanbania_desktop_lib::start_run_supervisor(app.handle()));
+
+    // Indicación vacía → `validation` en `instruction`, sin intento.
+    let empty = invoke(&app, "start_new_run", input("n1", "  \n ")).unwrap_err();
+    assert_eq!(empty["code"], "validation");
+    assert_eq!(empty["field"], "instruction");
+    assert_eq!(story_runs(), 0);
+
+    let started = invoke(
+        &app,
+        "start_new_run",
+        input("n2", "Empieza por las pruebas."),
+    )
+    .unwrap();
+    assert!(started["startRequestedAt"].is_string());
+    let again = invoke(
+        &app,
+        "start_new_run",
+        input("n2", "Empieza por las pruebas."),
+    )
+    .unwrap();
+    assert_eq!(again["id"], started["id"]);
+    assert_eq!(story_runs(), 1);
+
+    let finished = wait_finished(&app, &pid, &started["id"]);
+    assert_eq!(
+        finished["run"]["state"], "completed",
+        "{}",
+        finished["run"]["endReason"]
+    );
+    assert_eq!(finished["snapshot"]["note"], "Empieza por las pruebas.");
+    assert!(
+        finished["snapshot"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Empieza por las pruebas.")
+    );
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["runIds"].as_array().unwrap().contains(&started["id"])),
+        "aviso run-change"
+    );
+}

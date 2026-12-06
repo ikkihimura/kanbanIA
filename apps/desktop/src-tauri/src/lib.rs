@@ -102,6 +102,7 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             commands::runs::list_story_runs,
             commands::runs::get_run,
             commands::runs::start_run,
+            commands::runs::start_new_run,
             commands::runs::get_run_output,
             commands::runs::get_run_participants,
             commands::runs::get_run_conversation,

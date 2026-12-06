@@ -8,7 +8,7 @@ import {
 } from "../../shared/ui/useUnsavedChangesGuard";
 import { BuildingView, type BuildingMode } from "../building/BuildingView";
 import { ProjectList } from "./ProjectList";
-import { StoryView } from "../stories/StoryView";
+import { StoryView, type OpenStoryOptions } from "../stories/StoryView";
 import { TeamView } from "../team/TeamView";
 import { ProjectView, type ProjectTab, type SettingsTab } from "./ProjectView";
 
@@ -16,7 +16,7 @@ type View =
   | { kind: "building" }
   | { kind: "list"; notice?: string }
   | { kind: "project"; project: Project; notice?: string }
-  | { kind: "story"; project: Project; storyId: string }
+  | { kind: "story"; project: Project; storyId: string; start?: boolean }
   | { kind: "team"; from: View };
 
 /**
@@ -222,9 +222,18 @@ export function Workspace() {
                   guardLeave(backToList);
                 }}
                 onChanged={replaceProject}
-                onOpenStory={(storyId) => {
+                onOpenStory={(storyId, options?: OpenStoryOptions) => {
                   guardLeave(() => {
-                    setView({ kind: "story", project: view.project, storyId });
+                    setView(
+                      options?.start === true
+                        ? {
+                            kind: "story",
+                            project: view.project,
+                            storyId,
+                            start: true,
+                          }
+                        : { kind: "story", project: view.project, storyId },
+                    );
                   });
                 }}
               />
@@ -237,6 +246,7 @@ export function Workspace() {
             key={view.storyId}
             projectId={view.project.id}
             storyId={view.storyId}
+            startRequested={view.start === true}
             onBack={(notice) => {
               setView({ kind: "project", project: view.project, notice });
             }}

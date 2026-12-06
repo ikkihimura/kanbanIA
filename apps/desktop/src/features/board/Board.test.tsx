@@ -39,6 +39,9 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   onRunChange: vi.fn(),
   onRunActivity: vi.fn(),
   getBuilding: vi.fn(),
+  startNewRun: vi.fn(),
+  createRun: vi.fn(),
+  startRun: vi.fn(),
 }));
 
 const mocked = vi.mocked(commands);
@@ -1197,6 +1200,73 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
         "Hay más intentos en marcha de los que se indican en las tarjetas.",
       ),
     ).toBeInTheDocument();
+  });
+  it("«Iniciar #N» (HU-049) solo en tarjetas sin intento en marcha y sin aceptar", async () => {
+    mocked.getBuilding.mockResolvedValue(building(floorRun("s2")));
+    renderBoard();
+    expect(
+      await screen.findByRole("button", { name: "Iniciar #1" }),
+    ).toBeVisible();
+    // #2 tiene un intento en marcha; #4 está aceptada.
+    expect(screen.queryByRole("button", { name: "Iniciar #2" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Iniciar #3" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Iniciar #4" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Iniciar #1" }),
+    ).toHaveAccessibleDescription(/No inicia nada por sí solo\./);
+  });
+
+  it("mientras no se sabe qué intentos hay en marcha, no se ofrece «Iniciar»", async () => {
+    mocked.getBuilding.mockReturnValue(new Promise(() => undefined));
+    renderBoard();
+    await screen.findByRole("button", { name: /^#1 Login/ });
+    expect(screen.queryByRole("button", { name: /^Iniciar #/ })).toBeNull();
+  });
+
+  it("«Iniciar» con clic o teclado abre la historia con la intención de empezar y no ejecuta nada", async () => {
+    const user = userEvent.setup();
+    const { onOpenStory } = renderBoard();
+    const start = await screen.findByRole("button", { name: "Iniciar #1" });
+    await user.click(start);
+    expect(onOpenStory).toHaveBeenCalledTimes(1);
+    expect(onOpenStory).toHaveBeenLastCalledWith("s1", { start: true });
+
+    start.focus();
+    await user.keyboard("{Enter}");
+    await user.keyboard(" ");
+    expect(onOpenStory).toHaveBeenCalledTimes(3);
+    expect(onOpenStory).toHaveBeenNthCalledWith(2, "s1", { start: true });
+    expect(onOpenStory).toHaveBeenNthCalledWith(3, "s1", { start: true });
+    // Abrir la tarjeta sigue siendo la apertura normal, sin intención.
+    await user.click(screen.getByRole("button", { name: /^#1 Login/ }));
+    expect(onOpenStory).toHaveBeenLastCalledWith("s1");
+    // El tablero no ejecuta nada: no llama a ningún comando de intentos ni mueve tarjetas.
+    expect(mocked.moveStory).not.toHaveBeenCalled();
+    expect(mocked.startNewRun).not.toHaveBeenCalled();
+    expect(mocked.createRun).not.toHaveBeenCalled();
+    expect(mocked.startRun).not.toHaveBeenCalled();
+  });
+
+  it("el botón «Iniciar» no impide arrastrar la tarjeta", async () => {
+    mocked.moveStory.mockImplementation((input) => {
+      server = applyMove(server, input.id, input.toColumnId, input.toIndex);
+      return Promise.resolve(onServer(input.id));
+    });
+    renderBoard();
+    const start = await screen.findByRole("button", { name: "Iniciar #2" });
+    const api = start.closest("li");
+    const pantalla = (
+      await screen.findByRole("button", { name: /^#3 Pantalla/ })
+    ).closest("li");
+    if (!api || !pantalla) throw new Error("sin tarjetas");
+    expect(api).toHaveAttribute("draggable", "true");
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(api, { dataTransfer });
+    fireEvent.dragOver(pantalla, { dataTransfer });
+    fireEvent.drop(pantalla, { dataTransfer });
+    expect(mocked.moveStory).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "s2", toColumnId: "doing", toIndex: 0 }),
+    );
   });
 });
 

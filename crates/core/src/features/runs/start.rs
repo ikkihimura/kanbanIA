@@ -308,72 +308,93 @@ pub async fn start_run(
                         ),
                     });
                 }
-                if let Some(agent) = input.executor.acp_agent() {
-                    let settings = load_settings(conn).await?;
-                    if settings.adapter_path(agent).is_none() {
-                        return Err(CoreError::Validation {
-                            field: "executor",
-                            reason: format!(
-                                "Configura la ruta del adaptador de {} en Sistema → Ejecuciones.",
-                                if agent.is_codex() {
-                                    "Codex"
-                                } else if agent.is_claude() {
-                                    "Claude Code"
-                                } else {
-                                    agent.label()
-                                }
-                            ),
-                        });
-                    }
-                    // HU-039: con clave de API el tope de gasto es obligatorio (se fija al crear
-                    // el intento y no se puede cambiar).
-                    if agent == AcpAgent::ClaudeCodeApiKey && run.cost_limit_usd_micros.is_none() {
-                        return Err(CoreError::Validation {
-                            field: "executor",
-                            reason: "Claude Code con clave de API necesita un tope de gasto: \
-                                     prepara un intento nuevo con tope (la clave paga cada \
-                                     llamada)."
-                                .into(),
-                        });
-                    }
-                    if agent == AcpAgent::CodexLocal && settings.local_model().is_none() {
-                        return Err(CoreError::Validation {
-                            field: "executor",
-                            reason: "Configura la URL del servicio y el nombre del modelo local \
-                                     en Sistema → Ejecuciones."
-                                .into(),
-                        });
-                    }
-                }
-                let snapshot = load_snapshot(conn, &run.id).await?;
-                let repository = choose_repository(&snapshot, input.repository_id.as_deref())?;
-                if !is_repository_linked(conn, &run.project_id, repository).await? {
-                    return Err(CoreError::Validation {
-                        field: "repositoryId",
-                        reason: "Ese repositorio ya no está vinculado al proyecto (o se reubicó): \
-                                 prepara un intento nuevo con los repositorios vinculados ahora."
-                            .into(),
-                    });
-                }
-                let story = load_story(conn, &run.project_id, &run.story_id)
-                    .await?
-                    .ok_or(CoreError::NotFound { entity: "Historia" })?;
-                ensure_runnable(conn, &story, &run.agent_id, now).await?;
-                sqlx::query(
-                    "INSERT INTO run_start_requests (run_id, repository_id, executor, scenario, \
-                     requested_at_ms) VALUES (?, ?, ?, ?, ?)",
+                insert_start_request(
+                    conn,
+                    &run,
+                    input.repository_id.as_deref(),
+                    input.executor,
+                    now,
                 )
-                .bind(&run.id)
-                .bind(&repository.id)
-                .bind(input.executor.column())
-                .bind(input.executor.scenario().map(TestScenario::as_str))
-                .bind(now)
-                .execute(&mut *conn)
                 .await?;
                 require_run(conn, &input.project_id, &input.run_id).await
             })
         })
         .await
+}
+
+/// Registra la petición de inicio de un intento en cola, dentro de la transacción del llamante:
+/// adaptador configurado (y tope obligatorio con clave de API, modelo local configurado), el
+/// repositorio de la instantánea elegido y vinculado, y `ensure_runnable`. No comprueba el
+/// estado ni una petición previa: eso es del llamante.
+pub(super) async fn insert_start_request(
+    conn: &mut SqliteConnection,
+    run: &RunSummary,
+    repository_id: Option<&str>,
+    executor: RunExecutor,
+    now: i64,
+) -> Result<(), CoreError> {
+    if let Some(agent) = executor.acp_agent() {
+        let settings = load_settings(conn).await?;
+        if settings.adapter_path(agent).is_none() {
+            return Err(CoreError::Validation {
+                field: "executor",
+                reason: format!(
+                    "Configura la ruta del adaptador de {} en Sistema → Ejecuciones.",
+                    if agent.is_codex() {
+                        "Codex"
+                    } else if agent.is_claude() {
+                        "Claude Code"
+                    } else {
+                        agent.label()
+                    }
+                ),
+            });
+        }
+        // HU-039: con clave de API el tope de gasto es obligatorio (se fija al crear el intento
+        // y no se puede cambiar).
+        if agent == AcpAgent::ClaudeCodeApiKey && run.cost_limit_usd_micros.is_none() {
+            return Err(CoreError::Validation {
+                field: "executor",
+                reason: "Claude Code con clave de API necesita un tope de gasto: prepara un \
+                         intento nuevo con tope (la clave paga cada llamada)."
+                    .into(),
+            });
+        }
+        if agent == AcpAgent::CodexLocal && settings.local_model().is_none() {
+            return Err(CoreError::Validation {
+                field: "executor",
+                reason: "Configura la URL del servicio y el nombre del modelo local en Sistema \
+                         → Ejecuciones."
+                    .into(),
+            });
+        }
+    }
+    let snapshot = load_snapshot(conn, &run.id).await?;
+    let repository = choose_repository(&snapshot, repository_id)?;
+    if !is_repository_linked(conn, &run.project_id, repository).await? {
+        return Err(CoreError::Validation {
+            field: "repositoryId",
+            reason: "Ese repositorio ya no está vinculado al proyecto (o se reubicó): prepara \
+                     un intento nuevo con los repositorios vinculados ahora."
+                .into(),
+        });
+    }
+    let story = load_story(conn, &run.project_id, &run.story_id)
+        .await?
+        .ok_or(CoreError::NotFound { entity: "Historia" })?;
+    ensure_runnable(conn, &story, &run.agent_id, now).await?;
+    sqlx::query(
+        "INSERT INTO run_start_requests (run_id, repository_id, executor, scenario, \
+         requested_at_ms) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&run.id)
+    .bind(&repository.id)
+    .bind(executor.column())
+    .bind(executor.scenario().map(TestScenario::as_str))
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn load_snapshot(

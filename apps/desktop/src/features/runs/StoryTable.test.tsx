@@ -10,12 +10,20 @@ import type { RunDetail } from "../../contracts/generated/RunDetail";
 import type { ErrorPayload } from "../../contracts/generated/ErrorPayload";
 import type { RunExecutor } from "../../contracts/generated/RunExecutor";
 import type { RunInstruction } from "../../contracts/generated/RunInstruction";
+import type { RepositoryLink } from "../../contracts/generated/RepositoryLink";
 import type { RunParticipant } from "../../contracts/generated/RunParticipant";
 import type { RunSettings } from "../../contracts/generated/RunSettings";
 import type { RunSummary } from "../../contracts/generated/RunSummary";
 import type { StoryClaim } from "../../contracts/generated/StoryClaim";
+import type { StoryRelations } from "../../contracts/generated/StoryRelations";
 import * as commands from "../../shared/ipc/commands";
+import type { RunState } from "../../contracts/generated/RunState";
 import { OUTPUT_POLL_MS } from "./RunOutputPanel";
+import {
+  CLAUDE_ACP_LABEL,
+  CLAUDE_API_KEY_LABEL,
+  TEST_PROCESS_LABEL,
+} from "./runFormat";
 import { StoryTable, pickTableRun } from "./StoryTable";
 import { RUN_ACTIVITY_BATCH_MS } from "./useRunActivity";
 import { RUN_CHANGE_BATCH_MS } from "./useRunChanges";
@@ -34,6 +42,11 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   endRunSession: vi.fn(),
   getRunSettings: vi.fn(),
   setUnsavedChanges: vi.fn(),
+  startNewRun: vi.fn(),
+  getStoryRelations: vi.fn(),
+  listRepositories: vi.fn(),
+  getCodexHomeStatus: vi.fn(),
+  getApiKeyStatus: vi.fn(),
 }));
 
 const mocked = vi.mocked(commands);
@@ -1424,5 +1437,404 @@ describe("Mesa: indicaciones al coordinador (HU-048)", () => {
     const waiting = waitingRun({ id: "r1", number: 1 });
     const done = summary({ id: "r2", number: 2, state: "failed" });
     expect(pickTableRun([done, waiting])?.id).toBe("r1");
+  });
+});
+
+describe("Mesa: empezar a trabajar con tu indicación (HU-049)", () => {
+  const ended = (overrides: Partial<RunSummary> = {}) =>
+    summary({
+      state: "completed",
+      endedAt: "2026-12-05T10:00:00Z",
+      ...overrides,
+    });
+  const repo = (id: string, fields: Partial<RepositoryLink> = {}) =>
+    ({
+      id,
+      projectId: "p1",
+      path: `/repos/${id}`,
+      name: `Repo ${id}`,
+      revision: 1,
+      createdAt: "2026-12-01T10:00:00Z",
+      updatedAt: "2026-12-01T10:00:00Z",
+      status: "available",
+      ...fields,
+    }) satisfies RepositoryLink;
+  const settings = (fields: Partial<RunSettings> = {}) =>
+    ({
+      idleMinutes: 10,
+      claudeAcpPath: "/opt/claude-agent-acp",
+      codexAcpPath: null,
+      localModelBaseUrl: null,
+      localModelName: null,
+      defaultCostLimitUsdMicros: 2_500_000,
+      ...fields,
+    }) as RunSettings;
+  const started = summary({
+    id: "r9",
+    number: 9,
+    state: "queued",
+    startRequestedAt: "2026-12-05T10:00:00Z",
+  });
+  const toggle = () =>
+    screen.findByRole("button", { name: "Empezar a trabajar…" });
+  const instructionBox = () =>
+    screen.findByLabelText("Tu indicación para el coordinador");
+  const submit = () => screen.getByRole("button", { name: "Empezar" });
+
+  beforeEach(() => {
+    mocked.getRunSettings.mockResolvedValue(settings());
+    mocked.getStoryRelations.mockResolvedValue({
+      agent: { id: "a1", number: 1, name: "Ada" },
+    } as unknown as StoryRelations);
+    mocked.listRepositories.mockResolvedValue([repo("g1")]);
+    mocked.getCodexHomeStatus.mockResolvedValue({
+      signedIn: false,
+    } as never);
+    mocked.getApiKeyStatus.mockResolvedValue({ configured: false });
+  });
+
+  it("sin intentos: plegado; al desplegarlo, el foco va a la indicación", async () => {
+    const user = userEvent.setup();
+    setup({ runs: [] });
+    const button = await toggle();
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByLabelText("Tu indicación para el coordinador"),
+    ).toBeNull();
+    // Plegado no lee nada del formulario.
+    expect(mocked.listRepositories).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(/arranca con tu indicación junto a la historia/),
+    ).toBeVisible();
+
+    await user.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    const text = await instructionBox();
+    expect(text).toHaveFocus();
+    expect(mocked.startNewRun).not.toHaveBeenCalled();
+    // Por defecto, el proceso de prueba (sin IA) y el tope de la configuración.
+    expect(
+      screen.getByRole("radio", { name: TEST_PROCESS_LABEL }),
+    ).toBeChecked();
+    await waitFor(() => {
+      expect(screen.getByLabelText("Tope de gasto (USD)")).toHaveValue("2,50");
+    });
+  });
+
+  it.each<RunState>([
+    "queued",
+    "preparing",
+    "running",
+    "waiting_approval",
+    "waiting_instruction",
+  ])("con un intento activo (%s) no se ofrece empezar", async (state) => {
+    setup({
+      runs: [
+        ended({ id: "r0", number: 1 }),
+        summary({ id: "r1", number: 2, state }),
+      ],
+    });
+    expect(
+      await screen.findByRole("heading", { name: /^Intento #2/ }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Empezar a trabajar…" }),
+    ).toBeNull();
+  });
+
+  it("con el último intento terminado sí se ofrece", async () => {
+    setup({
+      runs: [ended()],
+      participants: [participant(0, { state: "finished" })],
+    });
+    expect(await toggle()).toBeVisible();
+  });
+
+  it("con la historia aceptada no se ofrece y lo dice", async () => {
+    mocked.listStoryRuns.mockResolvedValue([]);
+    mocked.listActiveClaims.mockResolvedValue([]);
+    render(
+      <StoryTable projectId="p1" storyId="s1" visible closed="accepted" />,
+    );
+    expect(
+      await screen.findByText(
+        /La historia está aceptada: no se pueden empezar/,
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Empezar a trabajar…" }),
+    ).toBeNull();
+  });
+
+  it("llegar con la intención de empezar lo despliega con el foco en la indicación", async () => {
+    mocked.listStoryRuns.mockResolvedValue([]);
+    mocked.listActiveClaims.mockResolvedValue([]);
+    render(<StoryTable projectId="p1" storyId="s1" visible startRequested />);
+    const text = await instructionBox();
+    await waitFor(() => {
+      expect(text).toHaveFocus();
+    });
+    expect(
+      screen.getByRole("button", { name: "Empezar a trabajar…" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(mocked.startNewRun).not.toHaveBeenCalled();
+  });
+
+  it("enviar crea e inicia con todo lo elegido; anuncia, relee y el formulario desaparece", async () => {
+    const user = userEvent.setup();
+    mocked.startNewRun.mockResolvedValue(started);
+    setup({ runs: [] });
+    await user.click(await toggle());
+    const text = await instructionBox();
+    await user.type(text, "  Empieza por el **login**  ");
+    expect(mocked.setUnsavedChanges).toHaveBeenLastCalledWith(true);
+    await user.selectOptions(screen.getByLabelText("Agente del intento"), "a2");
+    await user.click(screen.getByRole("checkbox", { name: "A-4 Dora" }));
+    const limit = screen.getByLabelText("Tope de gasto (USD)");
+    await waitFor(() => {
+      expect(limit).toHaveValue("2,50");
+    });
+    await user.clear(limit);
+    await user.type(limit, "3");
+    await user.click(
+      await screen.findByRole("radio", { name: CLAUDE_ACP_LABEL }),
+    );
+    // Un solo repositorio: se muestra, sin selector.
+    expect(await screen.findByText("Repo g1 (/repos/g1)")).toBeVisible();
+    expect(screen.queryByLabelText("Repositorio del worktree")).toBeNull();
+
+    // Tras empezar, la lista trae el intento activo.
+    mocked.listStoryRuns.mockResolvedValue([started]);
+    const reads = mocked.listStoryRuns.mock.calls.length;
+    await user.click(submit());
+
+    expect(mocked.startNewRun).toHaveBeenCalledTimes(1);
+    expect(mocked.startNewRun).toHaveBeenCalledWith({
+      requestId: expect.stringMatching(/\S/) as string,
+      projectId: "p1",
+      storyId: "s1",
+      instruction: "  Empieza por el **login**  ",
+      agentId: "a2",
+      subagentIds: ["a4"],
+      costLimitUsdMicros: 3_000_000,
+      executor: { kind: "claudeAcp" },
+    });
+    expect(
+      await screen.findByText(/Intento #9 creado con tu indicación/),
+    ).toBeVisible();
+    await waitFor(() => {
+      expect(mocked.listStoryRuns.mock.calls.length).toBeGreaterThan(reads);
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Empezar a trabajar…" }),
+      ).toBeNull();
+    });
+    expect(
+      await screen.findByRole("heading", { name: /^Intento #9/ }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "Mesa", level: 2 }),
+    ).toHaveFocus();
+    await waitFor(() => {
+      expect(mocked.setUnsavedChanges).toHaveBeenLastCalledWith(false);
+    });
+  });
+
+  it("indicación vacía: error local sin llamar al núcleo", async () => {
+    const user = userEvent.setup();
+    setup({ runs: [] });
+    await user.click(await toggle());
+    const text = await instructionBox();
+    await screen.findByText("Repo g1 (/repos/g1)");
+    await user.type(text, "   ");
+    await user.click(submit());
+    expect(mocked.startNewRun).not.toHaveBeenCalled();
+    expect(text).toHaveAttribute("aria-invalid", "true");
+    expect(text).toHaveAccessibleDescription(
+      /Escribe tu indicación para el coordinador\./,
+    );
+    expect(text).toHaveFocus();
+  });
+
+  it("con varios repositorios hay que elegir uno y se envía", async () => {
+    const user = userEvent.setup();
+    mocked.listRepositories.mockResolvedValue([
+      repo("g1"),
+      repo("g2"),
+      repo("g3", { status: "missing" }),
+    ]);
+    mocked.startNewRun.mockResolvedValue(started);
+    setup({ runs: [] });
+    await user.click(await toggle());
+    await user.type(await instructionBox(), "Hazlo");
+    const select = await screen.findByLabelText("Repositorio del worktree");
+    // Solo los disponibles.
+    expect(within(select).getAllByRole("option")).toHaveLength(3);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Tope de gasto (USD)")).toBeEnabled();
+    });
+    await user.click(submit());
+    expect(mocked.startNewRun).not.toHaveBeenCalled();
+    expect(select).toHaveAccessibleDescription(
+      "Elige el repositorio donde crear el worktree.",
+    );
+
+    await user.selectOptions(select, "g2");
+    await user.click(submit());
+    expect(mocked.startNewRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repositoryId: "g2",
+        executor: { kind: "testProcess", scenario: "success" },
+        costLimitUsdMicros: 2_500_000,
+        instruction: "Hazlo",
+      }),
+    );
+    const input = mocked.startNewRun.mock.calls[0]?.[0];
+    expect(input).not.toHaveProperty("agentId");
+    expect(input).not.toHaveProperty("subagentIds");
+  });
+
+  it("sin repositorios disponibles lo explica y no deja empezar", async () => {
+    const user = userEvent.setup();
+    mocked.listRepositories.mockResolvedValue([
+      repo("g1", { status: "missing" }),
+    ]);
+    setup({ runs: [] });
+    await user.click(await toggle());
+    await user.type(await instructionBox(), "Hazlo");
+    expect(
+      await screen.findByText(/no tiene ningún repositorio vinculado/),
+    ).toBeVisible();
+    expect(submit()).toBeDisabled();
+    expect(submit()).toHaveAccessibleDescription(
+      /no tiene ningún repositorio vinculado/,
+    );
+  });
+
+  it.each([
+    ["instruction", "Tu indicación para el coordinador", "Parece un secreto."],
+    ["executor", null, "La ejecución no está disponible ahora."],
+    ["repositoryId", null, "El repositorio ya no está vinculado."],
+  ] as const)(
+    "un error de campo %s se muestra en su campo y se reintenta con el mismo requestId",
+    async (field, label, message) => {
+      const user = userEvent.setup();
+      mocked.startNewRun.mockRejectedValue({
+        code: "validation",
+        field,
+        message,
+        recoverable: true,
+      } satisfies ErrorPayload);
+      setup({ runs: [] });
+      await user.click(await toggle());
+      const text = await instructionBox();
+      await user.type(text, "Hazlo");
+      await screen.findByText("Repo g1 (/repos/g1)");
+      await waitFor(() => {
+        expect(screen.getByLabelText("Tope de gasto (USD)")).toBeEnabled();
+      });
+      await user.click(submit());
+      const shown = await screen.findByText(message);
+      expect(shown).toHaveAttribute("role", "alert");
+      if (label !== null)
+        expect(screen.getByLabelText(label)).toHaveAccessibleDescription(
+          new RegExp(message.replace(".", "\\.")),
+        );
+      if (field === "executor")
+        expect(
+          screen.getByRole("group", { name: "Ejecutor" }),
+        ).toHaveAccessibleDescription(message);
+      if (field === "repositoryId")
+        expect(submit()).toHaveAccessibleDescription(
+          new RegExp(message.replace(".", "\\.")),
+        );
+      // Nada se pierde y nada se anuncia como hecho.
+      expect(text).toHaveValue("Hazlo");
+      expect(screen.queryByText(/creado con tu indicación/)).toBeNull();
+
+      await user.click(submit());
+      await waitFor(() => {
+        expect(mocked.startNewRun).toHaveBeenCalledTimes(2);
+      });
+      const [first, second] = mocked.startNewRun.mock.calls;
+      expect(second?.[0].requestId).toBe(first?.[0].requestId);
+
+      // Editar estrena requestId.
+      await user.type(text, "!");
+      await user.click(submit());
+      await waitFor(() => {
+        expect(mocked.startNewRun).toHaveBeenCalledTimes(3);
+      });
+      expect(mocked.startNewRun.mock.calls[2]?.[0].requestId).not.toBe(
+        first?.[0].requestId,
+      );
+    },
+  );
+
+  it("run_active relee la mesa", async () => {
+    const user = userEvent.setup();
+    mocked.startNewRun.mockRejectedValue({
+      code: "run_active",
+      message: "La historia ya tiene un intento activo.",
+      recoverable: true,
+    } satisfies ErrorPayload);
+    setup({ runs: [] });
+    await user.click(await toggle());
+    await user.type(await instructionBox(), "Hazlo");
+    await screen.findByText("Repo g1 (/repos/g1)");
+    await waitFor(() => {
+      expect(screen.getByLabelText("Tope de gasto (USD)")).toBeEnabled();
+    });
+    const reads = mocked.listStoryRuns.mock.calls.length;
+    await user.click(submit());
+    expect(
+      await screen.findByText(/No se pudo empezar: La historia ya tiene/),
+    ).toBeVisible();
+    await waitFor(() => {
+      expect(mocked.listStoryRuns.mock.calls.length).toBeGreaterThan(reads);
+    });
+  });
+
+  it("sin ningún adaptador configurado ofrece el asistente de conexión", async () => {
+    const user = userEvent.setup();
+    mocked.getRunSettings.mockResolvedValue(
+      settings({ claudeAcpPath: null, codexAcpPath: null }),
+    );
+    setup({ runs: [] });
+    // Plegado: la oferta aparece junto al botón.
+    expect(
+      await screen.findByText(/No hay ningún agente conectado/),
+    ).toBeVisible();
+    await user.click(await toggle());
+    // Desplegado: dentro del formulario, en «Ejecutor».
+    const group = await screen.findByRole("group", { name: "Ejecutor" });
+    expect(
+      await within(group).findByText(/No hay ningún agente conectado/),
+    ).toBeVisible();
+    expect(
+      within(group).getByRole("button", { name: "Conectar un agente…" }),
+    ).toBeVisible();
+    expect(
+      within(group).getByRole("radio", { name: CLAUDE_ACP_LABEL }),
+    ).toBeDisabled();
+  });
+
+  it("la clave de API exige un tope en el campo", async () => {
+    const user = userEvent.setup();
+    mocked.getApiKeyStatus.mockResolvedValue({ configured: true });
+    setup({ runs: [] });
+    await user.click(await toggle());
+    const option = await screen.findByRole("radio", {
+      name: CLAUDE_API_KEY_LABEL,
+    });
+    await waitFor(() => {
+      expect(option).toBeEnabled();
+    });
+    await user.clear(screen.getByLabelText("Tope de gasto (USD)"));
+    expect(option).toBeDisabled();
+    expect(option).toHaveAccessibleDescription(
+      /exige un tope de gasto\. Escríbelo en «Tope de gasto \(USD\)»/,
+    );
   });
 });

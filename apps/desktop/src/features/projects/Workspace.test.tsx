@@ -49,7 +49,28 @@ function section(name: string) {
   };
 }
 
-vi.mock("../board/Board", () => ({ Board: section("tablero") }));
+vi.mock("../board/Board", () => ({
+  Board: ({
+    onOpenStory,
+  }: {
+    onOpenStory: (id: string, options?: { start?: boolean }) => void;
+  }) => {
+    const Section = section("tablero");
+    return (
+      <>
+        <Section onOpenStory={onOpenStory} />
+        <button
+          type="button"
+          onClick={() => {
+            onOpenStory("s1", { start: true });
+          }}
+        >
+          Iniciar desde el tablero
+        </button>
+      </>
+    );
+  },
+}));
 vi.mock("../review/AttentionSection", () => ({
   AttentionSection: () => null,
 }));
@@ -75,7 +96,18 @@ vi.mock("./ProjectList", () => ({
 vi.mock("../team/TeamView", () => ({ TeamView: () => <p>Vista de equipo</p> }));
 // La historia se abre en la pestaña «Mesa» (HU-032); el editor está en la pestaña «Historia».
 vi.mock("../runs/StoryTable", () => ({
-  StoryTable: ({ storyId }: { storyId: string }) => <p>Mesa de {storyId}</p>,
+  StoryTable: ({
+    storyId,
+    startRequested,
+  }: {
+    storyId: string;
+    startRequested?: boolean;
+  }) => (
+    <>
+      <p>Mesa de {storyId}</p>
+      {startRequested === true && <p>Formulario para empezar desplegado</p>}
+    </>
+  ),
 }));
 // La app arranca en el edificio (HU-034): desde ahí se entra al proyecto o a una historia.
 vi.mock("../building/BuildingView", () => ({
@@ -354,6 +386,34 @@ describe("Workspace: edificio (HU-034)", () => {
 
     await user.click(screen.getByRole("button", { name: "← Proyecto" }));
     expect(await screen.findByRole("tab", { name: "Tablero" })).toBeVisible();
+  });
+
+  it("«Iniciar» del tablero (HU-049) abre la historia en «Mesa» con la intención de empezar; abrirla sin más, no", async () => {
+    const user = userEvent.setup();
+    render(<Workspace />);
+    await user.click(
+      screen.getByRole("button", { name: "Entrar en la planta" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Iniciar desde el tablero" }),
+    );
+    expect(await screen.findByText("Mesa de s1")).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Mesa" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      screen.getByText("Formulario para empezar desplegado"),
+    ).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "← Proyecto" }));
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Abrir historia desde tablero",
+      }),
+    );
+    expect(await screen.findByText("Mesa de s1")).toBeVisible();
+    expect(screen.queryByText("Formulario para empezar desplegado")).toBeNull();
   });
 
   it("si el proyecto no se puede abrir, lo dice en la lista de proyectos", async () => {

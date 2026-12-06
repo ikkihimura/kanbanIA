@@ -16,13 +16,17 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
 }));
 
 const tableProps = vi.fn();
+const startProps = vi.fn();
 vi.mock("../runs/StoryTable", () => ({
   StoryTable: (props: {
     visible: boolean;
     refreshSignal: number;
     onConversationOpenChange?: (open: boolean) => void;
+    startRequested?: boolean;
+    closed?: string | null;
   }) => {
     tableProps(props.visible, props.refreshSignal);
+    startProps(props.startRequested, props.closed);
     return (
       <div>
         <p>Escena de la mesa</p>
@@ -200,5 +204,36 @@ describe("Pantalla de la historia", () => {
     await user.click(screen.getByRole("tab", { name: "Historia" }));
     await user.click(screen.getByRole("button", { name: "Guardar y volver" }));
     expect(onBack).toHaveBeenCalledWith("Historia #7 guardada.");
+  });
+
+  it("abierta con la intención de empezar (HU-049): «Mesa» con el formulario pedido", () => {
+    render(
+      <StoryView
+        projectId="p1"
+        storyId="s1"
+        onBack={onBack}
+        onOpenStory={vi.fn()}
+        startRequested
+      />,
+    );
+    expect(screen.getByRole("tab", { name: "Mesa" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(startProps).toHaveBeenLastCalledWith(true, null);
+  });
+
+  it("sin la intención no se pide el formulario; aceptada o archivada se dice a la mesa", async () => {
+    mocked.getStory.mockResolvedValue({
+      id: "s1",
+      number: 7,
+      title: "Listar recetas",
+      acceptedAt: "2026-12-01T10:00:00Z",
+      archivedAt: null,
+    } as unknown as StoryDetail);
+    open();
+    expect(startProps).toHaveBeenLastCalledWith(false, null);
+    await screen.findByRole("heading", { name: "#7 Listar recetas" });
+    expect(startProps).toHaveBeenLastCalledWith(false, "accepted");
   });
 });

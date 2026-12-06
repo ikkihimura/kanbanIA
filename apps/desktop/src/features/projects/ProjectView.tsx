@@ -12,6 +12,7 @@ import { ExportSection } from "../portability/ExportSection";
 import { AttentionSection } from "../review/AttentionSection";
 import { RepositoriesSection } from "../repositories/RepositoriesSection";
 import { StoriesSection } from "../stories/StoriesSection";
+import type { OpenStoryOptions } from "../stories/StoryView";
 
 export type ProjectTab = "board" | "settings";
 
@@ -26,7 +27,8 @@ interface Props {
   onSettingsTabChange: (tab: SettingsTab) => void;
   onBack: () => void;
   onChanged: (project: Project) => void;
-  onOpenStory: (storyId: string) => void;
+  /** Abrir una historia; desde el tablero, también con la intención de empezar (HU-049). */
+  onOpenStory: (storyId: string, options?: OpenStoryOptions) => void;
   /** Aviso tras volver de otra pantalla (p. ej. historia guardada). */
   notice?: string | undefined;
 }

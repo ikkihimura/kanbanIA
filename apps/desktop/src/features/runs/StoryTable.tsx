@@ -43,7 +43,7 @@ import {
 import { InstructionForm } from "./RunInstruction";
 import { useRunActivity } from "./useRunActivity";
 import { useRunChanges } from "./useRunChanges";
-import { ConnectionOffer } from "./ConnectionAssistant";
+import { StartFromTable } from "./StartFromTable";
 import { WalkableRoom } from "./WalkableRoom";
 
 /**
@@ -98,6 +98,16 @@ interface Props {
    * vuelve inerte el resto de su vista mientras esté abierta.
    */
   onConversationOpenChange?: (open: boolean) => void;
+  /**
+   * Se llegó con la intención de empezar (atajo «Iniciar» del tablero, HU-049): el formulario
+   * «Empezar a trabajar» aparece desplegado y con el foco en la indicación.
+   */
+  startRequested?: boolean;
+  /**
+   * La historia está aceptada o archivada: no se ofrece empezar (el núcleo lo rechazaría).
+   * `null` o ausente = abierta o aún no se sabe.
+   */
+  closed?: "accepted" | "archived" | null;
 }
 
 /** Personaje cuya conversación se abre (HU-033). */
@@ -132,6 +142,8 @@ export function StoryTable({
   visible,
   refreshSignal,
   onConversationOpenChange,
+  startRequested = false,
+  closed = null,
 }: Props) {
   const id = useId();
   const loadRuns = useCallback(
@@ -240,6 +252,27 @@ export function StoryTable({
       ? null
       : (shownRuns?.find((r) => r.id === conversation.runId) ?? null);
 
+  // Empezar desde la mesa (HU-049): solo sin intento activo (ninguno, o el último terminado).
+  const [startMessage, setStartMessage] = useState("");
+  // Intento recién empezado que la lista aún no trae: mientras, no se ofrece empezar otro.
+  const [startedRunId, setStartedRunId] = useState<string | null>(null);
+  // La intención de llegar desde el tablero solo vale una vez: si el formulario vuelve a
+  // aparecer (p. ej. al terminar un intento), aparece plegado.
+  const [startIntent, setStartIntent] = useState(startRequested);
+  const consumeStartIntent = useCallback(() => {
+    setStartIntent(false);
+  }, []);
+  const tableRun = shownRuns === null ? null : pickTableRun(shownRuns);
+  const awaitingStarted =
+    startedRunId !== null &&
+    shownRuns !== null &&
+    !shownRuns.some((r) => r.id === startedRunId);
+  const canStart =
+    shownRuns !== null &&
+    closed === null &&
+    !awaitingStarted &&
+    (tableRun === null || !isActiveRun(tableRun.state));
+
   return (
     <section
       ref={sectionRef}
@@ -300,10 +333,13 @@ export function StoryTable({
           </button>
         </div>
       )}
+      <p role="status" className="relations__saved">
+        {startMessage && `✓ ${startMessage}`}
+      </p>
       {shownRuns !== null && (
         <TableContent
           projectId={projectId}
-          run={pickTableRun(shownRuns)}
+          run={tableRun}
           agents={team}
           claim={claim}
           visible={visible}
@@ -312,6 +348,43 @@ export function StoryTable({
           onOpenConversation={openConversation}
         />
       )}
+      {canStart && (
+        <StartFromTable
+          projectId={projectId}
+          storyId={storyId}
+          agents={team}
+          startRequested={startIntent}
+          onStartRequestSeen={consumeStartIntent}
+          onStarted={(run) => {
+            setStartedRunId(run.id);
+            setStartMessage(
+              `Intento #${String(run.number)} creado con tu indicación: ${runStatusLabel(run).toLowerCase()}.`,
+            );
+            // El formulario desaparece: el foco va al título de la mesa.
+            titleRef.current?.focus();
+            reloadAll();
+          }}
+          onRunActive={reloadAll}
+        />
+      )}
+      {shownRuns !== null && closed !== null && (
+        <p className="mesa__note">
+          {closed === "accepted"
+            ? "La historia está aceptada: no se pueden empezar intentos. Reábrela para volver a trabajar en ella."
+            : "La historia está archivada: no se pueden empezar intentos. Restáurala para volver a trabajar en ella."}
+        </p>
+      )}
+      {startRequested &&
+        !canStart &&
+        closed === null &&
+        tableRun !== null &&
+        isActiveRun(tableRun.state) &&
+        startedRunId === null && (
+          <p className="mesa__note">
+            Ya hay un intento activo en esta historia: no se puede empezar otro
+            hasta que termine.
+          </p>
+        )}
       {claims.state.status === "error" && (
         <div role="alert" className="panel__error">
           <p>
@@ -372,11 +445,9 @@ function TableContent({
     return (
       <>
         <p className="mesa__empty">
-          Esta historia todavía no tiene intentos: la mesa está vacía. Prepara
-          uno en la pestaña «Historia».
+          Esta historia todavía no tiene intentos: la mesa está vacía. Empieza
+          uno aquí con tu indicación, o prepáralo en la pestaña «Historia».
         </p>
-        {/* Sin ningún adaptador configurado, ofrece el asistente de conexión (HU-046). */}
-        <ConnectionOffer onlyWhenDisconnected />
         {claim !== null && <OutsideTable claim={claim} agents={agents} />}
       </>
     );

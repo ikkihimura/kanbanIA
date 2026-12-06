@@ -44,6 +44,7 @@ import type { RunConversationPage } from "../../contracts/generated/RunConversat
 import type { RunParticipantsView } from "../../contracts/generated/RunParticipantsView";
 import type { RunSettings } from "../../contracts/generated/RunSettings";
 import type { RunWorktree } from "../../contracts/generated/RunWorktree";
+import type { StartNewRunInput } from "../../contracts/generated/StartNewRunInput";
 import type { StartRunInput } from "../../contracts/generated/StartRunInput";
 import type { UpdateRunSettingsInput } from "../../contracts/generated/UpdateRunSettingsInput";
 import type { WorktreeChanges } from "../../contracts/generated/WorktreeChanges";
@@ -392,6 +393,16 @@ export function getRun(projectId: string, runId: string): Promise<RunDetail> {
  */
 export function startRun(input: StartRunInput): Promise<RunSummary> {
   return call("start_run", { input });
+}
+
+/**
+ * Crea un intento con la indicación de la persona y pide su inicio en un paso (HU-049): si el
+ * inicio falla (adaptador, tope, repositorio…), no queda ningún intento en cola. Los errores de
+ * la indicación llegan en el campo `instruction`. Mantén el mismo `requestId` al reintentar el
+ * mismo envío.
+ */
+export function startNewRun(input: StartNewRunInput): Promise<RunSummary> {
+  return call("start_new_run", { input });
 }
 
 /**

@@ -18,6 +18,8 @@
 //! - Crear, iniciar y cancelar exigen `Actor::Human` y son idempotentes por `requestId`.
 //!   Cancelar (y aceptar o archivar la historia, `cancel_story_runs`) es directo en `queued` y
 //!   una petición que confirma el supervisor si hay proceso.
+//! - Crear e iniciar en un paso (HU-049, `launch`): `start_new_run` congela el intento con la
+//!   indicación de la persona y registra la petición de inicio en la misma transacción.
 //! - Ejecución (HU-018): `start_run` registra una petición de inicio; el supervisor
 //!   (`crates/runner`) usa la API de `supervisor`, protegida por `SupervisorToken`.
 //!   Configuración de concurrencia y tiempo máximo en `run_settings`. Worktrees registrados en
@@ -49,6 +51,7 @@ mod execution_views;
 mod get;
 mod git_head;
 mod instruction;
+mod launch;
 mod list;
 mod local_model;
 mod node;
@@ -91,6 +94,7 @@ pub use instruction::{
     TurnBoundary, TurnEndKind, TurnStart, await_instruction, begin_turn, close_idle_session,
     end_run_session, list_run_instructions, next_instruction, send_run_instruction,
 };
+pub use launch::{StartNewRunInput, start_new_run};
 pub use list::list_story_runs;
 pub use local_model::{
     CODEX_LOCAL_HOME_DIR, LocalModelCheck, LocalModelEndpoint, LocalModelProbe, LocalModelStatus,

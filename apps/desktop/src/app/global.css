@@ -3043,3 +3043,52 @@ fieldset.run-start__scenarios legend {
 .room--idle:hover {
   border-color: var(--color-warn);
 }
+
+/* ---------- empezar desde la Mesa (HU-049) ---------- */
+
+/* Formulario «Empezar a trabajar»: plegado por defecto, con su propio marco bajo la escena. */
+.mesa-start {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 2px solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.mesa-start__title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 1rem;
+}
+
+.mesa-start > .field__hint {
+  margin: 0;
+}
+
+.mesa-start__toggle {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mesa-start__form textarea {
+  width: 100%;
+  min-height: 7rem;
+  resize: vertical;
+}
+
+/* Atajo «Iniciar» de la tarjeta: siempre visible (no solo al pasar el ratón), pequeño y con
+   texto; el color solo lo refuerza. */
+.card__start {
+  padding: 2px 8px;
+  border: 2px solid var(--color-accent);
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.card__start:hover {
+  text-decoration: underline;
+}

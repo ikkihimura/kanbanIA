@@ -38,6 +38,7 @@ import { useUnexpiredClaims } from "../claims/useUnexpiredClaims";
 import { describeCost, formatCost } from "../runs/runFormat";
 import { useRunChanges } from "../runs/useRunChanges";
 import { PRIORITY_LABEL } from "../stories/priorities";
+import type { OpenStoryOptions } from "../stories/StoryView";
 import { CharacterSprite } from "../team/CharacterSprite";
 import { PixelAvatar } from "../team/PixelAvatar";
 import { AcceptDialog } from "./AcceptDialog";
@@ -76,7 +77,11 @@ const MOVE_LABEL: Record<KeyMove, string> = {
 
 interface Props {
   projectId: string;
-  onOpenStory: (storyId: string) => void;
+  /**
+   * Abrir una historia. Con `{ start: true }` (botón «Iniciar» de la tarjeta, HU-049) se abre en
+   * la «Mesa» con el formulario para empezar: el tablero nunca inicia nada.
+   */
+  onOpenStory: (storyId: string, options?: OpenStoryOptions) => void;
 }
 
 interface Message {
@@ -137,6 +142,9 @@ export function Board({ projectId, onOpenStory }: Props) {
     () => new Map((floor?.runs ?? []).map((run) => [run.storyId, run])),
     [floor],
   );
+  // «Iniciar» (HU-049) solo tras la primera lectura del edificio (o si falla: el botón solo
+  // lleva a la Mesa, que decide): así no aparece un instante en tarjetas con intento.
+  const runsKnown = overview.floors !== null || overview.error !== null;
 
   const [filter, setFilter] = useState<BoardFilter>({ text: "", epicId: "" });
   const [laneMode, setLaneMode] = useState<LaneMode>("none");
@@ -510,6 +518,10 @@ export function Board({ projectId, onOpenStory }: Props) {
         {visible.length !== activeCount &&
           ` Mostrando ${String(visible.length)} de ${String(activeCount)} tarjetas.`}
       </p>
+      <p className="visually-hidden" id={`${id}-start-help`}>
+        Abre la Mesa de la historia con el formulario para empezar a trabajar.
+        No inicia nada por sí solo.
+      </p>
       <p role="status" className="relations__saved">
         {message && !message.error && `✓ ${message.text}`}
       </p>
@@ -643,6 +655,15 @@ export function Board({ projectId, onOpenStory }: Props) {
                             onOpen={() => {
                               onOpenStory(story.id);
                             }}
+                            canStart={
+                              runsKnown &&
+                              !runByStory.has(story.id) &&
+                              story.acceptedAt === null
+                            }
+                            startHelpId={`${id}-start-help`}
+                            onStart={() => {
+                              onOpenStory(story.id, { start: true });
+                            }}
                             onKeyMove={(key) => {
                               keyMove(story, cell, key);
                             }}
@@ -736,6 +757,11 @@ interface CardProps {
   canDrop: boolean;
   buttonRef: (element: HTMLButtonElement | null) => void;
   onOpen: () => void;
+  /** Sin intento en marcha, sin aceptar ni archivar: ofrece «Iniciar» (HU-049). */
+  canStart: boolean;
+  startHelpId: string;
+  /** Abre la Mesa con el formulario para empezar; nunca inicia nada. */
+  onStart: () => void;
   onKeyMove: (key: KeyMove) => void;
   onDragStart: () => void;
   onDragEnd: () => void;
@@ -758,6 +784,9 @@ function BoardCard({
   canDrop,
   buttonRef,
   onOpen,
+  canStart,
+  startHelpId,
+  onStart,
   onKeyMove,
   onDragStart,
   onDragEnd,
@@ -855,6 +884,22 @@ function BoardCard({
           Reclamada por MCP (reportado): {claim.owner.agentName} · vence{" "}
           {formatTime(claim.expiresAt)}
         </p>
+      )}
+      {canStart && (
+        <button
+          type="button"
+          className="card__start"
+          aria-label={`Iniciar #${String(story.number)}`}
+          aria-describedby={startHelpId}
+          // Como el título, arrastrar desde aquí mueve la tarjeta (el origen es el `li`); un
+          // clic solo abre la Mesa y no llega a otros manejadores.
+          onClick={(event) => {
+            event.stopPropagation();
+            onStart();
+          }}
+        >
+          Iniciar
+        </button>
       )}
       {agent && (
         <span

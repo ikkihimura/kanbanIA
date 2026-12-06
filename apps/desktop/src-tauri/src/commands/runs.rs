@@ -10,8 +10,8 @@ use kanbania_core::features::runs::{
     DecideApprovalInput, EndRunSessionInput, LocalModelCheck, NodeCandidate, NodeSearchRoots,
     RecordWorktreeRemovalInput, RemoveRunWorktreeInput, RunApproval, RunChange,
     RunConversationPage, RunDetail, RunInstruction, RunOutputView, RunParticipantsView,
-    RunSettings, RunState, RunSummary, RunWorktree, SendRunInstructionInput, StartRunInput,
-    UpdateRunSettingsInput, WaitingApproval, WorktreeChanges, WorktreeRemoval,
+    RunSettings, RunState, RunSummary, RunWorktree, SendRunInstructionInput, StartNewRunInput,
+    StartRunInput, UpdateRunSettingsInput, WaitingApproval, WorktreeChanges, WorktreeRemoval,
 };
 use kanbania_core::platform::actor::Actor;
 use kanbania_runner::acp::{node_path_env, probe_adapter};
@@ -204,6 +204,39 @@ pub async fn start_run(
         .await
         .map_err(|e| e.to_payload(Some(&input.request_id)))?;
     supervisor.wake();
+    Ok(run)
+}
+
+/// Crea un intento con la indicación de la persona y pide su inicio en un paso (HU-049): una
+/// sola transacción en el núcleo, así que si el inicio falla no queda ningún intento en cola.
+/// Despierta al supervisor y avisa a la ventana. Nunca para agentes.
+#[tauri::command]
+pub async fn start_new_run<R: Runtime>(
+    handle: AppHandle<R>,
+    slot: State<'_, StorageSlot>,
+    supervisor: State<'_, RunSupervisorSlot>,
+    input: StartNewRunInput,
+) -> Result<RunSummary, ErrorPayload> {
+    // Sin supervisor la petición se quedaría en cola sin que nada la atienda: no se crea nada.
+    if !supervisor.is_running().await {
+        return Err(CoreError::Validation {
+            field: "executor",
+            reason: SUPERVISOR_UNAVAILABLE.into(),
+        }
+        .to_payload(Some(&input.request_id)));
+    }
+    let store = slot.store().await?;
+    let run = runs::start_new_run(&store, &Actor::Human, &input)
+        .await
+        .map_err(|e| e.to_payload(Some(&input.request_id)))?;
+    supervisor.wake();
+    let change = RunChange {
+        run_ids: vec![run.id.clone()],
+        story_ids: vec![run.story_id.clone()],
+    };
+    if handle.emit_to("main", RUN_CHANGE_EVENT, change).is_err() {
+        eprintln!("[runs] no se pudo avisar a la ventana");
+    }
     Ok(run)
 }
 
