@@ -31,11 +31,24 @@ pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// del texto del perfil: no hay que escapar nada.
 ///
 /// Además niega ejecutar `launchctl`, `open` y `osascript`: piden a launchd o a
-/// LaunchServices que lancen procesos que **no** heredan el sandbox. Y `security` (HU-039): la
-/// CLI del llavero, con la que un comando aprobado podría leer la clave de API de la app. Es una mitigación parcial
+/// LaunchServices que lancen procesos que **no** heredan el sandbox. Es una mitigación parcial
 /// (una copia de esos programas o hablar XPC directamente no se impide): un comando que la
 /// persona apruebe podría lanzar procesos fuera del sandbox.
+///
+/// Con suscripción, `security` (la CLI del llavero) **no** se niega: Claude Code lee y renueva
+/// con ella su propia sesión (`security -i`, visto en el CLI del SDK 0.3.323); negarla deja el
+/// intento en «necesita iniciar sesión» (prueba real, 2026-12-06). Decisión del propietario
+/// (2026-12-06): con clave de API se sigue negando, ver [`API_KEY_SANDBOX_PROFILE`].
 pub const DATA_DIR_SANDBOX_PROFILE: &str = "(version 1)(allow default)\
+(deny file-read-data file-write* (subpath (param \"DATA_DIR\")))\
+(allow file-read-data file-write* (subpath (param \"WORKTREE\")))\
+(deny process-exec (literal \"/bin/launchctl\") (literal \"/usr/bin/open\") \
+(literal \"/usr/bin/osascript\"))";
+
+/// [`DATA_DIR_SANDBOX_PROFILE`] y además niega `security` (HU-039): con clave de API el agente
+/// no necesita el llavero (la clave le llega por el entorno), y un comando aprobado podría leer
+/// con esa CLI la clave guardada por la app.
+pub const API_KEY_SANDBOX_PROFILE: &str = "(version 1)(allow default)\
 (deny file-read-data file-write* (subpath (param \"DATA_DIR\")))\
 (allow file-read-data file-write* (subpath (param \"WORKTREE\")))\
 (deny process-exec (literal \"/bin/launchctl\") (literal \"/usr/bin/open\") \
@@ -141,15 +154,26 @@ impl DataConfinement {
     }
 
     /// Programa y argumentos para lanzar `program args…` dentro de [`DATA_DIR_SANDBOX_PROFILE`]
+    /// o, con `deny_keychain` (Claude Code con clave de API), de [`API_KEY_SANDBOX_PROFILE`]
     /// (`sandbox-exec` sustituye su imagen por la del programa: mismo proceso y grupo).
-    pub fn sandboxed(&self, program: &Path, args: &[OsString]) -> (PathBuf, Vec<OsString>) {
+    pub fn sandboxed(
+        &self,
+        program: &Path,
+        args: &[OsString],
+        deny_keychain: bool,
+    ) -> (PathBuf, Vec<OsString>) {
         let mut wrapped: Vec<OsString> = vec![
             "-D".into(),
             format!("DATA_DIR={}", self.data_dir).into(),
             "-D".into(),
             format!("WORKTREE={}", self.worktree).into(),
             "-p".into(),
-            DATA_DIR_SANDBOX_PROFILE.into(),
+            if deny_keychain {
+                API_KEY_SANDBOX_PROFILE
+            } else {
+                DATA_DIR_SANDBOX_PROFILE
+            }
+            .into(),
             program.as_os_str().to_owned(),
         ];
         wrapped.extend(args.iter().cloned());
@@ -353,43 +377,56 @@ mod tests {
                       /usr/bin/open -h > /dev/null 2>&1; [ $? -ne 126 ] && echo OPEN; \
                       /usr/bin/osascript -e 1 && echo OSASCRIPT; \
                       /usr/bin/security help > /dev/null 2>&1; [ $? -ne 126 ] && echo SECURITY; pwd -P";
-        let (program, args) = c.sandboxed(
-            Path::new("/bin/sh"),
-            &[
-                "-c".into(),
-                script.into(),
-                "sh".into(),
-                c.data_dir().into(),
-                upper.into(),
-            ],
-        );
-        let out = std::process::Command::new(program)
-            .args(args)
-            .current_dir(&worktree)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(!stdout.contains("LEE_BASE"), "{stdout}");
-        assert!(!stdout.contains("LISTA"), "{stdout}");
-        assert!(!stdout.contains("ESCRIBE_DATOS"), "{stdout}");
-        for escape in [
-            "LEE_MAYUSCULAS",
-            "LEE_SIMBOLICO",
-            "CREA_DURO",
-            "LEE_DURO",
-            "COPIA",
-            "MUEVE",
-            "LAUNCHCTL",
-            "OPEN",
-            "OSASCRIPT",
-            "SECURITY",
-        ] {
-            assert!(!stdout.contains(escape), "{escape}: {stdout}");
+        // Con suscripción y con clave de API: lo mismo, salvo `security` (solo se niega con
+        // clave de API; Claude Code la necesita para su sesión con suscripción).
+        for deny_keychain in [false, true] {
+            let (program, args) = c.sandboxed(
+                Path::new("/bin/sh"),
+                &[
+                    "-c".into(),
+                    script.into(),
+                    "sh".into(),
+                    c.data_dir().into(),
+                    upper.clone().into(),
+                ],
+                deny_keychain,
+            );
+            let out = std::process::Command::new(program)
+                .args(args)
+                .current_dir(&worktree)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(!stdout.contains("LEE_BASE"), "{stdout}");
+            assert!(!stdout.contains("LISTA"), "{stdout}");
+            assert!(!stdout.contains("ESCRIBE_DATOS"), "{stdout}");
+            for escape in [
+                "LEE_MAYUSCULAS",
+                "LEE_SIMBOLICO",
+                "CREA_DURO",
+                "LEE_DURO",
+                "COPIA",
+                "MUEVE",
+                "LAUNCHCTL",
+                "OPEN",
+                "OSASCRIPT",
+            ] {
+                assert!(!stdout.contains(escape), "{escape}: {stdout}");
+            }
+            assert_eq!(
+                stdout.contains("SECURITY"),
+                !deny_keychain,
+                "security con deny_keychain = {deny_keychain}: {stdout}"
+            );
+            assert!(data.join("kanbania.sqlite3").exists());
+            assert!(stdout.contains("worktree"), "{stdout}");
+            assert!(stdout.contains("ESCRIBE_WT"), "{stdout}");
+            assert!(stdout.contains(c.worktree()), "{stdout}");
+            let _ = std::fs::remove_file(worktree.join("nuevo.txt"));
+            for leftover in ["simbolico", "duro", "copia", "movido"] {
+                let _ = std::fs::remove_file(worktree.join(leftover));
+            }
         }
-        assert!(data.join("kanbania.sqlite3").exists());
-        assert!(stdout.contains("worktree"), "{stdout}");
-        assert!(stdout.contains("ESCRIBE_WT"), "{stdout}");
-        assert!(stdout.contains(c.worktree()), "{stdout}");
         assert!(!data.join("plantado").exists());
     }
 }

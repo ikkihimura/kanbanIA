@@ -1438,7 +1438,13 @@ async fn run_acp(
         }
     }
     let (program, args) = match &prepared.sandbox {
-        Some(confinement) => confinement.sandboxed(&launch.adapter_path, &acp_args),
+        // Con clave de API se niega también la CLI del llavero; con suscripción, no (Claude
+        // Code lee ahí su propia sesión).
+        Some(confinement) => confinement.sandboxed(
+            &launch.adapter_path,
+            &acp_args,
+            agent == AcpAgent::ClaudeCodeApiKey,
+        ),
         None => (launch.adapter_path, acp_args),
     };
     let spec = ProcessSpec {

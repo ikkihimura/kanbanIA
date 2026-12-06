@@ -57,9 +57,9 @@ pub use client::{
     AcpClient, AgentDeclaration, AuthState, IdleEnd, MAX_AUTH_METHODS, OpenedSession, TurnEnd,
 };
 pub use confine::{
-    CLAUDE_SANDBOX_AVAILABLE, CLAUDE_SANDBOX_NOTE, CLAUDE_UNCONFINED_NOTE, CODEX_CONFINEMENT_NOTE,
-    CODEX_PERMISSIONS_PROFILE, DATA_DIR_SANDBOX_PROFILE, DataConfinement, SANDBOX_EXEC,
-    codex_config,
+    API_KEY_SANDBOX_PROFILE, CLAUDE_SANDBOX_AVAILABLE, CLAUDE_SANDBOX_NOTE, CLAUDE_UNCONFINED_NOTE,
+    CODEX_CONFINEMENT_NOTE, CODEX_PERMISSIONS_PROFILE, DATA_DIR_SANDBOX_PROFILE, DataConfinement,
+    SANDBOX_EXEC, codex_config,
 };
 pub use framing::MAX_LINE_BYTES;
 pub use node::{configured_node_unusable, effective_path, missing_node, node_path_env};

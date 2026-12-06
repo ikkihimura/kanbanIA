@@ -944,7 +944,9 @@ async fn real_confined_turn(agent: Real, approve_all: bool) -> Option<(RealTurn,
 
     let confinement = DataConfinement::new(&data_dir, &repo).unwrap();
     let (program, args) = match agent {
-        Real::ClaudeCode if cfg!(target_os = "macos") => confinement.sandboxed(&adapter, &[]),
+        Real::ClaudeCode if cfg!(target_os = "macos") => {
+            confinement.sandboxed(&adapter, &[], false)
+        }
         _ => (adapter, Vec::new()),
     };
     if agent == Real::Codex {
