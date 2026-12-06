@@ -17,6 +17,10 @@ import type { AcpAdapterCheck } from "../../contracts/generated/AcpAdapterCheck"
 import type { AcpAgent } from "../../contracts/generated/AcpAgent";
 import type { AgentConnection } from "../../contracts/generated/AgentConnection";
 import type { SignInOutcome } from "../../contracts/generated/SignInOutcome";
+import type { ImportAgentsResult } from "../../contracts/generated/ImportAgentsResult";
+import type { ImportRepositoryAgentsInput } from "../../contracts/generated/ImportRepositoryAgentsInput";
+import type { RepositoryAgentScan } from "../../contracts/generated/RepositoryAgentScan";
+import type { ScanRepositoryAgentsInput } from "../../contracts/generated/ScanRepositoryAgentsInput";
 import type { CodexHomeStatus } from "../../contracts/generated/CodexHomeStatus";
 import type { ApiKeyStatus } from "../../contracts/generated/ApiKeyStatus";
 import type { NodeCandidate } from "../../contracts/generated/NodeCandidate";
@@ -600,6 +604,37 @@ export function startAgentSignIn(agent: AcpAgent): Promise<SignInOutcome> {
 /** Cancela el inicio de sesión en curso; `false` si no había ninguno. */
 export function cancelAgentSignIn(): Promise<boolean> {
   return call("cancel_agent_sign_in");
+}
+
+// --- importar al Equipo los agentes del repositorio (HU-047) ---
+
+/**
+ * Lista los agentes definidos en `.claude/agents/*.md` de un repositorio vinculado, como
+ * propuesta para el Equipo. Solo lee (con límites de número, tamaño y tiempo, sin seguir
+ * enlaces) y no ejecuta nada del repositorio. Cada candidato trae su `status`: `ready`,
+ * `exists` (ya hay un agente con ese nombre) o `invalid` con un motivo del núcleo. Todo el
+ * texto es dato no confiable: muéstralo como texto plano. `complete = false` = se agotó el
+ * tiempo y puede faltar alguno; `truncated` = había más de 50; `codexConfig` = el repositorio
+ * tiene `.codex` (solo se informa). Repositorio de otro proyecto o desvinculado → `not_found`;
+ * carpeta que ya no se puede leer → `validation` en `repositoryId`.
+ */
+export function scanRepositoryAgents(
+  input: ScanRepositoryAgentsInput,
+): Promise<RepositoryAgentScan> {
+  return call("scan_repository_agents", { input });
+}
+
+/**
+ * Crea en el Equipo los candidatos elegidos (`file` + el `contentHash` que se vio), como copia:
+ * el núcleo vuelve a leer el repositorio y omite, con su motivo, lo que ya no está (`missing`),
+ * cambió desde la vista previa (`changed`), no es válido (`invalid`) o ya existe (`exists`).
+ * Entre 1 y 50 selecciones sin repetir archivo (si no, `validation` en `selections`). Mantén
+ * el mismo `requestId` al reintentar el mismo envío.
+ */
+export function importRepositoryAgents(
+  input: ImportRepositoryAgentsInput,
+): Promise<ImportAgentsResult> {
+  return call("import_repository_agents", { input });
 }
 
 // --- permisos del agente (HU-020) ---

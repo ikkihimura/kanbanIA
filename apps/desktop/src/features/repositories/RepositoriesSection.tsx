@@ -1,12 +1,17 @@
 import { useCallback, useRef, useState } from "react";
+import type { RepositoryAgentScan } from "../../contracts/generated/RepositoryAgentScan";
+import type { RepositoryLink } from "../../contracts/generated/RepositoryLink";
 import {
   linkRepository,
   listRepositories,
   newRequestId,
+  scanRepositoryAgents,
+  toUiError,
 } from "../../shared/ipc/commands";
 import { useIpcResource } from "../../shared/ipc/useIpcResource";
 import { useMutation } from "../../shared/ipc/useMutation";
 import { FolderField } from "./FolderField";
+import { ImportAgentsDialog, scanHasFindings } from "./ImportAgentsDialog";
 import { RepositoryItem } from "./RepositoryItem";
 import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
@@ -23,6 +28,32 @@ export function RepositoriesSection({ projectId }: Props) {
   useUnsavedChangesGuard(path.trim() !== "");
   const [announcement, setAnnouncement] = useState("");
   const titleRef = useRef<HTMLHeadingElement>(null);
+  // Diálogo de importar agentes (HU-047): tras vincular, solo si se encontró algo.
+  const [importing, setImporting] = useState<{
+    repository: RepositoryLink;
+    scan: RepositoryAgentScan | null;
+    error?: string;
+  } | null>(null);
+
+  // A petición, desde la fila de un repositorio: el diálogo se abre con lo encontrado (o con
+  // el error, para poder reintentar desde él).
+  async function handleFindAgents(repository: RepositoryLink) {
+    setAnnouncement(`Buscando agentes en «${repository.name}»…`);
+    try {
+      const scan = await scanRepositoryAgents({
+        projectId,
+        repositoryId: repository.id,
+      });
+      setImporting({ repository, scan });
+    } catch (caught) {
+      setImporting({
+        repository,
+        scan: null,
+        error: toUiError(caught).message,
+      });
+    }
+    setAnnouncement("");
+  }
 
   // Recarga conservando la lista visible: sin parpadeo ni anuncio de "comprobando".
   const reload = useCallback(() => {
@@ -40,6 +71,19 @@ export function RepositoriesSection({ projectId }: Props) {
       setPath("");
       setAnnouncement(`Repositorio «${result.value.name}» vinculado.`);
       reload();
+      // Buscar agentes definidos en el repositorio (solo lectura). Si falla o no hay nada,
+      // el vínculo ya está hecho: se puede buscar después desde su fila.
+      try {
+        const scan = await scanRepositoryAgents({
+          projectId,
+          repositoryId: result.value.id,
+        });
+        if (scanHasFindings(scan)) {
+          setImporting({ repository: result.value, scan });
+        }
+      } catch {
+        // Sin aviso: «Buscar agentes…» sigue disponible.
+      }
     }
   }
 
@@ -112,9 +156,26 @@ export function RepositoriesSection({ projectId }: Props) {
                 titleRef.current?.focus();
               }}
               onStale={reload}
+              onImportAgents={() => {
+                void handleFindAgents(repository);
+              }}
             />
           ))}
         </ul>
+      )}
+
+      {importing !== null && (
+        <ImportAgentsDialog
+          key={importing.repository.id}
+          projectId={projectId}
+          repository={importing.repository}
+          initialScan={importing.scan}
+          initialError={importing.error}
+          onClose={() => {
+            setImporting(null);
+            titleRef.current?.focus();
+          }}
+        />
       )}
     </section>
   );

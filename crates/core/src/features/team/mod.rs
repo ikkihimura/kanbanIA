@@ -8,13 +8,16 @@ mod user;
 
 pub use agents::{
     Agent, AgentFields, Capability, CreateAgentInput, MAX_AGENT_INSTRUCTIONS_CHARS,
-    MAX_AGENT_SPECIALTY_CHARS, UpdateAgentInput, create_agent, list_agents, update_agent,
+    MAX_AGENT_ROLE_CHARS, MAX_AGENT_SPECIALTY_CHARS, UpdateAgentInput, create_agent, list_agents,
+    update_agent,
 };
 pub use avatar::{AVATAR_LIMITS, AvatarSpec};
 pub use claim_owner::ClaimOwner;
 pub use user::{UpdateUserProfileInput, UserProfile, get_user_profile, update_user_profile};
 
-pub(crate) use agents::load_agent;
+pub(crate) use agents::{
+    ValidFields, find_agent_id_by_name_key, insert_agent, load_agent, validate_agent_fields,
+};
 
 use crate::error::CoreError;
 

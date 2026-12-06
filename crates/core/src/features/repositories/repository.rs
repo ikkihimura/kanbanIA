@@ -79,6 +79,19 @@ pub(super) async fn load_link(
     )
 }
 
+/// Ruta guardada del repositorio vinculado a ese proyecto (para otros slices: la ruta sale
+/// siempre de aquí, nunca del cliente). Sin vínculo con ese proyecto e id → `not_found`.
+pub(crate) async fn linked_repository_path(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    id: &str,
+) -> Result<String, CoreError> {
+    load_link(conn, project_id, id)
+        .await?
+        .map(|link| link.path)
+        .ok_or(CoreError::NotFound { entity: ENTITY })
+}
+
 pub(super) async fn links_of_project(
     conn: &mut SqliteConnection,
     project_id: &str,

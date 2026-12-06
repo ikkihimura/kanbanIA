@@ -11,6 +11,8 @@ use crate::platform::text::{contains_secret_like, has_invisible_formatting};
 
 pub(crate) const ENTITY: &str = "Agente";
 const OPERATION: &str = "agents.create";
+/// Caracteres máximos del rol de un agente.
+pub const MAX_AGENT_ROLE_CHARS: usize = 60;
 /// Caracteres máximos de la especialidad de un agente (HU-031).
 pub const MAX_AGENT_SPECIALTY_CHARS: usize = 40;
 /// Caracteres máximos de las instrucciones propias de un agente (HU-031).
@@ -104,7 +106,9 @@ pub struct UpdateAgentInput {
     pub fields: AgentFields,
 }
 
-struct ValidFields {
+/// Campos de un agente ya validados. Solo los construye [`validate_agent_fields`]: quien
+/// inserta un agente (crear o importar, HU-047) pasa siempre por las mismas reglas.
+pub(crate) struct ValidFields {
     name: String,
     name_key: String,
     role: String,
@@ -114,6 +118,13 @@ struct ValidFields {
     avatar: String,
     specialty: String,
     instructions: String,
+}
+
+impl ValidFields {
+    /// Clave de unicidad del nombre (sin distinguir mayúsculas).
+    pub(crate) fn name_key(&self) -> &str {
+        &self.name_key
+    }
 }
 
 fn secret_like(field: &'static str, label: &str) -> CoreError {
@@ -177,6 +188,11 @@ fn validate_instructions(raw: &str) -> Result<String, CoreError> {
     Ok(text.to_owned())
 }
 
+/// Valida los campos de un agente sin escribir nada (también para la importación de HU-047).
+pub(crate) fn validate_agent_fields(fields: &AgentFields) -> Result<ValidFields, CoreError> {
+    validate(fields)
+}
+
 fn validate(fields: &AgentFields) -> Result<ValidFields, CoreError> {
     let name = validate_text("name", &fields.name, 1, 40, "El nombre")?;
     let mut capabilities = fields.capabilities.clone();
@@ -185,7 +201,7 @@ fn validate(fields: &AgentFields) -> Result<ValidFields, CoreError> {
     Ok(ValidFields {
         name_key: name.to_lowercase(),
         name,
-        role: validate_text("role", &fields.role, 0, 60, "El rol")?,
+        role: validate_text("role", &fields.role, 0, MAX_AGENT_ROLE_CHARS, "El rol")?,
         provider: validate_text("provider", &fields.provider, 0, 60, "El proveedor")?,
         model: validate_text("model", &fields.model, 0, 80, "El modelo")?,
         capabilities: serde_json::to_string(&capabilities)?,
@@ -284,6 +300,53 @@ async fn ensure_name_free(
     Ok(())
 }
 
+/// Id del agente con ese nombre (clave sin distinguir mayúsculas), si existe.
+pub(crate) async fn find_agent_id_by_name_key(
+    conn: &mut SqliteConnection,
+    name_key: &str,
+) -> Result<Option<String>, CoreError> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM agents WHERE name_key = ?")
+            .bind(name_key)
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
+}
+
+/// Inserta un agente dentro de la transacción de quien llama: nombre libre, número siguiente y
+/// fila. Es la única vía de alta (crear e importar, HU-047).
+pub(crate) async fn insert_agent(
+    conn: &mut SqliteConnection,
+    valid: &ValidFields,
+) -> Result<Agent, CoreError> {
+    let id = uuid::Uuid::now_v7().to_string();
+    ensure_name_free(conn, &valid.name_key, &id).await?;
+    let number: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(number), 0) + 1 FROM agents")
+        .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO agents (id, number, name, name_key, role, provider, model, \
+         capabilities, avatar, specialty, instructions) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(number)
+    .bind(&valid.name)
+    .bind(&valid.name_key)
+    .bind(&valid.role)
+    .bind(&valid.provider)
+    .bind(&valid.model)
+    .bind(&valid.capabilities)
+    .bind(&valid.avatar)
+    .bind(&valid.specialty)
+    .bind(&valid.instructions)
+    .execute(&mut *conn)
+    .await?;
+    load_agent(conn, &id)
+        .await?
+        .ok_or(CoreError::NotFound { entity: ENTITY })
+}
+
 pub async fn create_agent(
     store: &Store,
     actor: &str,
@@ -291,38 +354,10 @@ pub async fn create_agent(
 ) -> Result<Agent, CoreError> {
     let key = MutationKey::new(actor, OPERATION, &input.request_id)?;
     let valid = validate(&input.fields)?;
-    let id = uuid::Uuid::now_v7().to_string();
 
     store
         .write_idempotent(&key, &input.fields, move |conn| {
-            Box::pin(async move {
-                ensure_name_free(conn, &valid.name_key, &id).await?;
-                let number: i64 =
-                    sqlx::query_scalar("SELECT COALESCE(MAX(number), 0) + 1 FROM agents")
-                        .fetch_one(&mut *conn)
-                        .await?;
-                sqlx::query(
-                    "INSERT INTO agents (id, number, name, name_key, role, provider, model, \
-                     capabilities, avatar, specialty, instructions) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&id)
-                .bind(number)
-                .bind(&valid.name)
-                .bind(&valid.name_key)
-                .bind(&valid.role)
-                .bind(&valid.provider)
-                .bind(&valid.model)
-                .bind(&valid.capabilities)
-                .bind(&valid.avatar)
-                .bind(&valid.specialty)
-                .bind(&valid.instructions)
-                .execute(&mut *conn)
-                .await?;
-                load_agent(conn, &id)
-                    .await?
-                    .ok_or(CoreError::NotFound { entity: ENTITY })
-            })
+            Box::pin(async move { insert_agent(conn, &valid).await })
         })
         .await
 }

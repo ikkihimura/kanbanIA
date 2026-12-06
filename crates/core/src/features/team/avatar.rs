@@ -3,6 +3,7 @@
 //! límites se exportan a `contracts/generated/avatarLimits.json` para que la UI no diverja.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 use crate::error::CoreError;
@@ -59,6 +60,25 @@ impl AvatarSpec {
         background: 3,
     };
 
+    /// Avatar estable a partir de un texto (p. ej. el nombre de un agente importado, HU-047):
+    /// SHA-256 del texto recortado y en minúsculas; cada pieza es un byte módulo su límite, así
+    /// que siempre es válido y el mismo nombre da siempre el mismo avatar.
+    pub fn from_seed(seed: &str) -> Self {
+        let digest = Sha256::digest(seed.trim().to_lowercase().as_bytes());
+        let limits = AVATAR_LIMITS;
+        let pick = |index: usize, limit: u8| digest[index] % limit.max(1);
+        Self {
+            head: pick(0, limits.head),
+            skin: pick(1, limits.skin),
+            eyes: pick(2, limits.eyes),
+            mouth: pick(3, limits.mouth),
+            hair: pick(4, limits.hair),
+            hair_color: pick(5, limits.hair_color),
+            accessory: pick(6, limits.accessory),
+            background: pick(7, limits.background),
+        }
+    }
+
     pub(crate) fn validate(self) -> Result<Self, CoreError> {
         let limits = AVATAR_LIMITS;
         let checks = [
@@ -112,6 +132,34 @@ mod tests {
             })
         ));
         assert!(AvatarSpec::from_json(r#"{"head":0,"extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn seeded_avatars_are_stable_valid_and_varied() {
+        let names = [
+            "rust-engineer",
+            "desktop-ui-engineer",
+            "security-reviewer",
+            "quality-reviewer",
+            "architecture-reviewer",
+            "ñandú 🚀",
+            "",
+        ];
+        for name in names {
+            let avatar = AvatarSpec::from_seed(name);
+            assert_eq!(avatar, AvatarSpec::from_seed(name), "{name:?}");
+            assert!(avatar.validate().is_ok(), "{name:?}");
+        }
+        // El nombre no distingue mayúsculas ni espacios de los extremos (como `name_key`).
+        assert_eq!(
+            AvatarSpec::from_seed("  Rust-Engineer "),
+            AvatarSpec::from_seed("rust-engineer")
+        );
+        let distinct: std::collections::HashSet<String> = names
+            .iter()
+            .map(|name| AvatarSpec::from_seed(name).to_json().unwrap())
+            .collect();
+        assert!(distinct.len() >= names.len() - 1, "{distinct:?}");
     }
 
     #[test]

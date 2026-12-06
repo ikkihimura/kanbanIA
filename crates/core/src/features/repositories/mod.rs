@@ -15,3 +15,5 @@ pub use list::list_repositories;
 pub use relocate::{RelocateRepositoryInput, relocate_repository};
 pub use repository::RepositoryLink;
 pub use unlink::{UnlinkRepositoryInput, unlink_repository};
+
+pub(crate) use repository::linked_repository_path;

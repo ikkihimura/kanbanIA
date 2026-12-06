@@ -120,6 +120,8 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             commands::agent_connection::check_agent_connection,
             commands::agent_connection::start_agent_sign_in,
             commands::agent_connection::cancel_agent_sign_in,
+            commands::agent_import::scan_repository_agents,
+            commands::agent_import::import_repository_agents,
         ])
 }
 

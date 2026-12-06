@@ -1,6 +1,7 @@
 pub mod access;
 pub mod agent_activity;
 pub mod agent_connection;
+pub mod agent_import;
 pub mod api_keys;
 pub mod app_info;
 pub mod backup;

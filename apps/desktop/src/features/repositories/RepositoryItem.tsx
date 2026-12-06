@@ -22,6 +22,8 @@ interface Props {
   onChanged: (announcement: string) => void;
   /** Los datos mostrados están desactualizados (conflicto o ya no existe): recargar. */
   onStale: () => void;
+  /** Abrir la importación de agentes de este repositorio (HU-047). */
+  onImportAgents: () => void;
 }
 
 type Mode = "idle" | "relocating" | "confirm-unlink";
@@ -31,6 +33,7 @@ export function RepositoryItem({
   repository,
   onChanged,
   onStale,
+  onImportAgents,
 }: Props) {
   const [mode, setMode] = useState<Mode>("idle");
   const [path, setPath] = useState(repository.path);
@@ -86,6 +89,15 @@ export function RepositoryItem({
           >
             Reubicar…
           </button>
+          {healthy && (
+            <button
+              type="button"
+              className="button button--secondary"
+              onClick={onImportAgents}
+            >
+              Buscar agentes…
+            </button>
+          )}
           <button
             type="button"
             className="button button--secondary"
