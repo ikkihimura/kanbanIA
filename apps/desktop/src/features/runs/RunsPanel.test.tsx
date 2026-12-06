@@ -109,6 +109,9 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    waitingInstructionSince: null,
+    endRequestedAt: null,
+    turn: 1,
     costLimitUsdMicros: null,
     ...overrides,
   };
@@ -190,6 +193,7 @@ function detail(overrides: Partial<RunDetail> = {}): RunDetail {
     eventsTruncated: false,
     startRequest: null,
     cancelReason: null,
+    instructions: [],
     worktree: null,
     approvals: [],
     outputRemovedAt: null,
@@ -205,6 +209,7 @@ function runSettings(defaultCostLimitUsdMicros: number | null): RunSettings {
   return {
     maxConcurrency: 2,
     timeoutMinutes: 30,
+    idleMinutes: 10,
     claudeAcpPath: null,
     codexAcpPath: null,
     nodePath: null,

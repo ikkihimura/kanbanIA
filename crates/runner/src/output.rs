@@ -1,7 +1,9 @@
 //! Salida de un proceso en JSONL acotado y rotado (nunca en SQLite ni acumulada en memoria).
 //!
-//! Cada línea es un objeto `{"t":ms,"s":"out"|"err"|"sys"|"agent","l":"texto"}` (+ `"cut":true`
-//! si se cortó). `sys` son mensajes del propio runner (p. ej. el detalle de un error de Git),
+//! Cada línea es un objeto `{"t":ms,"s":"out"|"err"|"sys"|"agent"|"user","l":"texto"}` (+ `"cut":true`
+//! si se cortó). `user` (HU-048) es una indicación de la persona entregada al agente, con su
+//! número en `"n"`; el texto completo vive en la base (`run_instructions`) y aquí va recortado a
+//! lo que cabe en una línea. `sys` son mensajes del propio runner (p. ej. el detalle de un error de Git),
 //! nunca del proceso. `agent` (HU-019) es lo que un agente **reporta** vía ACP, ya normalizado
 //! por el runner, con su tipo en `"k"` (`message`, `thought`, `tool`, `plan`, `usage`,
 //! `permission`); `out`/`err` son lo observado en stdout/stderr. Archivos `output-<n>.jsonl` con `n` creciente desde 1: se rota al superar
@@ -49,6 +51,9 @@ pub enum Stream {
     /// Reportado por el agente vía ACP y normalizado por el runner (HU-019).
     #[serde(rename = "agent")]
     Agent,
+    /// Indicación de la persona entregada al agente (HU-048). No es dato del agente.
+    #[serde(rename = "user")]
+    User,
 }
 
 /// Tipo de una línea `agent`.
@@ -89,6 +94,9 @@ pub struct OutputLine {
     /// participantes). Ausente = el coordinador, también en las salidas anteriores a HU-030.
     #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
     pub participant: Option<u32>,
+    /// Número de la indicación de una línea `user` (HU-048); ausente en las demás.
+    #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<i64>,
 }
 
 /// Aviso tras guardar una foto nueva de los participantes (HU-030). Lo llama el hilo que
@@ -290,6 +298,13 @@ impl OutputLog {
         }
     }
 
+    /// Indicación de la persona entregada al agente (HU-048): una sola línea `user` con su
+    /// número (los saltos de línea del texto van escapados en el JSON). Se recorta a
+    /// [`MAX_LINE_BYTES`]: el texto completo está en la base.
+    pub fn write_user(&mut self, number: i64, text: &str) {
+        self.write_entry(Stream::User, None, None, Some(number), text.as_bytes(), 0);
+    }
+
     /// Escribe un registro (sin el salto final). Una línea `agent` sin tipo no se escribe; el
     /// participante solo se guarda en las líneas `agent` de un subagente.
     pub(crate) fn write_record(
@@ -300,6 +315,18 @@ impl OutputLog {
         bytes: &[u8],
         already_cut: u64,
     ) {
+        self.write_entry(stream, kind, participant, None, bytes, already_cut);
+    }
+
+    fn write_entry(
+        &mut self,
+        stream: Stream,
+        kind: Option<AgentKind>,
+        participant: Option<u32>,
+        instruction: Option<i64>,
+        bytes: &[u8],
+        already_cut: u64,
+    ) {
         let kind = if stream == Stream::Agent { kind } else { None };
         let participant = if stream == Stream::Agent {
             participant.filter(|index| *index > 0)
@@ -307,6 +334,14 @@ impl OutputLog {
             None
         };
         if stream == Stream::Agent && kind.is_none() {
+            return;
+        }
+        let instruction = if stream == Stream::User {
+            instruction.filter(|number| *number >= 1)
+        } else {
+            None
+        };
+        if stream == Stream::User && instruction.is_none() {
             return;
         }
         let text = self.scrub.apply(String::from_utf8_lossy(bytes));
@@ -321,6 +356,7 @@ impl OutputLog {
             cut: cut_bytes > 0,
             kind,
             participant,
+            instruction,
         };
         if cut_bytes > 0 {
             self.stats.cut_lines += 1;
@@ -492,7 +528,8 @@ pub struct ConversationPage {
 
 /// Conversación de un participante (HU-033): sus líneas `agent` de mensaje, pensamiento,
 /// herramienta, plan y permiso (no las de uso), tomadas de la salida guardada. `participant`
-/// 0 = coordinador (líneas sin `p`). Devuelve como mucho `limit` (≤
+/// 0 = coordinador (líneas sin `p`); la suya incluye además las indicaciones de la persona
+/// (líneas `user`, HU-048), en su sitio. Devuelve como mucho `limit` (≤
 /// [`MAX_CONVERSATION_PAGE`]) líneas anteriores a `before` (o las últimas, sin `before`). Una
 /// carpeta que no existe es una conversación vacía. Recorre como mucho los archivos que se
 /// conservan (≈ 4 MiB).
@@ -535,7 +572,7 @@ pub fn read_conversation(
                 page.skipped_corrupt += 1;
                 continue;
             };
-            let shown = line.stream == Stream::Agent
+            let spoken = line.stream == Stream::Agent
                 && line.participant.unwrap_or(0) == participant
                 && matches!(
                     line.kind,
@@ -547,6 +584,10 @@ pub fn read_conversation(
                             | AgentKind::Permission
                     )
                 );
+            // Las indicaciones van al coordinador (la sesión): nunca a un subagente.
+            let instructed =
+                line.stream == Stream::User && participant == 0 && line.instruction.is_some();
+            let shown = spoken || instructed;
             if !shown {
                 continue;
             }

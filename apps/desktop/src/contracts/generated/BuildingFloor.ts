@@ -6,7 +6,7 @@ import type { FloorRun } from "./FloorRun";
  */
 export type BuildingFloor = { projectId: string, projectName: string, 
 /**
- * Intentos en marcha (`preparing`, `running`, `waiting_approval`) de historias sin
+ * Intentos en marcha (`preparing`, `running`, `waiting_approval`, `waiting_instruction`) de historias sin
  * archivar ni aceptar, del más reciente al más antiguo; como mucho [`MAX_FLOOR_RUNS`].
  */
 runs: Array<FloorRun>, 

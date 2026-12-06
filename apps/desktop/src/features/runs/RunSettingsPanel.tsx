@@ -35,10 +35,13 @@ import {
 export const CONCURRENCY_LIMITS = { min: 1, max: 8 } as const;
 export const TIMEOUT_LIMITS = { min: 1, max: 240 } as const;
 export const RETENTION_LIMITS = { min: 1, max: 3650 } as const;
+/** Minutos sin indicaciones antes de cerrar una sesión (HU-048). */
+export const IDLE_LIMITS = { min: 1, max: 120 } as const;
 
 type Field =
   | "maxConcurrency"
   | "timeoutMinutes"
+  | "idleMinutes"
   | "retentionDays"
   | "defaultCostLimitUsdMicros"
   | "localModelBaseUrl"
@@ -112,6 +115,7 @@ function isRunSettings(value: unknown): value is RunSettings {
   return (
     typeof v.maxConcurrency === "number" &&
     typeof v.timeoutMinutes === "number" &&
+    typeof v.idleMinutes === "number" &&
     (typeof v.claudeAcpPath === "string" || v.claudeAcpPath === null) &&
     (typeof v.codexAcpPath === "string" || v.codexAcpPath === null) &&
     (typeof v.nodePath === "string" || v.nodePath === null) &&
@@ -178,6 +182,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
     String(initial.maxConcurrency),
   );
   const [timeout, setTimeoutText] = useState(String(initial.timeoutMinutes));
+  const [idle, setIdle] = useState(String(initial.idleMinutes));
   const [acpPath, setAcpPath] = useState(initial.claudeAcpPath ?? "");
   const [codexPath, setCodexPath] = useState(initial.codexAcpPath ?? "");
   const [nodePath, setNodePath] = useState(initial.nodePath ?? "");
@@ -200,6 +205,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
   const dirty =
     concurrency !== String(base.maxConcurrency) ||
     timeout !== String(base.timeoutMinutes) ||
+    idle !== String(base.idleMinutes) ||
     acpPath !== (base.claudeAcpPath ?? "") ||
     codexPath !== (base.codexAcpPath ?? "") ||
     nodePath !== (base.nodePath ?? "") ||
@@ -219,6 +225,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
   async function handleSubmit() {
     const maxConcurrency = parseInRange(concurrency, CONCURRENCY_LIMITS);
     const timeoutMinutes = parseInRange(timeout, TIMEOUT_LIMITS);
+    const idleMinutes = parseInRange(idle, IDLE_LIMITS);
     const retentionDays = parseInRange(retention, RETENTION_LIMITS);
     const defaultCostLimit = parseCostLimit(costLimit);
     const errors: Partial<Record<Field, UiError>> = {};
@@ -233,6 +240,12 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
         code: "validation",
         field: "timeoutMinutes",
         message: `Escribe un número entero de minutos entre ${String(TIMEOUT_LIMITS.min)} y ${String(TIMEOUT_LIMITS.max)}.`,
+      };
+    if (idleMinutes === null)
+      errors.idleMinutes = {
+        code: "validation",
+        field: "idleMinutes",
+        message: `Escribe un número entero de minutos entre ${String(IDLE_LIMITS.min)} y ${String(IDLE_LIMITS.max)}.`,
       };
     if (retentionDays === null)
       errors.retentionDays = {
@@ -251,6 +264,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
     if (
       maxConcurrency === null ||
       timeoutMinutes === null ||
+      idleMinutes === null ||
       retentionDays === null ||
       !defaultCostLimit.ok
     )
@@ -271,6 +285,8 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
       approvalNotifications: notify,
       // Se envía siempre (ausente = no cambia, pero así guarda lo que se ve).
       retentionDays,
+      // Igual: ausente lo conservaría, pero se guarda lo que se ve.
+      idleMinutes,
       // Siempre se envía: `null` quita el tope (ausente lo conservaría).
       defaultCostLimitUsdMicros: defaultCostLimit.micros,
       // Igual: se envían siempre; `null` los quita (ausentes se conservarían).
@@ -282,6 +298,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
       setConflict(null);
       setConcurrency(String(result.value.maxConcurrency));
       setTimeoutText(String(result.value.timeoutMinutes));
+      setIdle(String(result.value.idleMinutes));
       setAcpPath(result.value.claudeAcpPath ?? "");
       setCodexPath(result.value.codexAcpPath ?? "");
       setNodePath(result.value.nodePath ?? "");
@@ -308,6 +325,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
     localErrors[field] ?? (serverError?.field === field ? serverError : null);
   const concurrencyError = fieldError("maxConcurrency");
   const timeoutError = fieldError("timeoutMinutes");
+  const idleError = fieldError("idleMinutes");
   const retentionError = fieldError("retentionDays");
   const costLimitError = fieldError("defaultCostLimitUsdMicros");
   const generalError =
@@ -315,6 +333,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
     serverError.code !== "conflict" &&
     serverError.field !== "maxConcurrency" &&
     serverError.field !== "timeoutMinutes" &&
+    serverError.field !== "idleMinutes" &&
     serverError.field !== "retentionDays" &&
     serverError.field !== "defaultCostLimitUsdMicros" &&
     serverError.field !== "localModelBaseUrl" &&
@@ -368,7 +387,7 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
 
       <div className="field">
         <label htmlFor={`${id}-timeout`}>
-          Tiempo máximo por ejecución (minutos)
+          Tiempo máximo por turno (minutos)
         </label>
         <input
           id={`${id}-timeout`}
@@ -390,11 +409,45 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
           }}
         />
         <span id={`${id}-timeout-hint`} className="field__hint">
-          Entre {TIMEOUT_LIMITS.min} y {TIMEOUT_LIMITS.max}. Al superarlo se
-          detienen el proceso y sus hijos, y el intento queda «Fallido». Cada
-          ejecución usa el valor vigente al salir de la cola.
+          Entre {TIMEOUT_LIMITS.min} y {TIMEOUT_LIMITS.max}. Con un agente es el
+          plazo de cada turno de la sesión (cada turno estrena plazo); con el
+          proceso de prueba, el del proceso. Al superarlo se detienen el proceso
+          y sus hijos, y el intento queda «Fallido». Cada ejecución usa el valor
+          vigente al salir de la cola.
         </span>
         <FieldError id={`${id}-timeout-error`} error={timeoutError} />
+      </div>
+
+      <div className="field">
+        <label htmlFor={`${id}-idle`}>
+          Minutos sin indicaciones antes de cerrar la sesión
+        </label>
+        <input
+          id={`${id}-idle`}
+          type="number"
+          inputMode="numeric"
+          min={IDLE_LIMITS.min}
+          max={IDLE_LIMITS.max}
+          step={1}
+          value={idle}
+          aria-invalid={idleError ? true : undefined}
+          aria-describedby={describe(
+            `${id}-idle-hint`,
+            idleError,
+            `${id}-idle-error`,
+          )}
+          onChange={(event) => {
+            setIdle(event.target.value);
+            touch();
+          }}
+        />
+        <span id={`${id}-idle-hint`} className="field__hint">
+          Entre {IDLE_LIMITS.min} y {IDLE_LIMITS.max}. Cuando un agente termina
+          su turno, la sesión queda abierta esperando tu indicación; pasado este
+          tiempo sin ninguna se cierra sola y el intento queda «Completado». Una
+          sesión en espera ocupa un hueco de ejecución.
+        </span>
+        <FieldError id={`${id}-idle-error`} error={idleError} />
       </div>
 
       <div className="field">
@@ -576,8 +629,9 @@ function SettingsForm({ initial }: { initial: RunSettings }) {
         <div className="run-form__alert" role="alert">
           <p>
             La configuración cambió mientras la editabas. Ahora es:{" "}
-            {conflict.maxConcurrency} a la vez, {conflict.timeoutMinutes} min,
-            limpieza a partir de {conflict.retentionDays} días,{" "}
+            {conflict.maxConcurrency} a la vez, {conflict.timeoutMinutes} min
+            por turno, {conflict.idleMinutes} min sin indicaciones, limpieza a
+            partir de {conflict.retentionDays} días,{" "}
             {conflict.defaultCostLimitUsdMicros === null
               ? "sin tope de gasto por defecto"
               : `tope de gasto por defecto de ${formatCost(conflict.defaultCostLimitUsdMicros)}`}

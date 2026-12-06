@@ -116,7 +116,7 @@ impl Normalizer {
 
     /// Empieza el turno: desde aquí hay participantes.
     pub(crate) fn begin_turn(&mut self) {
-        self.roster.begin();
+        self.roster.begin_turn();
     }
 
     /// Fin del turno: nadie sigue trabajando.

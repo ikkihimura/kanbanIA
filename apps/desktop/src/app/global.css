@@ -2890,3 +2890,156 @@ fieldset.run-start__scenarios legend {
   flex-wrap: wrap;
   gap: 12px;
 }
+
+/* ---------- indicaciones al coordinador (HU-048) ---------- */
+
+.mesa__turn {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+
+.instruction {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border: 2px solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.instruction__form {
+  display: grid;
+  gap: 8px;
+}
+
+.instruction textarea {
+  width: 100%;
+  min-height: 6rem;
+  resize: vertical;
+}
+
+/* Bloqueado (el agente trabaja o la sesión se cierra): se ve, pero no admite texto. */
+.instruction textarea[aria-disabled="true"] {
+  color: var(--color-muted);
+  border-style: dashed;
+  cursor: not-allowed;
+}
+
+.instruction__blocked {
+  margin: 0;
+  color: var(--color-warn);
+}
+
+.instruction__count {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--color-muted);
+}
+
+.instruction__count--over {
+  color: var(--color-danger);
+}
+
+.instruction__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.instruction__status {
+  margin: 0;
+  color: var(--color-accent);
+}
+
+.instruction__status:empty {
+  display: none;
+}
+
+.instruction__end,
+.instruction__confirm {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+}
+
+.instruction__confirm {
+  padding: 8px 12px;
+  border: 2px solid var(--color-warn);
+}
+
+.instruction__confirm p,
+.run-detail__info p {
+  margin: 0;
+}
+
+.run-detail__info .instruction__end {
+  margin-top: 8px;
+}
+
+/* Lista de indicaciones en el detalle del intento. */
+.instructions {
+  display: grid;
+  gap: 8px;
+}
+
+.instructions__list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.instructions__item {
+  display: grid;
+  gap: 4px;
+  padding: 8px 12px;
+  border-left: var(--pixel) solid var(--color-accent);
+  background: var(--color-surface-raised);
+}
+
+.instructions__meta,
+.instructions__text {
+  margin: 0;
+}
+
+.instructions__meta {
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+
+.instructions__text {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* En la conversación, lo que escribió la persona va a la derecha y con su borde. */
+.chat__entry--instruction {
+  justify-items: end;
+}
+
+.chat__bubble--user {
+  border-color: var(--color-accent);
+  background: var(--color-surface);
+}
+
+.chat__bubble--user .chat__plain {
+  margin: 0;
+}
+
+.chat__label--user {
+  color: var(--color-accent);
+}
+
+/* Habitación con la sesión esperando una indicación: luz de aviso discontinua (la continua
+   es la del permiso), nadie trabaja. */
+.room--idle {
+  border-top-color: var(--color-warn);
+  border-top-style: dashed;
+}
+
+.room--idle:hover {
+  border-color: var(--color-warn);
+}

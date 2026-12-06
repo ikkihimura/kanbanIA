@@ -5,6 +5,7 @@ use ts_rs::TS;
 
 use super::approval::{RunApproval, approvals_of_run};
 use super::event::RunEvent;
+use super::instruction::{RunInstruction, instructions_of_run};
 use super::run::{RunSummary, require_run, validate_id};
 use super::snapshot::RunSnapshot;
 use super::start::RunExecutor;
@@ -70,6 +71,10 @@ pub struct RunDetail {
     /// Cuándo se borró su salida en una limpieza (HU-025); los eventos se conservan.
     #[serde(default)]
     pub output_removed_at: Option<String>,
+    /// Indicaciones de la persona al coordinador (HU-048), de la primera a la última, con su
+    /// texto. La que no tiene `deliveredAt` está pendiente de entregar.
+    #[serde(default)]
+    pub instructions: Vec<RunInstruction>,
 }
 
 /// Detalle de un intento del proyecto (otro proyecto o inexistente → «no encontrado»). Se lee
@@ -121,6 +126,7 @@ async fn load(
     let start_request = load_start_request(conn, &run.id).await?;
     let worktree = load_worktree(conn, &run.id).await?;
     let approvals = approvals_of_run(conn, &run.id).await?;
+    let instructions = instructions_of_run(conn, &run.id).await?;
     let digest: String = Sha256::digest(snapshot.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -157,6 +163,7 @@ async fn load(
         worktree,
         approvals,
         output_removed_at,
+        instructions,
     })
 }
 

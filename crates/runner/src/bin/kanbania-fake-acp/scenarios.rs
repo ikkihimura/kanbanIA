@@ -27,6 +27,18 @@
 //! `cost_in_negotiation`, `usage_burst`, `approval_cost_limit` (HU-038; `--hold <archivo>`),
 //! `approval_race` (HU-038; `--trigger <archivo>`).
 //!
+//! HU-048 (varios turnos en una sesión): cada `session/prompt` cuenta un turno y se anota en
+//! `--log` como `turno <n>: sesión <sessionId>: <texto en una línea>`. `turns` responde a cada
+//! turno con un mensaje, un coste **acumulado** de 0,60 USD por turno (no en la variante Codex)
+//! y tokens **del turno** en la respuesta (100 de entrada, 20 de salida, 5 + 1 de caché), como
+//! los adaptadores reales. `turn_hang` termina el primer turno y en los siguientes no responde
+//! hasta `session/cancel`. `turn_approval` termina el primer turno y en los siguientes pide
+//! permiso como `approval`. `turn_late_cost` termina el turno y **después** informa 1,50 USD.
+//! `turn_cost_drop` informa 0,80 USD en el primer turno, 0,30 (menos) en el segundo y 1,20 en
+//! los siguientes.
+//! `turn_exit` termina el turno y sale. `idle_permission` termina el turno y después pide un
+//! permiso (la app debe responder `cancelled`; anota `ok:`/`mal:`).
+//!
 //! HU-038: si `session/new` trae `_meta.claudeCode.options.maxBudgetUsd` (número positivo; la
 //! única clave admitida además del aislamiento y `agents`), lo anota en `--log` como
 //! `maxBudgetUsd: <valor>`. `usage` informa coste creciente en USD (no en la variante Codex),
@@ -190,6 +202,7 @@ pub fn run(args: &[String]) -> i32 {
         codex,
         subagents: Vec::new(),
         hide_claude_auth,
+        turn: 0,
     };
     fake.note("arranque");
     if let Err(problem) = fake.check_flavor_env() {
@@ -269,6 +282,8 @@ struct Fake {
     subagents: Vec<String>,
     /// HU-039: se lanzó con `--hide-claude-auth` (Claude Code con clave de API).
     hide_claude_auth: bool,
+    /// HU-048: `session/prompt` recibidos en esta sesión.
+    turn: u32,
 }
 
 impl Fake {
@@ -861,6 +876,17 @@ impl Fake {
             return Some(WRONG_INPUT_EXIT);
         }
         eprintln!("prompt recibido: {} caracteres", text.chars().count());
+        self.turn += 1;
+        let shown: String = text
+            .chars()
+            .take(200)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        self.note(&format!(
+            "turno {}: sesión {}: {shown}",
+            self.turn,
+            params["sessionId"].as_str().unwrap_or("?")
+        ));
         if let Some(path) = &self.prompt_file
             && std::fs::write(path, text).is_err()
         {
@@ -923,6 +949,69 @@ impl Fake {
             "subagents" => self.subagents(id),
             "leak_key" => self.leak_key(id),
             "usage" => self.usage(id),
+            "turns" => self.turns(id),
+            "turn_hang" if self.turn == 1 => {
+                message_chunk("m1", "Primer turno hecho.");
+                end(id, "end_turn")
+            }
+            "turn_hang" => self.wait_cancel(id),
+            "turn_approval" if self.turn == 1 => {
+                message_chunk("m1", "Primer turno hecho.");
+                end(id, "end_turn")
+            }
+            "turn_approval" => self.approval(id),
+            "turn_cost_drop" => {
+                // Coste por turno: 0,80 → 0,30 (baja) → 1,20 USD.
+                let amount = match self.turn {
+                    1 => 0.8,
+                    2 => 0.3,
+                    _ => 1.2,
+                };
+                message_chunk(&format!("c{}", self.turn), "Turno hecho.");
+                update(
+                    json!({"sessionUpdate":"usage_update","used":1000,"size":200000,"cost":{"amount":amount,"currency":"USD"}}),
+                );
+                end(id, "end_turn")
+            }
+            "turn_exit" => {
+                // Termina el turno y el proceso muere mientras la sesión espera.
+                message_chunk("m1", "Turno hecho.");
+                end(id, "end_turn");
+                Some(0)
+            }
+            "idle_permission" => {
+                message_chunk("m1", "Turno hecho.");
+                let ended = end(id, "end_turn");
+                // Sin turno en curso: la app debe responder `cancelled`, nunca preguntar.
+                send(
+                    &json!({"jsonrpc":"2.0","id":"permiso-entre-turnos","method":"session/request_permission","params":{
+                        "sessionId": SESSION_ID,
+                        "toolCall": {"toolCallId":"h20","title":"Borrar todo","kind":"execute"},
+                        "options": [
+                            {"optionId":"permitir-1","name":"Permitir","kind":"allow_once"},
+                            {"optionId":"rechazar-1","name":"Rechazar","kind":"reject_once"}
+                        ]
+                    }}),
+                );
+                let reply = self.recv()?;
+                if reply["id"] == "permiso-entre-turnos"
+                    && reply["result"]["outcome"] == json!({"outcome":"cancelled"})
+                {
+                    self.note("ok: permiso cancelado entre turnos");
+                } else {
+                    self.note("mal: permiso entre turnos");
+                }
+                ended
+            }
+            "turn_late_cost" => {
+                message_chunk("m1", "Turno hecho.");
+                let ended = end(id, "end_turn");
+                // Después de responder: el cliente lo lee mientras la sesión espera.
+                update(
+                    json!({"sessionUpdate":"usage_update","used":9000,"size":200000,"cost":{"amount":1.5,"currency":"USD"}}),
+                );
+                ended
+            }
             "cost_limit" => self.cost_limit(),
             "cost_limit_error" => {
                 // Como el SDK de Claude Code al superar `maxBudgetUsd`: coste por encima del
@@ -1531,6 +1620,25 @@ impl Fake {
             &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{
             "inputTokens":120,"outputTokens":45,"cachedReadTokens":1000,"cachedWriteTokens":30,
             "totalTokens":1195}}}),
+        );
+        None
+    }
+
+    /// HU-048: un turno corto. El coste es el total acumulado de la sesión (0,60 USD por turno;
+    /// la variante Codex no informa coste) y los tokens de la respuesta son solo de este turno.
+    fn turns(&mut self, id: &Value) -> Option<i32> {
+        let turn = self.turn;
+        message_chunk(&format!("t{turn}"), &format!("Hecho el turno {turn}."));
+        if !self.codex {
+            update(
+                json!({"sessionUpdate":"usage_update","used":1000 * turn,"size":200000,
+                "cost":{"amount":0.6 * f64::from(turn),"currency":"USD"}}),
+            );
+        }
+        send(
+            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{
+            "inputTokens":100,"outputTokens":20,"cachedReadTokens":5,"cachedWriteTokens":1,
+            "totalTokens":126}}}),
         );
         None
     }

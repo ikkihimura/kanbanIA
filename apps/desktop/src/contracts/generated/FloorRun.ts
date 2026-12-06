@@ -20,6 +20,11 @@ waitingApproval: boolean,
  */
 cancelRequested: boolean, 
 /**
+ * El agente terminó su turno y la sesión espera una indicación de la persona (HU-048;
+ * `state` es entonces `waiting_instruction`). Sigue ocupando un hueco de concurrencia.
+ */
+waitingInstruction: boolean, 
+/**
  * Uso y coste informados hasta ahora (HU-038): totales acumulados del intento, `null` lo
  * que el agente no ha informado (nunca 0). El coste es la estimación del agente.
  */

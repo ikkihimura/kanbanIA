@@ -8,4 +8,4 @@ import type { RunUsage } from "./RunUsage";
  * Evento de un intento. Cambios de estado, uso y sesión ACP: la salida voluminosa de
  * procesos va a JSONL rotado (HU-018), nunca aquí.
  */
-export type RunEvent = { "kind": "state_changed", to: RunState, reason: string | null, } | { "kind": "usage_reported" } & RunUsage | { "kind": "acp_session" } & AcpSessionInfo | { "kind": "approval_requested", approvalId: string, sequence: number, } | { "kind": "approval_resolved", approvalId: string, outcome: ApprovalState, };
+export type RunEvent = { "kind": "state_changed", to: RunState, reason: string | null, } | { "kind": "usage_reported" } & RunUsage | { "kind": "acp_session" } & AcpSessionInfo | { "kind": "approval_requested", approvalId: string, sequence: number, } | { "kind": "approval_resolved", approvalId: string, outcome: ApprovalState, } | { "kind": "instruction_sent", number: number, sha256: string, chars: number, } | { "kind": "instruction_delivered", number: number, turn: number, } | { "kind": "turn_ended", turn: number, } | { "kind": "session_end_requested" };

@@ -3,4 +3,4 @@
 /**
  * Tipo de una línea `agent` (HU-019). Siempre `null` en los demás orígenes.
  */
-export type RunOutputKind = "message" | "thought" | "tool" | "plan" | "usage" | "permission";
+export type RunOutputKind = "message" | "thought" | "tool" | "plan" | "usage" | "permission" | "instruction";

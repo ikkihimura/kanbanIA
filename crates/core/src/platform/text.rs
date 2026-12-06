@@ -13,6 +13,36 @@ pub fn has_invisible_formatting(text: &str) -> bool {
     })
 }
 
+/// Por qué un texto de varias líneas escrito por una persona no se admite (ver
+/// [`multiline_text_problem`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextProblem {
+    /// Caracteres de control que no son salto de línea ni tabulador.
+    Control,
+    /// Formato invisible ([`has_invisible_formatting`]).
+    Invisible,
+    /// Algo con forma de secreto ([`contains_secret_like`]).
+    SecretLike,
+}
+
+/// Primer problema de un texto de varias líneas de una persona que irá a un agente: controles
+/// (salvo `\n` y `\t`), formato invisible o forma de secreto, en ese orden. `None` = admisible.
+/// La longitud y el recorte los decide quien llama.
+pub fn multiline_text_problem(text: &str) -> Option<TextProblem> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        Some(TextProblem::Control)
+    } else if has_invisible_formatting(text) {
+        Some(TextProblem::Invisible)
+    } else if contains_secret_like(text) {
+        Some(TextProblem::SecretLike)
+    } else {
+        None
+    }
+}
+
 /// `true` si el texto contiene algo con forma de token de agente de Kanban IA: `kbia_` (sin
 /// distinguir mayúsculas) seguido de al menos 8 hexadecimales. El formato lo genera
 /// `features::access` (una prueba allí comprueba que sus tokens se detectan).
@@ -94,6 +124,33 @@ fn pem_private_key(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{contains_secret_like, contains_token_like, has_invisible_formatting};
+
+    #[test]
+    fn multiline_text_reports_its_first_problem() {
+        use super::{TextProblem, multiline_text_problem};
+        assert_eq!(multiline_text_problem("línea\n\tcon sangría"), None);
+        assert_eq!(
+            multiline_text_problem("campana\u{7}"),
+            Some(TextProblem::Control)
+        );
+        assert_eq!(
+            multiline_text_problem("retorno\r"),
+            Some(TextProblem::Control)
+        );
+        assert_eq!(
+            multiline_text_problem("oculto\u{202e}"),
+            Some(TextProblem::Invisible)
+        );
+        assert_eq!(
+            multiline_text_problem("usa ghp_0123456789abcdefghijklmnopqrstuvwxyzAB"),
+            Some(TextProblem::SecretLike)
+        );
+        // El orden es fijo: control antes que invisible.
+        assert_eq!(
+            multiline_text_problem("\u{7}\u{202e}"),
+            Some(TextProblem::Control)
+        );
+    }
 
     #[test]
     fn token_like_text_is_detected() {

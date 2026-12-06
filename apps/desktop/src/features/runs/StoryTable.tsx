@@ -40,16 +40,21 @@ import {
   isActiveRun,
   runStatusLabel,
 } from "./runFormat";
+import { InstructionForm } from "./RunInstruction";
 import { useRunActivity } from "./useRunActivity";
 import { useRunChanges } from "./useRunChanges";
 import { ConnectionOffer } from "./ConnectionAssistant";
 import { WalkableRoom } from "./WalkableRoom";
 
-/** Estados en los que el intento tiene (o está a punto de tener) un proceso en marcha. */
+/**
+ * Estados en los que el intento tiene (o está a punto de tener) un proceso en marcha. Esperando
+ * una indicación (HU-048) el proceso y la sesión siguen abiertos, aunque nadie trabaje.
+ */
 const WORKING_STATES: ReadonlySet<RunState> = new Set<RunState>([
   "preparing",
   "running",
   "waiting_approval",
+  "waiting_instruction",
 ]);
 
 /**
@@ -59,6 +64,7 @@ const WORKING_STATES: ReadonlySet<RunState> = new Set<RunState>([
 const SESSION_STATES: ReadonlySet<RunState> = new Set<RunState>([
   "running",
   "waiting_approval",
+  "waiting_instruction",
 ]);
 
 const NO_CLAIMS: StoryClaim[] = [];
@@ -415,6 +421,11 @@ function RunScene({
     runDetail(loadDetail, { keepData: true });
     reloadParticipants();
   }, [runDetail, loadDetail, reloadParticipants]);
+  // Tras enviar una indicación o terminar la sesión: lista de intentos, detalle y asientos.
+  const reloadRun = useCallback(() => {
+    onPoll();
+    reload();
+  }, [onPoll, reload]);
 
   useRefreshSignal(refreshSignal, reload);
   // El intento avanzó (nuevo evento o estado): el ejecutor y los participantes pueden cambiar.
@@ -466,6 +477,23 @@ function RunScene({
     ready?.detail.startRequest?.executor.kind === "testProcess";
   const seated =
     ready !== null && !isTestProcess && seatable ? ready.view.participants : [];
+  const waiting = run.state === "waiting_instruction";
+  // El cuadro de indicaciones (HU-048) acompaña a toda sesión de agente abierta: en espera
+  // siempre (solo un agente llega a ese estado); con el turno en curso, cuando ya consta que
+  // no es el proceso de prueba.
+  const instructable =
+    waiting ||
+    (SESSION_STATES.has(run.state) && ready !== null && !isTestProcess);
+  // Indicación enviada que el agente aún no recibió: el núcleo solo admite una a la vez.
+  const pendingInstruction =
+    waiting && ready !== null
+      ? (ready.detail.instructions.find((i) => i.deliveredAt === null) ?? null)
+      : null;
+  // El turno solo tiene sentido con un agente que llegó a ejecutarse.
+  const showTurn =
+    ready !== null &&
+    !isTestProcess &&
+    (SESSION_STATES.has(run.state) || seated.length > 0);
   // El mismo agente ya está sentado como coordinador del intento en marcha: no se duplica.
   const claimShown =
     claim !== null &&
@@ -479,6 +507,7 @@ function RunScene({
         <h3 id={`${id}-run`} className="mesa__run">
           Intento #{run.number} · {runStatusLabel(run)}
         </h3>
+        {showTurn && <p className="mesa__turn">Turno {run.turn}</p>}
         {terminal && (
           <p className="mesa__note">
             Último intento, terminado: nadie trabaja ahora.
@@ -574,6 +603,15 @@ function RunScene({
           </>
         ))}
 
+      {instructable && (
+        <InstructionForm
+          projectId={projectId}
+          run={run}
+          pending={pendingInstruction}
+          onChanged={reloadRun}
+        />
+      )}
+
       {claimShown !== null && (
         <OutsideTable claim={claimShown} agents={agents} />
       )}
@@ -582,7 +620,9 @@ function RunScene({
 }
 
 function stateBadgeClass(state: RunParticipantState): string {
-  if (state === "waiting_permission") return "badge badge--warn";
+  // Ámbar: espera a la persona (un permiso o una indicación).
+  if (state === "waiting_permission" || state === "waiting_instruction")
+    return "badge badge--warn";
   if (state === "working") return "badge badge--ok";
   return "badge";
 }
@@ -614,7 +654,15 @@ function Seat({
       : head
         ? `${run.agentName} (A-${String(run.agentNumber)})`
         : role;
-  const state: RunParticipantState = terminal ? "finished" : participant.state;
+  // En espera de una indicación (HU-048) nadie trabaja, diga lo que diga la última foto: el
+  // coordinador espera y los subagentes terminaron con el turno.
+  const state: RunParticipantState = terminal
+    ? "finished"
+    : run.state === "waiting_instruction"
+      ? head
+        ? "waiting_instruction"
+        : "finished"
+      : participant.state;
   const item = useRef<HTMLLIElement>(null);
 
   return (
@@ -624,7 +672,8 @@ function Seat({
       className={`mesa__seat mesa__seat--${state}${head ? " mesa__seat--head" : ""}`}
     >
       <div className="mesa__bubble-slot">
-        {state !== "finished" && (
+        {/* Sin globo si terminó o si espera una indicación: no hay actividad que mostrar. */}
+        {state !== "finished" && state !== "waiting_instruction" && (
           <ThoughtBubble
             who={name}
             state={state}
@@ -683,7 +732,7 @@ function ThoughtBubble({
   onRemovedWithFocus,
 }: {
   who: string;
-  state: Exclude<RunParticipantState, "finished">;
+  state: Exclude<RunParticipantState, "finished" | "waiting_instruction">;
   activity: string | null;
   activityKind: RunActivityKind | null;
   /** El globo se retira mientras tenía el foco: quien lo monta decide adónde va. */

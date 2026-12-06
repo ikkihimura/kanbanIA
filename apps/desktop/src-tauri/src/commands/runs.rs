@@ -7,24 +7,25 @@
 use kanbania_core::error::{CoreError, ErrorPayload};
 use kanbania_core::features::runs::{
     self, AcpAdapterCheck, AcpAgent, CancelRunInput, CodexHomeStatus, CreateRunInput,
-    DecideApprovalInput, LocalModelCheck, NodeCandidate, NodeSearchRoots,
-    RecordWorktreeRemovalInput, RemoveRunWorktreeInput, RunApproval, RunConversationPage,
-    RunDetail, RunOutputView, RunParticipantsView, RunSettings, RunState, RunSummary, RunWorktree,
-    StartRunInput, UpdateRunSettingsInput, WaitingApproval, WorktreeChanges, WorktreeRemoval,
+    DecideApprovalInput, EndRunSessionInput, LocalModelCheck, NodeCandidate, NodeSearchRoots,
+    RecordWorktreeRemovalInput, RemoveRunWorktreeInput, RunApproval, RunChange,
+    RunConversationPage, RunDetail, RunInstruction, RunOutputView, RunParticipantsView,
+    RunSettings, RunState, RunSummary, RunWorktree, SendRunInstructionInput, StartRunInput,
+    UpdateRunSettingsInput, WaitingApproval, WorktreeChanges, WorktreeRemoval,
 };
 use kanbania_core::platform::actor::Actor;
 use kanbania_runner::acp::{node_path_env, probe_adapter};
 use kanbania_runner::supervisor::{
-    adapter_env, git_config, probe_local_model, read_run_conversation, read_run_output,
-    read_run_participants,
+    ParticipantsPhase, adapter_env, git_config, probe_local_model, read_run_conversation,
+    read_run_output, read_run_participants,
 };
 use kanbania_runner::worktree::{
     DEFAULT_GIT_TIMEOUT, RemoveOutcome, WorktreeError, WorktreeErrorKind, remove_worktree,
     worktree_status,
 };
-use tauri::State;
+use tauri::{AppHandle, Emitter, Runtime, State};
 
-use crate::run_supervisor::RunSupervisorSlot;
+use crate::run_supervisor::{RUN_CHANGE_EVENT, RunSupervisorSlot};
 use crate::storage::StorageSlot;
 
 #[tauri::command]
@@ -67,6 +68,82 @@ pub async fn decide_approval(
         .map_err(|e| e.to_payload(Some(&input.request_id)))?;
     supervisor.wake();
     Ok(approval)
+}
+
+/// Envía una indicación de la persona al coordinador de un intento que espera (HU-048). El
+/// núcleo exige `waiting_instruction`, valida el texto y lo guarda; aquí solo se despierta al
+/// supervisor para que la entregue al agente (otro turno en la misma sesión) y se avisa a la
+/// ventana. Nunca para agentes.
+#[tauri::command]
+pub async fn send_run_instruction<R: Runtime>(
+    handle: AppHandle<R>,
+    slot: State<'_, StorageSlot>,
+    supervisor: State<'_, RunSupervisorSlot>,
+    input: SendRunInstructionInput,
+) -> Result<RunInstruction, ErrorPayload> {
+    // Sin supervisor nadie la entregaría: no se registra.
+    if !supervisor.is_running().await {
+        return Err(CoreError::Validation {
+            field: "runId",
+            reason: SUPERVISOR_UNAVAILABLE.into(),
+        }
+        .to_payload(Some(&input.request_id)));
+    }
+    let store = slot.store().await?;
+    let instruction = runs::send_run_instruction(&store, &Actor::Human, &input)
+        .await
+        .map_err(|e| e.to_payload(Some(&input.request_id)))?;
+    supervisor.wake();
+    notify_run_change(&handle, &store, &input.project_id, &input.run_id).await;
+    Ok(instruction)
+}
+
+/// Termina la sesión de un intento que espera una indicación (HU-048): registra la petición y
+/// despierta al supervisor, que cierra el adaptador y deja el intento `completed`. No acepta
+/// la historia ni la mueve. Nunca para agentes.
+#[tauri::command]
+pub async fn end_run_session<R: Runtime>(
+    handle: AppHandle<R>,
+    slot: State<'_, StorageSlot>,
+    supervisor: State<'_, RunSupervisorSlot>,
+    input: EndRunSessionInput,
+) -> Result<RunSummary, ErrorPayload> {
+    // Sin supervisor nadie cerraría el adaptador ni el intento: no se registra.
+    if !supervisor.is_running().await {
+        return Err(CoreError::Validation {
+            field: "runId",
+            reason: SUPERVISOR_UNAVAILABLE.into(),
+        }
+        .to_payload(Some(&input.request_id)));
+    }
+    let store = slot.store().await?;
+    let run = runs::end_run_session(&store, &Actor::Human, &input)
+        .await
+        .map_err(|e| e.to_payload(Some(&input.request_id)))?;
+    supervisor.wake();
+    notify_run_change(&handle, &store, &input.project_id, &input.run_id).await;
+    Ok(run)
+}
+
+/// Aviso `run-change` a la ventana principal tras un cambio que no hace el supervisor (una
+/// indicación enviada, una petición de fin): solo para recargar. Si no se puede leer el intento
+/// o no hay ventana, no pasa nada.
+async fn notify_run_change<R: Runtime>(
+    handle: &AppHandle<R>,
+    store: &kanbania_core::platform::storage::Store,
+    project_id: &str,
+    run_id: &str,
+) {
+    let Ok(detail) = runs::get_run(store, project_id, run_id).await else {
+        return;
+    };
+    let change = RunChange {
+        run_ids: vec![detail.run.id],
+        story_ids: vec![detail.run.story_id],
+    };
+    if handle.emit_to("main", RUN_CHANGE_EVENT, change).is_err() {
+        eprintln!("[runs] no se pudo avisar a la ventana");
+    }
 }
 
 /// Intentos del proyecto que esperan una decisión de permiso (bandeja y tablero).
@@ -139,13 +216,17 @@ pub async fn get_run_output(
     run_id: String,
 ) -> Result<RunOutputView, ErrorPayload> {
     let store = slot.store().await?;
-    // Comprueba que el intento existe y es de este proyecto (y valida el id).
-    let run = runs::get_run(&store, &project_id, &run_id)
+    // Comprueba que el intento existe y es de este proyecto (y valida el id). De paso, las
+    // indicaciones entregadas: solo esas líneas `user` se devuelven como de la persona (HU-048).
+    let delivered: Vec<i64> = runs::list_run_instructions(&store, &project_id, &run_id)
         .await
         .map_err(|e| e.to_payload(None))?
-        .run;
+        .into_iter()
+        .filter(|instruction| instruction.delivered_at.is_some())
+        .map(|instruction| instruction.number)
+        .collect();
     let data_dir = slot.data_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || read_run_output(&data_dir, &run.id))
+    tauri::async_runtime::spawn_blocking(move || read_run_output(&data_dir, &run_id, &delivered))
         .await
         .map_err(|_| io_unavailable())?
         .map_err(|_| io_unavailable())
@@ -167,10 +248,16 @@ pub async fn get_run_participants(
         .await
         .map_err(|e| e.to_payload(None))?;
     let run = detail.run;
-    let active = matches!(run.state, RunState::Running | RunState::WaitingApproval);
+    // HU-048: entre dos turnos la sesión sigue abierta; el coordinador figura «esperando tu
+    // indicación» (no terminado) y sus subagentes, terminados.
+    let phase = match run.state {
+        RunState::Running | RunState::WaitingApproval => ParticipantsPhase::Active,
+        RunState::WaitingInstruction => ParticipantsPhase::WaitingInstruction,
+        _ => ParticipantsPhase::Ended,
+    };
     let data_dir = slot.data_dir().to_path_buf();
     let mut view = tauri::async_runtime::spawn_blocking(move || {
-        read_run_participants(&data_dir, &run.id, active)
+        read_run_participants(&data_dir, &run.id, phase)
     })
     .await
     .map_err(|_| io_unavailable())?
@@ -188,6 +275,9 @@ pub async fn get_run_participants(
 /// herramientas, plan y permisos en orden, paginados hacia atrás desde la salida guardada
 /// (`before` = `olderCursor` de la página anterior). Solo lectura y solo para la app: lo que
 /// el agente reporta es dato no confiable y nunca se expone por el servicio local ni MCP.
+/// En la del coordinador (participante 0) van además, en su sitio, las indicaciones de la
+/// persona (HU-048, tipo `instruction`): la salida guarda su número y el texto completo sale de
+/// la base.
 #[tauri::command]
 pub async fn get_run_conversation(
     slot: State<'_, StorageSlot>,
@@ -198,15 +288,16 @@ pub async fn get_run_conversation(
 ) -> Result<RunConversationPage, ErrorPayload> {
     let store = slot.store().await?;
     // Comprueba que el intento existe y es de este proyecto (y valida el id).
-    let run = runs::get_run(&store, &project_id, &run_id)
+    // Comprueba que el intento existe y es de este proyecto (y valida el id); sus indicaciones
+    // dan el texto completo de las entradas `instruction`.
+    let instructions = runs::list_run_instructions(&store, &project_id, &run_id)
         .await
-        .map_err(|e| e.to_payload(None))?
-        .run;
+        .map_err(|e| e.to_payload(None))?;
     let data_dir = slot.data_dir().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || {
+    let mut page = tauri::async_runtime::spawn_blocking(move || {
         read_run_conversation(
             &data_dir,
-            &run.id,
+            &run_id,
             participant,
             before.as_deref(),
             CONVERSATION_PAGE,
@@ -214,7 +305,11 @@ pub async fn get_run_conversation(
     })
     .await
     .map_err(|_| io_unavailable())?
-    .map_err(|_| io_unavailable())
+    .map_err(|_| io_unavailable())?;
+    // La regla (unir por número a una indicación entregada; descartar la que no lo esté) es
+    // del núcleo.
+    page.restore_instruction_texts(&instructions);
+    Ok(page)
 }
 
 /// Líneas por página de la conversación de un participante.

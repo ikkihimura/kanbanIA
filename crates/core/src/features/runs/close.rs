@@ -67,6 +67,23 @@ pub(crate) async fn interrupt_restored_runs(
     if !has_table {
         return Ok(0);
     }
+    // HU-048: la espera de una indicación es una columna de `runs` (migración 0022) que solo
+    // puede tener valor en `running` (CHECK). Si la copia ya la tiene, se vacía antes de cambiar
+    // el estado: una indicación pendiente de un intento interrumpido no se entrega nunca.
+    let has_waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('runs') \
+         WHERE name = 'waiting_instruction_since_ms')",
+    )
+    .fetch_one(&mut *restored)
+    .await?;
+    if has_waiting {
+        sqlx::query(
+            "UPDATE runs SET waiting_instruction_since_ms = NULL \
+             WHERE waiting_instruction_since_ms IS NOT NULL",
+        )
+        .execute(&mut *restored)
+        .await?;
+    }
     let active: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT id, state, last_sequence FROM runs \
          WHERE state IN ('queued', 'preparing', 'running', 'waiting_approval')",

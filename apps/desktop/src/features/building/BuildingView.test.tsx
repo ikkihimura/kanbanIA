@@ -73,6 +73,7 @@ function floorRun(fields: Partial<FloorRun> = {}): FloorRun {
     agentName: "Nombre del intento",
     waitingApproval: false,
     cancelRequested: false,
+    waitingInstruction: false,
     workingSubagentIds: [],
     workingGenericSubagents: 0,
     usage: {
@@ -471,6 +472,100 @@ describe("Edificio: foco y cancelación", () => {
       expect.stringMatching(/^#7 Listar recetas · Intento #1 · Cancelando · /),
       expect.stringMatching(/^#8 Listar recetas · Intento #1 · Cancelando · /),
     ]);
+  });
+});
+
+describe("Edificio: sesiones que esperan una indicación (HU-048)", () => {
+  it("«Espera tu indicación» con su habitación, por debajo de cancelar y del permiso, también en la lista", async () => {
+    const user = userEvent.setup();
+    const waiting = { state: "waiting_instruction", waitingInstruction: true };
+    setup([
+      floor("p1", "Recetario", {
+        runs: [
+          floorRun({ ...waiting } as Partial<FloorRun>),
+          floorRun({
+            ...waiting,
+            runId: "r2",
+            storyId: "s2",
+            storyNumber: 8,
+            cancelRequested: true,
+          } as Partial<FloorRun>),
+          floorRun({
+            runId: "r3",
+            storyId: "s3",
+            storyNumber: 9,
+            waitingInstruction: true,
+            waitingApproval: true,
+          }),
+          floorRun({ runId: "r4", storyId: "s4", storyNumber: 10 }),
+        ],
+        waitingApprovals: 1,
+      }),
+    ]);
+    const rooms = within(
+      await screen.findByRole("list", { name: /Intentos en marcha/ }),
+    ).getAllByRole("listitem");
+    const status =
+      /^(Espera tu indicación|Espera permiso|En ejecución|Cancelando)$/;
+    expect(
+      rooms.map((room) => within(room).getByText(status).textContent),
+    ).toEqual([
+      "Espera tu indicación",
+      "Cancelando",
+      "Espera permiso",
+      "En ejecución",
+    ]);
+    const first = rooms[0];
+    if (!first) throw new Error("falta la habitación");
+    expect(within(first).getByText("Espera tu indicación")).toHaveClass(
+      "badge--warn",
+    );
+    expect(rooms.map((room) => room.querySelector(".room")?.className)).toEqual(
+      [
+        "room room--idle",
+        "room room--cancelling",
+        "room room--waiting",
+        "room",
+      ],
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^#7 Listar recetas · Intento #1 · Espera tu indicación · coordinador .*Abrir su mesa$/,
+      }),
+    ).toBeVisible();
+    // Planta y resumen lo cuentan en texto (solo la que de verdad se muestra así).
+    expect(
+      screen.getByText(/· 1 espera permiso · 1 espera tu indicación ·/),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: /^Proyecto Recetario: .*1 espera tu indicación/,
+      }),
+    ).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Lista" }));
+    expect(
+      within(screen.getByRole("table"))
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual([
+      expect.stringMatching(
+        /^#7 Listar recetas · Intento #1 · Espera tu indicación · /,
+      ),
+      expect.stringMatching(/^#8 Listar recetas · Intento #1 · Cancelando · /),
+      expect.stringMatching(
+        /^#9 Listar recetas · Intento #1 · Espera permiso · /,
+      ),
+      expect.stringMatching(
+        /^#10 Listar recetas · Intento #1 · En ejecución · /,
+      ),
+    ]);
+  });
+
+  it("sin sesiones en espera el resumen no las menciona", async () => {
+    setup([floor("p1", "Recetario", { runs: [floorRun()] })]);
+    await screen.findByRole("list", { name: /Intentos en marcha/ });
+    expect(screen.queryByText(/tu indicación/)).toBeNull();
   });
 });
 

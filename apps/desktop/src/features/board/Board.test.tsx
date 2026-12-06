@@ -764,6 +764,7 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
       agentName: "Nombre del intento",
       waitingApproval: false,
       cancelRequested: false,
+      waitingInstruction: false,
       workingSubagentIds: [],
       workingGenericSubagents: 0,
       usage: {
@@ -969,6 +970,48 @@ describe("Board: indicadores de intentos en marcha (HU-035)", () => {
     ).toBeInTheDocument();
   });
 
+  it("«Espera tu indicación» (HU-048): por debajo de cancelar y del permiso, por encima de «En ejecución»", async () => {
+    mocked.getBuilding.mockResolvedValue(
+      building(
+        floorRun("s1", {
+          state: "waiting_instruction",
+          waitingInstruction: true,
+        }),
+        floorRun("s2", {
+          state: "waiting_instruction",
+          waitingInstruction: true,
+          cancelRequested: true,
+        }),
+        floorRun("s3", { waitingInstruction: true, waitingApproval: true }),
+        floorRun("s4"),
+      ),
+    );
+    renderBoard();
+    await screen.findByRole("button", { name: /^#1 Login/ });
+    await waitFor(() => {
+      expect(strip(4)).not.toBeNull();
+    });
+    const badge = (number: number) =>
+      item(number).querySelector(".card__run .badge");
+    expect(badge(1)).toHaveTextContent("Espera tu indicación");
+    expect(badge(1)).toHaveClass("badge--warn");
+    expect(badge(1)).not.toHaveClass("badge--ok");
+    expect(badge(2)).toHaveTextContent("Cancelando");
+    expect(badge(2)).not.toHaveClass("badge--warn");
+    expect(badge(3)).toHaveTextContent("Espera permiso");
+    expect(badge(4)).toHaveTextContent("En ejecución");
+    // La frase completa lo dice y se anuncia al enfocar la tarjeta.
+    expect(
+      within(item(1)).getByText(
+        /^Intento #2 espera tu indicación: Ada \(A-1\)\. Coste estimado/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^#1 Login/ }),
+    ).toHaveAccessibleDescription(/^Intento #2 espera tu indicación/);
+    expect(item(1)).not.toHaveTextContent("En ejecución");
+  });
+
   it("un aviso actualiza los indicadores sin recargar el tablero ni volver a montar las tarjetas", async () => {
     vi.useFakeTimers();
     mocked.getBuilding.mockResolvedValue(building(floorRun("s1")));
@@ -1171,6 +1214,7 @@ describe("Board: coste estimado en la franja del intento (HU-038)", () => {
       agentName: "Jean Claude",
       waitingApproval: false,
       cancelRequested: false,
+      waitingInstruction: false,
       workingSubagentIds: [],
       workingGenericSubagents: 0,
       usage: {

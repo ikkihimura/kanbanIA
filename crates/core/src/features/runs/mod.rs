@@ -34,6 +34,9 @@
 //! - Aprobaciones (HU-020, `approval`): peticiones de permiso del agente que decide una persona
 //!   una sola vez (permitir una vez o rechazar), con caducidad, y que el supervisor entrega en
 //!   una transacción que vuelve a comprobar el intento. Cancelar o terminar las cierra.
+//! - Indicaciones (HU-048, `instruction`): un intento con agente es una sesión de varios
+//!   turnos. Al terminar un turno queda en `waiting_instruction` (en la base, `running` con
+//!   `waiting_instruction_since_ms`); una persona envía otra indicación o termina la sesión.
 //! - Nada de esto se expone a agentes (servicio local o MCP).
 
 mod acp_session;
@@ -45,6 +48,7 @@ mod event;
 mod execution_views;
 mod get;
 mod git_head;
+mod instruction;
 mod list;
 mod local_model;
 mod node;
@@ -81,6 +85,12 @@ pub use execution_views::{
 pub use get::{
     MAX_DETAIL_EVENTS, RunDetail, RunEventRecord, RunStartRequest, get_run, run_snapshot_subagents,
 };
+pub use instruction::{
+    AwaitingInstruction, DeliveredInstruction, EndRunSessionInput, IdleClose,
+    MAX_INSTRUCTION_CHARS, MAX_RUN_TURNS, RunInstruction, SendRunInstructionInput, SessionStep,
+    TurnBoundary, TurnEndKind, TurnStart, await_instruction, begin_turn, close_idle_session,
+    end_run_session, list_run_instructions, next_instruction, send_run_instruction,
+};
 pub use list::list_story_runs;
 pub use local_model::{
     CODEX_LOCAL_HOME_DIR, LocalModelCheck, LocalModelEndpoint, LocalModelProbe, LocalModelStatus,
@@ -99,9 +109,10 @@ pub use retention::{
 pub use run::{RunState, RunSummary, RunUsage};
 pub use settings::{
     CostLimitChange, MAX_ADAPTER_PATH_CHARS, MAX_CONCURRENCY, MAX_COST_LIMIT_USD_MICROS,
-    MAX_RETENTION_DAYS, MAX_TIMEOUT_MINUTES, MIN_CONCURRENCY, MIN_COST_LIMIT_USD_MICROS,
-    MIN_RETENTION_DAYS, MIN_TIMEOUT_MINUTES, RunSettings, TextChange, UpdateRunSettingsInput,
-    check_adapter_path, check_node_path, get_run_settings, update_run_settings,
+    MAX_IDLE_MINUTES, MAX_RETENTION_DAYS, MAX_TIMEOUT_MINUTES, MIN_CONCURRENCY,
+    MIN_COST_LIMIT_USD_MICROS, MIN_IDLE_MINUTES, MIN_RETENTION_DAYS, MIN_TIMEOUT_MINUTES,
+    RunSettings, TextChange, UpdateRunSettingsInput, check_adapter_path, check_node_path,
+    get_run_settings, update_run_settings,
 };
 pub use snapshot::{
     MAX_RUN_SUBAGENTS, MAX_SUBAGENT_HANDLE_CHARS, RunSnapshot, SNAPSHOT_SCHEMA_VERSION,

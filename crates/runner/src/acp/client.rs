@@ -124,6 +124,23 @@ enum Woke {
     Roster,
 }
 
+/// Qué terminó la espera entre dos turnos ([`AcpClient::idle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleEnd {
+    /// Quien llama pidió volver a mirar (un aviso o su sondeo).
+    Woken,
+    /// Se cumplió el plazo de inactividad.
+    Elapsed,
+}
+
+/// Qué hacer tras atender una línea del agente.
+enum Handled {
+    /// Seguir leyendo.
+    Continue,
+    /// Llegó la respuesta a la petición que se esperaba.
+    Response(Result<Value, RpcError>),
+}
+
 /// Por qué terminó una espera.
 enum Wait {
     Cancel,
@@ -148,6 +165,9 @@ pub struct AcpClient {
     required_mode: Option<String>,
     /// Se envió `session/cancel`: los permisos se responden `cancelled`.
     cancelling: bool,
+    /// Entre dos turnos (HU-048): no hay turno en curso, así que un permiso que llegue se
+    /// responde `cancelled`.
+    between_turns: bool,
     normalizer: Normalizer,
     /// Cancelación y plazo de la fase en curso: una escritura bloqueada compite con ellos.
     write_cancel: Option<CancelToken>,
@@ -192,6 +212,7 @@ impl AcpClient {
             session_id: None,
             required_mode: None,
             cancelling: false,
+            between_turns: false,
             normalizer: Normalizer::default(),
             write_cancel: None,
             write_deadline: None,
@@ -224,8 +245,10 @@ impl AcpClient {
         self.usage.subscribe()
     }
 
-    /// El coste informado alcanzó el tope de gasto.
-    fn over_cost_limit(&self) -> bool {
+    /// El coste informado alcanzó el tope de gasto del intento (HU-038). El coste es un total
+    /// acumulado de la sesión, así que vale para la suma de los turnos (HU-048): quien llama lo
+    /// consulta antes de entregar otra indicación.
+    pub fn over_cost_limit(&self) -> bool {
         match self.cost_limit {
             None => false,
             Some(_) if self.cost_excessive => true,
@@ -237,14 +260,24 @@ impl AcpClient {
         }
     }
 
-    /// Guarda los tokens de una respuesta a `session/prompt` (lo que no venga no cambia).
+    /// Suma los tokens de una respuesta a `session/prompt` a los totales de la sesión (lo que no
+    /// venga no cambia). El `usage` de la respuesta es **del turno** (así lo informan
+    /// `claude-agent-acp` 0.107.0, que reinicia su acumulador al activar cada turno, y
+    /// `codex-acp` 2.5.0, que resta el total del hilo al empezar el prompt): con varios turnos
+    /// (HU-048) el total del intento es la suma. Cada respuesta se cuenta una vez (hay una por
+    /// `session/prompt`). El total nunca baja.
     fn note_tokens(&self, result: &Value) {
         let tokens = tokens_of_prompt_result(result);
+        let add = |total: Option<i64>, turn: Option<i64>| match (total, turn) {
+            (total, None) => total,
+            (None, Some(turn)) => Some(turn),
+            (Some(total), Some(turn)) => Some(total.saturating_add(turn)),
+        };
         self.usage.send_if_modified(|usage| {
             let before = *usage;
-            usage.input_tokens = tokens.input_tokens.or(usage.input_tokens);
-            usage.output_tokens = tokens.output_tokens.or(usage.output_tokens);
-            usage.cached_input_tokens = tokens.cached_input_tokens.or(usage.cached_input_tokens);
+            usage.input_tokens = add(usage.input_tokens, tokens.input_tokens);
+            usage.output_tokens = add(usage.output_tokens, tokens.output_tokens);
+            usage.cached_input_tokens = add(usage.cached_input_tokens, tokens.cached_input_tokens);
             *usage != before
         });
     }
@@ -593,7 +626,9 @@ impl AcpClient {
         })
     }
 
-    /// `session/prompt` con un único bloque `text`. `Ok` = `stopReason: end_turn` o el agente se
+    /// `session/prompt` con un único bloque `text`. Se puede llamar varias veces en la misma
+    /// sesión (HU-048: un turno por llamada; `deadline` es el plazo de **este** turno). `Ok` =
+    /// `stopReason: end_turn` o el agente se
     /// detuvo tras un rechazo que termina el turno ([`TurnEnd`]). La
     /// cancelación y el tiempo máximo envían `session/cancel` y esperan la respuesta un tiempo
     /// acotado; después devuelven [`AcpStop::Cancelled`] o [`AcpStop::TimedOut`] (quien llama
@@ -614,6 +649,10 @@ impl AcpClient {
         });
         self.write_cancel = Some(cancel.clone());
         self.write_deadline = Some(deadline);
+        // Cada turno empieza limpio: un rechazo que terminó un turno anterior no explica un
+        // `cancelled` de este.
+        self.turn_ending_reply = false;
+        self.between_turns = false;
         if let Err(failure) = self
             .send(&jsonrpc::request(id, "session/prompt", params))
             .await
@@ -930,68 +969,161 @@ impl AcpClient {
                     line = self.reader.next_line() => Woke::Line(line),
                 }
             };
-            let line = match line {
-                Woke::Roster => {
-                    self.sync_participants().await;
-                    continue;
-                }
-                Woke::Answer(Some(answer)) => {
-                    self.on_answer(answer).await;
-                    continue;
-                }
-                Woke::Answer(None) => {
-                    // Quien decidía ya no está: nada pendiente se puede aplicar.
-                    self.permissions = None;
-                    self.answer_all_cancelled("no hay quien decida").await;
-                    continue;
-                }
-                Woke::Line(line) => line,
-            };
-            let line = match line {
-                ReadLine::Line(line) => line,
-                ReadLine::Eof => {
-                    self.system("El agente cerró su salida (o terminó) antes de responder.")
-                        .await;
-                    return Err(Wait::Failed(AcpFailure::Disconnected));
-                }
-                ReadLine::TooLong => {
-                    self.system("El agente envió una línea de más de 1 MiB: no es ACP válido.")
-                        .await;
-                    return Err(Wait::Failed(AcpFailure::Protocol));
-                }
-            };
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
+            match self.on_woke(line, Some(id), cancel.is_some()).await? {
+                Handled::Continue => {}
+                Handled::Response(result) => return Ok(result),
             }
-            let Some(message) = jsonrpc::parse(&line) else {
-                self.system("El agente envió una línea que no es un mensaje JSON-RPC 2.0 válido.")
+        }
+    }
+
+    /// Atiende lo que despertó una espera: una foto aplazada, una respuesta de quien decide o
+    /// una línea del agente. `expected` = id de la petición cuya respuesta se espera (`None`
+    /// entre dos turnos: cualquier respuesta es entonces un error de protocolo). Con
+    /// `watch_cost`, un coste por encima del tope detiene la espera ([`Wait::CostLimit`]).
+    async fn on_woke(
+        &mut self,
+        woke: Woke,
+        expected: Option<u64>,
+        watch_cost: bool,
+    ) -> Result<Handled, Wait> {
+        let line = match woke {
+            Woke::Roster => {
+                self.sync_participants().await;
+                return Ok(Handled::Continue);
+            }
+            Woke::Answer(Some(answer)) => {
+                self.on_answer(answer).await;
+                return Ok(Handled::Continue);
+            }
+            Woke::Answer(None) => {
+                // Quien decidía ya no está: nada pendiente se puede aplicar.
+                self.permissions = None;
+                self.answer_all_cancelled("no hay quien decida").await;
+                return Ok(Handled::Continue);
+            }
+            Woke::Line(line) => line,
+        };
+        let line = match line {
+            ReadLine::Line(line) => line,
+            ReadLine::Eof => {
+                self.system(if expected.is_some() {
+                    "El agente cerró su salida (o terminó) antes de responder."
+                } else {
+                    "El agente cerró su salida (o terminó) mientras la sesión esperaba una \
+                     indicación."
+                })
+                .await;
+                return Err(Wait::Failed(AcpFailure::Disconnected));
+            }
+            ReadLine::TooLong => {
+                self.system("El agente envió una línea de más de 1 MiB: no es ACP válido.")
                     .await;
                 return Err(Wait::Failed(AcpFailure::Protocol));
+            }
+        };
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Handled::Continue);
+        }
+        let Some(message) = jsonrpc::parse(&line) else {
+            self.system("El agente envió una línea que no es un mensaje JSON-RPC 2.0 válido.")
+                .await;
+            return Err(Wait::Failed(AcpFailure::Protocol));
+        };
+        match message {
+            Incoming::Response { id: got, result } if Some(got) == expected => {
+                return Ok(Handled::Response(result));
+            }
+            Incoming::Response { .. } => {
+                self.system("El agente respondió a una petición que la app no hizo.")
+                    .await;
+                return Err(Wait::Failed(AcpFailure::Protocol));
+            }
+            Incoming::Request { id, method, params } => {
+                self.on_request(&id, &method, &params).await;
+            }
+            Incoming::Notification { method, params } => {
+                if let Some(failure) = self.on_notification(&method, &params).await {
+                    return Err(Wait::Failed(failure));
+                }
+                // HU-038: una sola vez, y nunca mientras ya se cancela el turno.
+                if watch_cost && !self.cancelling && !self.cost_limit_hit && self.over_cost_limit()
+                {
+                    self.cost_limit_hit = true;
+                    return Err(Wait::CostLimit);
+                }
+            }
+        }
+        Ok(Handled::Continue)
+    }
+
+    /// Espera entre dos turnos de la misma sesión (HU-048), con el agente vivo: sigue leyendo lo
+    /// que envíe (sus notificaciones se registran como siempre; una petición de permiso se
+    /// responde `cancelled`, porque no hay turno en curso; una respuesta que nadie espera es un
+    /// error de protocolo) hasta que `wake` termina ([`IdleEnd::Woken`]: quien llama vuelve a
+    /// mirar si hay una indicación) o llega `until` ([`IdleEnd::Elapsed`]: inactividad). No tiene
+    /// plazo de turno: el proceso no muere por esperar.
+    ///
+    /// `Err`: cancelación ([`AcpStop::Cancelled`]), el agente cerró su salida o envió algo no
+    /// válido ([`AcpStop::Failed`]), o informó un coste que alcanza el tope de gasto
+    /// ([`AcpStop::CostLimitReached`]). En todos, quien llama cierra el proceso.
+    pub async fn idle<F>(
+        &mut self,
+        wake: F,
+        until: Instant,
+        cancel: &mut CancelToken,
+    ) -> Result<IdleEnd, AcpStop>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        if cancel.is_cancelled() {
+            return Err(AcpStop::Cancelled);
+        }
+        self.between_turns = true;
+        // Las respuestas a peticiones del agente se escriben aunque no haya turno.
+        self.write_cancel = Some(cancel.clone());
+        self.write_deadline = None;
+        tokio::pin!(wake);
+        loop {
+            let woke = {
+                let due = self.roster_due;
+                let roster_due = async {
+                    match due {
+                        Some(at) => sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let answer = async {
+                    match self.permissions.as_mut() {
+                        Some(bridge) => bridge.answers.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(AcpStop::Cancelled),
+                    () = &mut wake => return Ok(IdleEnd::Woken),
+                    () = sleep_until(until) => return Ok(IdleEnd::Elapsed),
+                    answer = answer => Woke::Answer(answer),
+                    () = roster_due => Woke::Roster,
+                    line = self.reader.next_line() => Woke::Line(line),
+                }
             };
-            match message {
-                Incoming::Response { id: got, result } if got == id => return Ok(result),
-                Incoming::Response { .. } => {
-                    self.system("El agente respondió a una petición que la app no hizo.")
-                        .await;
-                    return Err(Wait::Failed(AcpFailure::Protocol));
+            // También entre turnos se vigila el tope de gasto (M-2): si el agente informa un
+            // coste que lo alcanza con la sesión esperando, la sesión se cierra como durante un
+            // turno (no hay turno que cancelar: quien llama mata el árbol).
+            match self.on_woke(woke, None, true).await {
+                Ok(_) => {}
+                Err(Wait::Cancel) => return Err(AcpStop::Cancelled),
+                Err(Wait::CostLimit) => {
+                    self.system(
+                        "El coste estimado que informa el agente alcanzó el tope de gasto del \
+                         intento con la sesión esperando una indicación: se cierra.",
+                    )
+                    .await;
+                    return Err(AcpStop::CostLimitReached);
                 }
-                Incoming::Request { id, method, params } => {
-                    self.on_request(&id, &method, &params).await;
-                }
-                Incoming::Notification { method, params } => {
-                    if let Some(failure) = self.on_notification(&method, &params).await {
-                        return Err(Wait::Failed(failure));
-                    }
-                    // HU-038: una sola vez, y nunca mientras ya se cancela el turno.
-                    if cancel.is_some()
-                        && !self.cancelling
-                        && !self.cost_limit_hit
-                        && self.over_cost_limit()
-                    {
-                        self.cost_limit_hit = true;
-                        return Err(Wait::CostLimit);
-                    }
-                }
+                Err(Wait::Deadline | Wait::PhaseTimeout) => return Err(AcpStop::TimedOut),
+                Err(Wait::Failed(failure)) => return Err(AcpStop::Failed(failure)),
             }
         }
     }
@@ -1050,13 +1182,23 @@ impl AcpClient {
         } else {
             ""
         };
-        let immediate = match (self.cancelling, &reject_once, &self.permissions) {
+        let immediate = match (
+            self.cancelling || self.between_turns,
+            &reject_once,
+            &self.permissions,
+        ) {
             (true, _, _) => Some((
                 cancelled,
                 false,
-                format!(
-                    "Permiso pedido para «{title}»: respondido como cancelado (se estaba cancelando el turno)."
-                ),
+                if self.between_turns && !self.cancelling {
+                    format!(
+                        "Permiso pedido para «{title}»: respondido como cancelado (no hay un turno en curso)."
+                    )
+                } else {
+                    format!(
+                        "Permiso pedido para «{title}»: respondido como cancelado (se estaba cancelando el turno)."
+                    )
+                },
             )),
             (false, None, _) => {
                 out.push(Out::System(
@@ -1356,11 +1498,9 @@ impl AcpClient {
         match cost_of_update(update) {
             CostReading::Absent => {}
             CostReading::Usd(micros) => {
-                self.usage.send_if_modified(|usage| {
-                    let changed = usage.cost_usd_micros != Some(micros);
-                    usage.cost_usd_micros = Some(micros);
-                    changed
-                });
+                // M-1: el coste vigilado es el máximo visto en la sesión (nunca baja).
+                self.usage
+                    .send_if_modified(|usage| usage.raise_cost(micros));
             }
             CostReading::Excessive => {
                 self.cost_excessive = true;

@@ -14,6 +14,9 @@
 //!
 //! Flujo: `next_dispatchable` → `begin_dispatch` (`queued` → `preparing` o `failed`) → crear
 //! worktree en disco → `record_worktree` → lanzar el proceso → `mark_running` → `finish_run`.
+//! Con un agente (HU-048), entre `mark_running` y `finish_run` la sesión puede tener varios
+//! turnos: `await_instruction` al terminar cada uno, `next_instruction` mientras espera y
+//! `begin_turn` al entregar la indicación de la persona (módulo `instruction`).
 //! En paralelo, `pending_cancellations` dice qué árboles matar. Al arrancar el host (antes del
 //! supervisor) y al salir: `interrupt_unverifiable_runs` y `void_start_requests`.
 
@@ -24,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sqlx::SqliteConnection;
 
 use super::approval::close_orphaned_approvals;
+use super::instruction::MAX_RUN_TURNS;
 use super::local_model::LocalModelTarget;
 use super::run::{RunState, RunSummary, require_run_any, transition, validate_id};
 use super::runnable::ensure_runnable;
@@ -149,7 +153,8 @@ pub struct Dispatch {
     pub worktree_path: PathBuf,
     /// Ejecutor elegido al pedir el inicio.
     pub executor: DispatchExecutor,
-    /// Tiempo máximo leído de la configuración al despachar.
+    /// Tiempo máximo leído de la configuración al despachar. Con un agente (HU-048) es el
+    /// plazo de **cada turno** de la sesión; con el proceso de prueba, el del proceso.
     pub timeout_minutes: i64,
     /// Tope de gasto del intento (HU-038) en millonésimas de dólar, fijado al crearlo; `None`
     /// = sin tope. El supervisor lo compara con el coste estimado que informa el agente.
@@ -374,16 +379,6 @@ pub enum RunOutcome {
     /// El proceso terminó con este código: 0 → `completed` (no acepta la historia ni la
     /// mueve); otro → `failed` («Terminó con código n.»).
     Exited { code: i32 },
-    /// ACP: el agente respondió `stopReason: end_turn` → `completed` («El agente terminó su
-    /// turno.»). No acepta la historia ni la mueve; es lo que el agente reporta, no una
-    /// verificación. Después el supervisor cierra el adaptador y mata su árbol: su código de
-    /// salida ya no dice nada del resultado.
-    AgentEndedTurn,
-    /// ACP (Codex, HU-021): el agente detuvo el turno él mismo justo después de que la app
-    /// rechazara un permiso (por decisión de una persona o por caducidad); Codex no tiene
-    /// «rechazar y seguir» para las ediciones → `completed` («El agente detuvo su turno tras un
-    /// permiso rechazado.»). Igual que `AgentEndedTurn`, no acepta ni mueve la historia.
-    AgentStoppedAfterRejection,
     /// Lo terminó una señal que no envió el supervisor → `failed`.
     Signaled { signal: Option<i32> },
     /// Superó el tiempo máximo y el supervisor mató su árbol → `failed`.
@@ -396,7 +391,20 @@ pub enum RunOutcome {
     /// HU-038: el coste estimado que informó el agente alcanzó el tope de gasto del intento y el
     /// supervisor detuvo el turno (o el agente lo cortó por su presupuesto) → `failed` («Alcanzó
     /// el tope de gasto de N USD…»). El tope lo lee el núcleo del intento, nunca del agente.
+    /// Desde HU-048 también si el coste ya alcanzaba el tope al ir a entregar una indicación
+    /// (el tope vale para la suma de los turnos).
     CostLimitReached,
+    /// HU-048: una persona pidió terminar la sesión mientras esperaba una indicación
+    /// (`end_run_session`) y el supervisor cerró el adaptador → `completed` («La persona terminó
+    /// la sesión.»). Sin petición registrada → `validation`. No acepta la historia ni la mueve.
+    SessionEndedByPerson,
+    /// HU-048: terminó el último turno admitido ([`MAX_RUN_TURNS`]) → `completed` («Sesión
+    /// cerrada al alcanzar el máximo de 20 turnos.»). El núcleo lo comprueba con su recuento:
+    /// con menos turnos → `validation`. El cierre por inactividad no pasa por aquí: lo decide
+    /// `close_idle_session` con el reloj del núcleo. Tampoco el fin normal de un turno: desde
+    /// HU-048 un turno que termina deja la sesión esperando (`await_instruction`), así que ya
+    /// no existen los resultados «el agente terminó su turno».
+    TurnLimitReached,
 }
 
 /// Por qué se interrumpen los intentos no verificables.
@@ -885,8 +893,16 @@ pub async fn mark_running(
             Box::pin(async move {
                 let now = clock.now_ms();
                 let run = require_run_any(conn, &run_id).await?;
-                if run.state == RunState::Preparing && load_worktree(conn, &run.id).await?.is_none()
-                {
+                // Solo desde `preparing`: la máquina de estados admite volver a `running` desde
+                // las esperas (permiso, indicación), pero eso lo hacen `approval` e
+                // `instruction` con sus reglas, nunca esta función.
+                if run.state != RunState::Preparing {
+                    return Err(CoreError::InvalidRunTransition {
+                        from: run.state.label(),
+                        to: RunState::Running.label(),
+                    });
+                }
+                if load_worktree(conn, &run.id).await?.is_none() {
                     return Err(CoreError::Validation {
                         field: "runId",
                         reason: "El intento no tiene worktree registrado.".into(),
@@ -921,14 +937,6 @@ pub async fn finish_run(
                 let now = clock.now_ms();
                 let run = require_run_any(conn, &run_id).await?;
                 let (to, reason) = match outcome {
-                    RunOutcome::AgentEndedTurn => (
-                        RunState::Completed,
-                        "El agente terminó su turno.".to_owned(),
-                    ),
-                    RunOutcome::AgentStoppedAfterRejection => (
-                        RunState::Completed,
-                        "El agente detuvo su turno tras un permiso rechazado.".to_owned(),
-                    ),
                     RunOutcome::Exited { code: 0 } => {
                         (RunState::Completed, "Terminó con código 0.".to_owned())
                     }
@@ -966,6 +974,36 @@ pub async fn finish_run(
                         RunState::Failed,
                         cost_limit_reason(run.cost_limit_usd_micros),
                     ),
+                    RunOutcome::SessionEndedByPerson => {
+                        if run.end_requested_at.is_none() {
+                            return Err(CoreError::Validation {
+                                field: "runId",
+                                reason: "El intento no tiene una petición de fin de sesión.".into(),
+                            });
+                        }
+                        (
+                            RunState::Completed,
+                            "La persona terminó la sesión.".to_owned(),
+                        )
+                    }
+                    RunOutcome::TurnLimitReached => {
+                        if run.turn < MAX_RUN_TURNS {
+                            return Err(CoreError::Validation {
+                                field: "runId",
+                                reason: format!(
+                                    "La sesión va por el turno {} de {MAX_RUN_TURNS}: no ha \
+                                     alcanzado el máximo.",
+                                    run.turn
+                                ),
+                            });
+                        }
+                        (
+                            RunState::Completed,
+                            format!(
+                                "Sesión cerrada al alcanzar el máximo de {MAX_RUN_TURNS} turnos."
+                            ),
+                        )
+                    }
                 };
                 transition(conn, &run, to, Some(&reason), now).await?;
                 require_run_any(conn, &run.id).await
@@ -981,25 +1019,28 @@ pub async fn pending_cancellations(
     token: &SupervisorToken,
 ) -> Result<Vec<PendingCancellation>, CoreError> {
     token.check(store)?;
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT id, project_id, state FROM runs WHERE cancel_requested_at_ms IS NOT NULL \
+    // `running` incluye la espera de una indicación (HU-048), que se guarda con ese estado.
+    let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT id, project_id, state, waiting_instruction_since_ms IS NOT NULL FROM runs \
+         WHERE cancel_requested_at_ms IS NOT NULL \
          AND state IN ('preparing', 'running', 'waiting_approval') \
          ORDER BY cancel_requested_at_ms",
     )
     .fetch_all(store.reader())
     .await?;
     rows.into_iter()
-        .map(|(run_id, project_id, state)| {
+        .map(|(run_id, project_id, state, waiting_instruction)| {
             Ok(PendingCancellation {
                 run_id,
                 project_id,
-                state: RunState::parse(&state)?,
+                state: RunState::from_stored(&state, waiting_instruction)?,
             })
         })
         .collect()
 }
 
-/// Marca `interrupted` todo intento en `preparing`, `running` o `waiting_approval` (no
+/// Marca `interrupted` todo intento en `preparing`, `running` (también el que espera una
+/// indicación, HU-048, que se guarda como `running`) o `waiting_approval` (no
 /// verificable: no hay proceso que el supervisor actual conozca), en una sola transacción
 /// `BEGIN IMMEDIATE` y con la transición normal. Los `queued` no se tocan. Nunca relanza nada.
 ///

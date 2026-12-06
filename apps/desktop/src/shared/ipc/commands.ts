@@ -26,6 +26,9 @@ import type { ApiKeyStatus } from "../../contracts/generated/ApiKeyStatus";
 import type { NodeCandidate } from "../../contracts/generated/NodeCandidate";
 import type { CancelRunInput } from "../../contracts/generated/CancelRunInput";
 import type { DecideApprovalInput } from "../../contracts/generated/DecideApprovalInput";
+import type { EndRunSessionInput } from "../../contracts/generated/EndRunSessionInput";
+import type { RunInstruction } from "../../contracts/generated/RunInstruction";
+import type { SendRunInstructionInput } from "../../contracts/generated/SendRunInstructionInput";
 import type { RunApproval } from "../../contracts/generated/RunApproval";
 import type { WaitingApproval } from "../../contracts/generated/WaitingApproval";
 import type { CreateRunInput } from "../../contracts/generated/CreateRunInput";
@@ -660,6 +663,34 @@ export function listWaitingApprovals(
   projectId: string,
 ): Promise<WaitingApproval[]> {
   return call("list_waiting_approvals", { projectId });
+}
+
+// --- indicaciones al coordinador (HU-048) ---
+
+/**
+ * Envía una indicación de la persona al coordinador de un intento que espera
+ * (`waiting_instruction`): el supervisor la entrega como otro turno de la misma sesión. El
+ * texto admite de 1 a 4 000 caracteres (tras recortar), sin secretos ni caracteres invisibles
+ * (si no, `validation` en `text`). Si el intento no está esperando, ya hay una indicación
+ * pendiente de entregar o se pidió cancelarlo o terminar la sesión, devuelve
+ * `instruction_closed` (recuperable: el mensaje dice por qué). Mantén el mismo `requestId` al
+ * reintentar el mismo envío.
+ */
+export function sendRunInstruction(
+  input: SendRunInstructionInput,
+): Promise<RunInstruction> {
+  return call("send_run_instruction", { input });
+}
+
+/**
+ * Termina la sesión de un intento que espera una indicación: registra la petición
+ * (`endRequestedAt`) y el supervisor cierra el adaptador; el intento pasa a `completed` («La
+ * persona terminó la sesión.»). No acepta la historia ni la mueve. Fuera de la espera (o con
+ * una cancelación pedida) devuelve `instruction_closed`. Mantén el mismo `requestId` al
+ * reintentar.
+ */
+export function endRunSession(input: EndRunSessionInput): Promise<RunSummary> {
+  return call("end_run_session", { input });
 }
 
 /** Nombre del evento emitido por el host (`RUN_CHANGE_EVENT` en run_supervisor.rs). */

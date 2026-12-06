@@ -459,7 +459,7 @@ async fn ending_the_run_closes_open_requests_but_keeps_delivered_ones() {
         .unwrap();
     f.resolve(&delivered).await;
     let pending = f.request(&run, "Write b.txt").await;
-    let ended = finish_run(&f.store, &f.token, &run.id, RunOutcome::AgentEndedTurn)
+    let ended = finish_run(&f.store, &f.token, &run.id, RunOutcome::Exited { code: 0 })
         .await
         .unwrap();
     assert_eq!(ended.state, RunState::Completed);
@@ -655,7 +655,7 @@ async fn restarting_the_app_interrupts_the_run_and_closes_its_requests() {
 async fn a_request_needs_a_running_run() {
     let f = Fixture::new().await;
     let run = f.running("Terminado").await;
-    finish_run(&f.store, &f.token, &run.id, RunOutcome::AgentEndedTurn)
+    finish_run(&f.store, &f.token, &run.id, RunOutcome::Exited { code: 0 })
         .await
         .unwrap();
     assert_eq!(

@@ -9,9 +9,16 @@ export type RunSettings = {
  */
 maxConcurrency: number, 
 /**
- * Tiempo máximo de un proceso en minutos (1..240; por defecto 30).
+ * Tiempo máximo en minutos (1..240; por defecto 30). Con un agente es el plazo de **cada
+ * turno** de la sesión (HU-048: cada turno estrena plazo; la espera entre turnos la limita
+ * `idleMinutes`); con el proceso de prueba, el del proceso.
  */
 timeoutMinutes: number, 
+/**
+ * Minutos que una sesión espera una indicación de la persona antes de cerrarse sola
+ * (HU-048; 1..120; por defecto 10).
+ */
+idleMinutes: number, 
 /**
  * Ruta absoluta del ejecutable del adaptador de Claude Code (`claude-agent-acp`), tal como
  * la escribió la persona; `null` = no configurado. Ruta local: nunca para agentes.

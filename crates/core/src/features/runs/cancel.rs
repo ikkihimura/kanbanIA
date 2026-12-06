@@ -34,7 +34,7 @@ struct Payload<'a> {
 /// original). Una transacción `BEGIN IMMEDIATE`:
 ///
 /// - `queued` (sin proceso) → `cancelled` directamente, con su evento;
-/// - `preparing`, `running` o `waiting_approval` → registra una **petición de cancelación**
+/// - `preparing`, `running`, `waiting_approval` o `waiting_instruction` → registra una **petición de cancelación**
 ///   (`cancelRequestedAt`) y el intento sigue en su estado: el supervisor mata el árbol de
 ///   procesos y registra `cancelled` (`finish_run` con `RunOutcome::Cancelled`). Pedirlo otra
 ///   vez no cambia nada (conserva la primera petición);
@@ -74,7 +74,11 @@ pub(super) async fn cancel_or_request(
 ) -> Result<(), CoreError> {
     match run.state {
         RunState::Queued => transition(conn, run, RunState::Cancelled, Some(reason), now).await,
-        RunState::Preparing | RunState::Running | RunState::WaitingApproval => {
+        // En `waiting_instruction` (HU-048) el adaptador sigue vivo: también es una petición.
+        RunState::Preparing
+        | RunState::Running
+        | RunState::WaitingApproval
+        | RunState::WaitingInstruction => {
             // La primera petición manda: repetirla no cambia el motivo ni la hora.
             sqlx::query(
                 "UPDATE runs SET cancel_requested_at_ms = ?, cancel_reason = ?, updated_at_ms = ? \

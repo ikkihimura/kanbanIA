@@ -96,6 +96,8 @@ pub fn register_commands<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             commands::runs::create_run,
             commands::runs::cancel_run,
             commands::runs::decide_approval,
+            commands::runs::send_run_instruction,
+            commands::runs::end_run_session,
             commands::runs::list_waiting_approvals,
             commands::runs::list_story_runs,
             commands::runs::get_run,

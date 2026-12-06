@@ -19,6 +19,11 @@ pub enum RunState {
     Preparing,
     Running,
     WaitingApproval,
+    /// HU-048: el agente terminó un turno y la sesión sigue abierta esperando una indicación de
+    /// la persona (o que termine la sesión). En la base el estado guardado sigue siendo
+    /// `running` con `waiting_instruction_since_ms` no nula: se deriva al leer
+    /// ([`RunState::from_stored`]) y se traduce al escribir ([`RunState::stored`]).
+    WaitingInstruction,
     Completed,
     Failed,
     Cancelled,
@@ -26,11 +31,12 @@ pub enum RunState {
 }
 
 impl RunState {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Queued,
         Self::Preparing,
         Self::Running,
         Self::WaitingApproval,
+        Self::WaitingInstruction,
         Self::Completed,
         Self::Failed,
         Self::Cancelled,
@@ -43,6 +49,7 @@ impl RunState {
             Self::Preparing => "preparing",
             Self::Running => "running",
             Self::WaitingApproval => "waiting_approval",
+            Self::WaitingInstruction => "waiting_instruction",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -50,15 +57,37 @@ impl RunState {
         }
     }
 
+    /// Valor de la columna `runs.state`. La espera de una indicación (HU-048) se guarda como
+    /// `running` (el CHECK de la tabla no admite valores nuevos y `runs` no se reconstruye); lo
+    /// que la distingue es `waiting_instruction_since_ms`.
+    pub(crate) fn stored(self) -> &'static str {
+        match self {
+            Self::WaitingInstruction => Self::Running.as_str(),
+            other => other.as_str(),
+        }
+    }
+
+    /// Estado tal como está en la columna `runs.state` (nunca `waiting_instruction`). Para leer
+    /// un intento usa [`RunState::from_stored`], que además mira la columna de la espera.
     pub(crate) fn parse(value: &str) -> Result<Self, CoreError> {
         Self::ALL
             .into_iter()
+            .filter(|s| *s != Self::WaitingInstruction)
             .find(|s| s.as_str() == value)
             .ok_or_else(|| {
                 CoreError::Database(sqlx::Error::Decode(
                     format!("estado de intento desconocido: {value}").into(),
                 ))
             })
+    }
+
+    /// Estado de un intento leído de la base: `running` con la columna de la espera no nula es
+    /// `waiting_instruction` (HU-048).
+    pub(crate) fn from_stored(value: &str, waiting_instruction: bool) -> Result<Self, CoreError> {
+        Ok(match Self::parse(value)? {
+            Self::Running if waiting_instruction => Self::WaitingInstruction,
+            other => other,
+        })
     }
 
     /// Etiqueta en español para los mensajes de error.
@@ -68,6 +97,7 @@ impl RunState {
             Self::Preparing => "preparando",
             Self::Running => "en ejecución",
             Self::WaitingApproval => "esperando aprobación",
+            Self::WaitingInstruction => "esperando tu indicación",
             Self::Completed => "completado",
             Self::Failed => "fallido",
             Self::Cancelled => "cancelado",
@@ -87,6 +117,7 @@ impl RunState {
     pub fn can_transition_to(self, to: Self) -> bool {
         use RunState::{
             Cancelled, Completed, Failed, Interrupted, Preparing, Queued, Running, WaitingApproval,
+            WaitingInstruction,
         };
         matches!(
             (self, to),
@@ -94,12 +125,23 @@ impl RunState {
                 | (Preparing, Running | Failed | Cancelled | Interrupted)
                 | (
                     Running,
-                    WaitingApproval | Completed | Failed | Cancelled | Interrupted
+                    WaitingApproval
+                        | WaitingInstruction
+                        | Completed
+                        | Failed
+                        | Cancelled
+                        | Interrupted
                 )
                 // `Completed`: el agente terminó su turno con peticiones sin responder (HU-020);
                 // terminar las cierra.
                 | (
                     WaitingApproval,
+                    Running | Completed | Failed | Cancelled | Interrupted
+                )
+                // HU-048: una indicación entregada abre otro turno (`Running`); terminar la
+                // sesión, la inactividad → `Completed`; el resto, como con proceso.
+                | (
+                    WaitingInstruction,
                     Running | Completed | Failed | Cancelled | Interrupted
                 )
         )
@@ -212,6 +254,22 @@ pub struct RunSummary {
     /// Se conserva cuando el intento termina.
     #[serde(default)]
     pub cancel_requested_at: Option<String>,
+    /// Desde cuándo espera una indicación (HU-048); `null` salvo en `waiting_instruction`.
+    #[serde(default)]
+    pub waiting_instruction_since: Option<String>,
+    /// Hora en que una persona pidió terminar la sesión (HU-048): el supervisor aún no ha
+    /// cerrado el adaptador. Se conserva cuando el intento termina.
+    #[serde(default)]
+    pub end_requested_at: Option<String>,
+    /// Turno en curso o último terminado (HU-048): 1 + indicaciones entregadas. Solo tiene
+    /// sentido en intentos con agente que llegaron a ejecutarse.
+    #[serde(default = "first_turn")]
+    #[ts(type = "number")]
+    pub turn: i64,
+}
+
+fn first_turn() -> i64 {
+    1
 }
 
 #[derive(sqlx::FromRow)]
@@ -237,6 +295,9 @@ struct RunRow {
     snapshot_sha256: String,
     start_requested_at: Option<String>,
     cancel_requested_at: Option<String>,
+    waiting_instruction_since: Option<String>,
+    end_requested_at: Option<String>,
+    delivered_instructions: i64,
 }
 
 impl TryFrom<RunRow> for RunSummary {
@@ -244,7 +305,7 @@ impl TryFrom<RunRow> for RunSummary {
 
     fn try_from(row: RunRow) -> Result<Self, CoreError> {
         Ok(Self {
-            state: RunState::parse(&row.state)?,
+            state: RunState::from_stored(&row.state, row.waiting_instruction_since.is_some())?,
             id: row.id,
             project_id: row.project_id,
             story_id: row.story_id,
@@ -267,6 +328,9 @@ impl TryFrom<RunRow> for RunSummary {
             snapshot_sha256: row.snapshot_sha256,
             start_requested_at: row.start_requested_at,
             cancel_requested_at: row.cancel_requested_at,
+            waiting_instruction_since: row.waiting_instruction_since,
+            end_requested_at: row.end_requested_at,
+            turn: row.delivered_instructions + 1,
         })
     }
 }
@@ -288,7 +352,13 @@ macro_rules! select_run {
             " FROM run_start_requests q WHERE q.run_id = r.id AND q.voided_at_ms IS NULL \
              AND q.dispatched_at_ms IS NULL AND r.state = 'queued') AS start_requested_at, ",
             iso_from_ms!("r.cancel_requested_at_ms"),
-            " AS cancel_requested_at \
+            " AS cancel_requested_at, ",
+            iso_from_ms!("r.waiting_instruction_since_ms"),
+            " AS waiting_instruction_since, ",
+            iso_from_ms!("r.end_requested_at_ms"),
+            " AS end_requested_at, \
+             (SELECT COUNT(*) FROM run_instructions i WHERE i.run_id = r.id \
+              AND i.delivered_at_ms IS NOT NULL) AS delivered_instructions \
              FROM runs r JOIN agents a ON a.id = r.agent_id ",
             $tail
         )
@@ -414,11 +484,15 @@ pub(super) async fn append_event(
         RunEvent::StateChanged { to, reason } => {
             run.state.ensure_transition(*to)?;
             let terminal = to.is_terminal();
+            // HU-048: la espera de una indicación se guarda como `running` + la hora desde la
+            // que espera; cualquier otro estado la pone a NULL.
             sqlx::query(
-                "UPDATE runs SET state = ?, last_sequence = ?, updated_at_ms = ?, \
+                "UPDATE runs SET state = ?, waiting_instruction_since_ms = ?, \
+                 last_sequence = ?, updated_at_ms = ?, \
                  ended_at_ms = ?, end_reason = ? WHERE id = ? AND last_sequence = ?",
             )
-            .bind(to.as_str())
+            .bind(to.stored())
+            .bind((*to == RunState::WaitingInstruction).then_some(now))
             .bind(sequence)
             .bind(now)
             .bind(terminal.then_some(now))
@@ -454,7 +528,11 @@ pub(super) async fn append_event(
         // ni uso, solo ocupa la secuencia.
         RunEvent::AcpSession(_)
         | RunEvent::ApprovalRequested { .. }
-        | RunEvent::ApprovalResolved { .. } => {
+        | RunEvent::ApprovalResolved { .. }
+        | RunEvent::InstructionSent { .. }
+        | RunEvent::InstructionDelivered { .. }
+        | RunEvent::TurnEnded { .. }
+        | RunEvent::SessionEndRequested => {
             sqlx::query(
                 "UPDATE runs SET last_sequence = ?, updated_at_ms = ? \
                  WHERE id = ? AND last_sequence = ?",

@@ -42,6 +42,33 @@ pub enum RunEvent {
         approval_id: String,
         outcome: ApprovalState,
     },
+    /// Una persona envió una indicación al coordinador (HU-048). Sin el texto (está en
+    /// `run_instructions`): número, huella y longitud.
+    #[serde(rename_all = "camelCase")]
+    InstructionSent {
+        #[ts(type = "number")]
+        number: i64,
+        sha256: String,
+        #[ts(type = "number")]
+        chars: i64,
+    },
+    /// El supervisor entregó la indicación al agente: empieza el turno `turn` (HU-048).
+    #[serde(rename_all = "camelCase")]
+    InstructionDelivered {
+        #[ts(type = "number")]
+        number: i64,
+        #[ts(type = "number")]
+        turn: i64,
+    },
+    /// El agente terminó el turno `turn` y la sesión queda abierta (HU-048).
+    #[serde(rename_all = "camelCase")]
+    TurnEnded {
+        #[ts(type = "number")]
+        turn: i64,
+    },
+    /// Una persona pidió terminar la sesión (HU-048); el supervisor lo confirma al cerrar el
+    /// adaptador (`state_changed` a `completed`).
+    SessionEndRequested,
 }
 
 impl RunEvent {
@@ -52,6 +79,10 @@ impl RunEvent {
             Self::AcpSession(_) => "acp_session",
             Self::ApprovalRequested { .. } => "approval_requested",
             Self::ApprovalResolved { .. } => "approval_resolved",
+            Self::InstructionSent { .. } => "instruction_sent",
+            Self::InstructionDelivered { .. } => "instruction_delivered",
+            Self::TurnEnded { .. } => "turn_ended",
+            Self::SessionEndRequested => "session_end_requested",
         }
     }
 
@@ -88,8 +119,13 @@ impl RunEvent {
                 Ok(self.clone())
             }
             Self::AcpSession(info) => Ok(Self::AcpSession(info.normalized()?)),
-            // Solo los genera el núcleo (`approval`), con ids propios.
-            Self::ApprovalRequested { .. } | Self::ApprovalResolved { .. } => Ok(self.clone()),
+            // Solo los genera el núcleo (`approval`, `instruction`), con datos propios.
+            Self::ApprovalRequested { .. }
+            | Self::ApprovalResolved { .. }
+            | Self::InstructionSent { .. }
+            | Self::InstructionDelivered { .. }
+            | Self::TurnEnded { .. }
+            | Self::SessionEndRequested => Ok(self.clone()),
         }
     }
 }

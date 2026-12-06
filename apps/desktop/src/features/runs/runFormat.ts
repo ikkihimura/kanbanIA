@@ -20,6 +20,7 @@ export const RUN_STATE_LABEL: Record<RunState, string> = {
   preparing: "Preparando",
   running: "En ejecución",
   waiting_approval: "Esperando aprobación",
+  waiting_instruction: "Esperando tu indicación",
   completed: "Completado",
   failed: "Fallido",
   cancelled: "Cancelado",
@@ -33,7 +34,10 @@ const TERMINAL: ReadonlySet<RunState> = new Set<RunState>([
   "interrupted",
 ]);
 
-/** Un intento activo admite cancelarse; uno terminal ya no cambia. */
+/**
+ * Un intento activo admite cancelarse; uno terminal ya no cambia. Esperando una indicación
+ * (HU-048) sigue activo: la sesión y su proceso siguen abiertos.
+ */
 export function isActiveRun(state: RunState): boolean {
   return !TERMINAL.has(state);
 }
@@ -43,10 +47,12 @@ export function isActiveRun(state: RunState): boolean {
  * inicio esperando turno o una cancelación pedida que el supervisor aún no ha atendido).
  */
 export function runStatusLabel(
-  run: Pick<RunSummary, "state" | "startRequestedAt" | "cancelRequestedAt">,
+  run: Pick<RunSummary, "state" | "startRequestedAt" | "cancelRequestedAt"> &
+    Partial<Pick<RunSummary, "endRequestedAt">>,
 ): string {
   if (isActiveRun(run.state) && run.cancelRequestedAt !== null)
     return "Cancelación solicitada";
+  if (isSessionEnding(run)) return "Terminando la sesión";
   if (run.state === "queued" && run.startRequestedAt !== null)
     return "En cola · esperando turno";
   return RUN_STATE_LABEL[run.state];
@@ -57,6 +63,30 @@ export function isCancelPending(
   run: Pick<RunSummary, "state" | "cancelRequestedAt">,
 ): boolean {
   return isActiveRun(run.state) && run.cancelRequestedAt !== null;
+}
+
+/**
+ * Una persona pidió terminar la sesión (HU-048) y el supervisor aún no ha cerrado el
+ * adaptador. `endRequestedAt` se conserva al terminar: solo cuenta con el intento activo.
+ */
+export function isSessionEnding(
+  run: Pick<RunSummary, "state"> & Partial<Pick<RunSummary, "endRequestedAt">>,
+): boolean {
+  return isActiveRun(run.state) && (run.endRequestedAt ?? null) !== null;
+}
+
+/**
+ * La sesión espera una indicación y la admite (HU-048): sin cancelación ni fin pedidos. Es la
+ * misma condición con la que el núcleo acepta `send_run_instruction` y `end_run_session`.
+ */
+export function acceptsInstruction(
+  run: Pick<RunSummary, "state" | "cancelRequestedAt" | "endRequestedAt">,
+): boolean {
+  return (
+    run.state === "waiting_instruction" &&
+    run.cancelRequestedAt === null &&
+    run.endRequestedAt === null
+  );
 }
 
 /** En cola sin petición de inicio vigente: se puede iniciar. */
@@ -149,6 +179,8 @@ export const STREAM_LABEL: Record<RunOutputStream, string> = {
   stderr: "stderr",
   system: "app",
   agent: "agente (reportado)",
+  // Indicación de la persona al coordinador (HU-048).
+  user: "tú",
 };
 
 /** Estado de un participante de un intento (HU-030), siempre como texto. */
@@ -156,6 +188,8 @@ export const PARTICIPANT_STATE_LABEL: Record<RunParticipantState, string> = {
   working: "Trabajando",
   waiting_permission: "Esperando permiso",
   finished: "Terminado",
+  // El coordinador terminó su turno y la sesión sigue abierta (HU-048): nadie trabaja.
+  waiting_instruction: "Esperando tu indicación",
 };
 
 /** De dónde sale la línea de actividad de un participante. */
@@ -186,6 +220,7 @@ export const OUTPUT_KIND_LABEL: Record<RunOutputKind, string> = {
   plan: "plan",
   usage: "uso",
   permission: "permiso",
+  instruction: "indicación",
 };
 
 /**
@@ -352,5 +387,13 @@ export function describeRunEvent(
       : "Permiso";
     return `${label}: ${APPROVAL_STATE_LABEL[event.outcome]}`;
   }
+  if (event.kind === "instruction_sent")
+    return `Indicación #${String(event.number)} enviada (${String(event.chars)} ${event.chars === 1 ? "carácter" : "caracteres"})`;
+  if (event.kind === "instruction_delivered")
+    return `Indicación #${String(event.number)} entregada al agente (turno ${String(event.turn)})`;
+  if (event.kind === "turn_ended")
+    return `Turno ${String(event.turn)} terminado`;
+  if (event.kind === "session_end_requested")
+    return "Se pidió terminar la sesión";
   return `Uso reportado (${describeUsage(event)})`;
 }

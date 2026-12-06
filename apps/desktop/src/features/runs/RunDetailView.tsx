@@ -14,6 +14,7 @@ import { CATEGORY_LABEL } from "../columns/categories";
 import { PRIORITY_LABEL } from "../stories/priorities";
 import { CAPABILITY_LABEL } from "../team/TeamView";
 import { ApprovalsSection } from "./ApprovalsSection";
+import { EndSessionControl, InstructionList } from "./RunInstruction";
 import { RunOutputPanel } from "./RunOutputPanel";
 import { RunParticipantsPanel } from "./RunParticipantsPanel";
 import {
@@ -32,6 +33,7 @@ import {
   formatCostLimit,
   formatTokens,
   isActiveRun,
+  isSessionEnding,
   isCancelPending,
   runStateBadgeClass,
   runStatusLabel,
@@ -206,10 +208,13 @@ function DetailBody({
   const acp = acpAgent !== null;
   const agentName = acpAgent === null ? "" : ACP_AGENT_NAME[acpAgent];
   const session = lastAgentSession(detail);
+  // Con proceso: también esperando una indicación (HU-048), cuando la sesión sigue abierta y
+  // pueden llegar líneas nuevas (la indicación enviada, el cierre).
   const live =
     run.state === "preparing" ||
     run.state === "running" ||
-    run.state === "waiting_approval";
+    run.state === "waiting_approval" ||
+    run.state === "waiting_instruction";
   return (
     <div className="run-detail__body">
       <p>
@@ -324,11 +329,23 @@ function DetailBody({
             está deteniendo el proceso y sus procesos hijos…
           </p>
         )}
+        {run.state === "waiting_instruction" && (
+          <div className="run-detail__info">
+            <p role="status">
+              {isSessionEnding(run)
+                ? "Se pidió terminar la sesión: se está cerrando el agente…"
+                : `El agente terminó su turno ${String(run.turn)} y la sesión sigue abierta: espera tu indicación. Escríbela en la pestaña «Mesa» de la historia, o termina la sesión. Terminarla no acepta la historia.`}
+            </p>
+            <EndSessionControl
+              projectId={projectId}
+              run={run}
+              onChanged={onChanged}
+            />
+          </div>
+        )}
         {run.state === "completed" && (
           <p className="run-detail__info">
-            {acp
-              ? "El agente reportó el fin de su turno."
-              : "El proceso terminó bien."}{" "}
+            {acp ? "La sesión del agente terminó." : "El proceso terminó bien."}{" "}
             No cambia la historia ni su columna: aceptarla sigue siendo una
             decisión humana.
           </p>
@@ -346,6 +363,11 @@ function DetailBody({
           />
         )}
       </section>
+
+      <InstructionList
+        instructions={detail.instructions}
+        ended={!isActiveRun(run.state)}
+      />
 
       <WorktreeSection
         projectId={projectId}

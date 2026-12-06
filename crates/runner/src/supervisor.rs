@@ -14,7 +14,11 @@
 //!   ([`adapter_env`]): el adaptador configurado se lanza en modo protocolo (sin argumentos,
 //!   `cwd` = worktree) y, ya en `running`, se negocia (`initialize`, `session/new`, modo del
 //!   perfil), se registra la sesión (`record_acp_session`), se envían las instrucciones de la
-//!   instantánea y se espera el fin del turno. No se lanza si el worktree trae configuración
+//!   instantánea y se espera el fin del turno. Desde HU-048 la sesión tiene varios turnos: al
+//!   terminar uno, `await_instruction` deja el intento «esperando tu indicación» con el
+//!   adaptador vivo; el supervisor entrega la siguiente indicación de la persona
+//!   (`begin_turn` → otro `session/prompt`, con plazo propio) o cierra la sesión (la persona la
+//!   termina, pasan los minutos de inactividad o se alcanza el máximo de turnos). No se lanza si el worktree trae configuración
 //!   del agente (perfil: Codex, `.codex` → `AgentConfigInRepository`) ni, en Codex, si su
 //!   carpeta propia trae configuración (`codex_home_config` → `AgentConfigInCodexHome`). Con
 //!   modelo local (HU-037), antes de registrar el worktree se comprueba que el servicio
@@ -41,12 +45,12 @@ use kanbania_core::error::CoreError;
 use kanbania_core::features::api_keys::{self, AnthropicApiKey};
 use kanbania_core::features::runs::{
     self, AcpAgent, AcpSessionInfo, ApprovalAsk, ApprovalDecision, ApprovalResolution, Dispatch,
-    DispatchExecutor, DispatchOutcome, InterruptCause, LocalModelEndpoint, LocalModelProbe,
-    LocalModelTarget, RUN_OUTPUT_DIR, RecordRunEventInput, RunActivityChange, RunActivityKind,
-    RunChange, RunConversationEntry, RunConversationPage, RunEvent, RunFailure, RunOutcome,
-    RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView, RunParticipant,
-    RunParticipantState, RunParticipantsView, RunSummary, RunUsage, SupervisorToken, TestScenario,
-    WORKTREES_DIR,
+    DispatchExecutor, DispatchOutcome, IdleClose, InterruptCause, LocalModelEndpoint,
+    LocalModelProbe, LocalModelTarget, RUN_OUTPUT_DIR, RecordRunEventInput, RunActivityChange,
+    RunActivityKind, RunChange, RunConversationEntry, RunConversationPage, RunEvent, RunFailure,
+    RunOutcome, RunOutputKind, RunOutputLine, RunOutputStream, RunOutputView, RunParticipant,
+    RunParticipantState, RunParticipantsView, RunSummary, RunUsage, SessionStep, SupervisorToken,
+    TestScenario, TurnBoundary, TurnEndKind, TurnStart, WORKTREES_DIR,
 };
 use kanbania_core::platform::secrets::SecretStore;
 use kanbania_core::platform::storage::Store;
@@ -161,7 +165,7 @@ pub struct SupervisorConfig {
     pub git_program: PathBuf,
     /// **Solo pruebas**: sustituye el tiempo máximo de la configuración (mínimo 1 min) por uno
     /// más corto. El host nunca lo usa. El motivo registrado sigue diciendo los minutos de la
-    /// configuración.
+    /// configuración. Con un agente es el plazo de cada turno (HU-048).
     pub timeout_override: Option<Duration>,
     /// **Solo pruebas**: argumentos para el adaptador ACP (p. ej. el escenario del agente
     /// falso). El host nunca los usa: el adaptador se lanza sin argumentos.
@@ -295,7 +299,16 @@ pub fn run_output_dir(data_dir: &Path, run_id: &str) -> Option<PathBuf> {
 }
 
 /// Últimas líneas de salida de un intento (≤ 500) en el formato del contrato.
-pub fn read_run_output(data_dir: &Path, run_id: &str) -> std::io::Result<RunOutputView> {
+///
+/// `delivered_instructions` = números de las indicaciones **entregadas** de ese intento según
+/// la base (HU-048). Una línea `user` cuyo número no esté ahí se descarta: la salida es un
+/// archivo en disco y nunca se devuelve como de la persona algo que la base no respalda (el
+/// mismo filtro que la conversación, `RunConversationPage::restore_instruction_texts`).
+pub fn read_run_output(
+    data_dir: &Path,
+    run_id: &str,
+    delivered_instructions: &[i64],
+) -> std::io::Result<RunOutputView> {
     let dir = run_output_dir(data_dir, run_id)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "id no válido"))?;
     let tail = read_tail(&dir, MAX_TAIL_LINES)?;
@@ -303,6 +316,12 @@ pub fn read_run_output(data_dir: &Path, run_id: &str) -> std::io::Result<RunOutp
         lines: tail
             .lines
             .into_iter()
+            .filter(|line| {
+                line.stream != Stream::User
+                    || line
+                        .instruction
+                        .is_some_and(|number| delivered_instructions.contains(&number))
+            })
             .map(|line| RunOutputLine {
                 at_ms: line.time_ms,
                 stream: match line.stream {
@@ -310,6 +329,7 @@ pub fn read_run_output(data_dir: &Path, run_id: &str) -> std::io::Result<RunOutp
                     Stream::Stderr => RunOutputStream::Stderr,
                     Stream::System => RunOutputStream::System,
                     Stream::Agent => RunOutputStream::Agent,
+                    Stream::User => RunOutputStream::User,
                 },
                 text: line.text,
                 cut: line.cut,
@@ -390,10 +410,18 @@ pub fn read_run_conversation(
             .entries
             .into_iter()
             .filter_map(|entry| {
+                // Una indicación de la persona (HU-048): el texto de la línea puede estar
+                // recortado; el host lo sustituye por el completo de la base, por su número.
+                let (kind, instruction) = match (entry.line.stream, entry.line.instruction) {
+                    (Stream::User, Some(number)) => (RunOutputKind::Instruction, Some(number)),
+                    (Stream::User, None) => return None,
+                    _ => (output_kind(entry.line.kind?), None),
+                };
                 Some(RunConversationEntry {
                     cursor: conversation_cursor(entry.position),
                     at_ms: entry.line.time_ms,
-                    kind: output_kind(entry.line.kind?),
+                    kind,
+                    instruction,
                     // El archivo es dato: se vuelve a imponer el tope por línea.
                     cut: entry.line.cut || entry.line.text.len() > crate::output::MAX_LINE_BYTES,
                     text: crate::output::truncate_at_char(
@@ -410,14 +438,26 @@ pub fn read_run_conversation(
     })
 }
 
+/// En qué punto está el intento según el núcleo, para leer su foto de participantes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParticipantsPhase {
+    /// `running` o `waiting_approval`: la foto dice quién trabaja.
+    Active,
+    /// `waiting_instruction` (HU-048): el turno terminó y la sesión sigue abierta. Nadie
+    /// trabaja: el coordinador figura «esperando tu indicación» y los subagentes, terminados.
+    WaitingInstruction,
+    /// Cualquier otro estado: nadie trabaja ya (la foto pudo quedar a medias si la app se cerró
+    /// de golpe) y todos figuran como terminados y sin actividad.
+    Ended,
+}
+
 /// Participantes de un intento (HU-030) en el formato del contrato, leídos de la foto que
-/// guarda el cliente ACP junto a la salida. `active` = el intento sigue en marcha según el
-/// núcleo: si no, nadie trabaja ya (la foto pudo quedar a medias si la app se cerró de golpe)
-/// y todos figuran como terminados y sin actividad.
+/// guarda el cliente ACP junto a la salida, según el punto en que esté el intento
+/// ([`ParticipantsPhase`]).
 pub fn read_run_participants(
     data_dir: &Path,
     run_id: &str,
-    active: bool,
+    phase: ParticipantsPhase,
 ) -> std::io::Result<RunParticipantsView> {
     let dir = run_output_dir(data_dir, run_id)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "id no válido"))?;
@@ -429,13 +469,18 @@ pub fn read_run_participants(
             .participants
             .into_iter()
             .map(|p| {
+                let active = phase == ParticipantsPhase::Active;
+                // Entre dos turnos el coordinador (índice 0) sigue ahí, sin trabajar.
+                let awaiting = phase == ParticipantsPhase::WaitingInstruction && p.index == 0;
                 let finished = !active || p.state == ParticipantState::Finished;
                 let activity = p.activity.filter(|_| !finished);
                 RunParticipant {
                     index: p.index,
                     declared_type: p.declared_type,
                     description: p.description,
-                    state: if finished {
+                    state: if awaiting {
+                        RunParticipantState::WaitingInstruction
+                    } else if finished {
                         RunParticipantState::Finished
                     } else if p.state == ParticipantState::WaitingPermission {
                         RunParticipantState::WaitingPermission
@@ -451,7 +496,9 @@ pub fn read_run_participants(
                     }),
                     activity: activity.map(|a| a.line),
                     started_at_ms: p.started_ms,
-                    ended_at_ms: p.ended_ms,
+                    // Esperando una indicación no ha terminado: la hora de la foto es la del fin
+                    // de su último turno.
+                    ended_at_ms: p.ended_ms.filter(|_| !awaiting),
                 }
             })
             .collect(),
@@ -486,17 +533,19 @@ pub async fn recover_previous_session(
 }
 
 /// Despierta al supervisor (tras iniciar, cancelar, aceptar, archivar, cambiar la
-/// configuración o decidir un permiso). Clonable y barato. También avisa a las sesiones ACP de
-/// que puede haber decisiones de permiso que entregar (HU-020).
+/// configuración, decidir un permiso, enviar una indicación o terminar una sesión). Clonable y
+/// barato. También avisa a las sesiones ACP (`session_wake`) de que puede haber algo que
+/// atender: decisiones de permiso que entregar (HU-020), una indicación de la persona o una
+/// petición de fin (HU-048).
 #[derive(Debug, Clone)]
 pub struct SupervisorWaker {
     notify: Arc<Notify>,
-    approvals: Arc<watch::Sender<u64>>,
+    session_wake: Arc<watch::Sender<u64>>,
 }
 
 impl SupervisorWaker {
     pub fn wake(&self) {
-        self.approvals
+        self.session_wake
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         self.notify.notify_one();
     }
@@ -524,8 +573,9 @@ struct Shared {
     sink: ChangeSink,
     /// También lo lee el cliente ACP para esperar menos al cancelar durante el apagado.
     shutting_down: Arc<AtomicBool>,
-    /// Sube con cada `wake`: las sesiones ACP vuelven a mirar sus peticiones de permiso.
-    approvals: Arc<watch::Sender<u64>>,
+    /// Sube con cada `wake`: las sesiones ACP vuelven a mirar sus peticiones de permiso y, si
+    /// esperan una indicación, si ya llegó (HU-048).
+    session_wake: Arc<watch::Sender<u64>>,
 }
 
 impl Shared {
@@ -560,7 +610,7 @@ impl Supervisor {
         recover_previous_session(&store, &token, &sink).await?;
         let mut git = git_config(&config.data_dir, config.git_timeout);
         git.program = config.git_program.clone();
-        let approvals = Arc::new(watch::channel(0_u64).0);
+        let session_wake = Arc::new(watch::channel(0_u64).0);
         let shared = Arc::new(Shared {
             store,
             token,
@@ -568,11 +618,11 @@ impl Supervisor {
             git,
             sink,
             shutting_down: Arc::new(AtomicBool::new(false)),
-            approvals: approvals.clone(),
+            session_wake: session_wake.clone(),
         });
         let waker = SupervisorWaker {
             notify: Arc::new(Notify::new()),
-            approvals,
+            session_wake,
         };
         let (stop, stopped) = watch::channel(None);
         let task = tokio::spawn(run_loop(shared, waker.notify.clone(), stopped));
@@ -1038,7 +1088,20 @@ struct AcpLaunch {
     /// Subagentes del Equipo que se definen en la sesión (HU-031).
     subagents: Vec<SubagentDefinition>,
     worktree: PathBuf,
+    /// Plazo de cada turno (HU-048).
     timeout: Duration,
+}
+
+/// Cómo se cerró una sesión que no falló (HU-048).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionClose {
+    /// Una persona pidió terminarla mientras esperaba una indicación.
+    EndedByPerson,
+    /// Pasaron los minutos de inactividad según el reloj del núcleo, que ya registró
+    /// `completed` (en la misma transacción que comprobó que no había nada pendiente).
+    Idle,
+    /// Terminó el último turno admitido.
+    TurnLimit,
 }
 
 /// Cómo terminó la sesión ACP.
@@ -1383,6 +1446,9 @@ async fn run_acp(
         args,
         cwd: launch.worktree.clone(),
         extra_env: prepared.env,
+        // En modo protocolo nadie vigila este plazo: solo da la hora límite del primer turno
+        // (`RunningProcess::deadline`, negociación incluida). Cada turno posterior estrena el
+        // suyo y la espera entre turnos la limita la inactividad (HU-048).
         timeout: launch.timeout,
         grace: shared.config.grace,
         guard: shared.config.guard.clone(),
@@ -1422,7 +1488,10 @@ async fn run_acp(
 
     // 5. Negociar, registrar la sesión, enviar las instrucciones y esperar el turno.
     let limits = shared.config.acp_limits;
-    let deadline = process.deadline();
+    let turns = SessionTurns {
+        first_deadline: process.deadline(),
+        timeout: launch.timeout,
+    };
     let (bridge, events, answers) = permission_bridge();
     let mut client = AcpClient::new(io, limits, Some(shared.shutting_down.clone()))
         .with_permissions(PermissionPolicy::Ask(bridge))
@@ -1445,7 +1514,7 @@ async fn run_acp(
             &launch.worktree,
             &launch.instructions,
             &mut token,
-            deadline,
+            turns,
         )
         .await;
         let _ = done.send(());
@@ -1541,42 +1610,25 @@ async fn run_acp(
         other => other,
     };
     let (outcome, summary) = match ended {
-        Ok(TurnEnd::EndTurn) => (RunOutcome::AgentEndedTurn, "el agente terminó su turno"),
-        Ok(TurnEnd::StoppedAfterRejection) => (
-            RunOutcome::AgentStoppedAfterRejection,
-            "el agente detuvo su turno tras un permiso rechazado",
+        Ok(SessionClose::EndedByPerson) => (
+            Some(RunOutcome::SessionEndedByPerson),
+            "la persona terminó la sesión",
         ),
-        Err(SessionEnd::Stop(AcpStop::Cancelled)) => (RunOutcome::Cancelled, "cancelado"),
-        Err(SessionEnd::Stop(AcpStop::CostLimitReached)) => {
-            (RunOutcome::CostLimitReached, "tope de gasto alcanzado")
+        // El núcleo ya lo cerró al comprobar que no había nada pendiente.
+        Ok(SessionClose::Idle) => (None, "cerrada por inactividad"),
+        Ok(SessionClose::TurnLimit) => (
+            Some(RunOutcome::TurnLimitReached),
+            "se alcanzó el máximo de turnos",
+        ),
+        Err(end) => {
+            let (outcome, summary) = failed_session(end, agent, dispatch);
+            (Some(outcome), summary)
         }
-        Err(SessionEnd::Stop(AcpStop::TimedOut)) => (
-            RunOutcome::TimedOut {
-                minutes: dispatch.timeout_minutes,
-            },
-            "tiempo máximo agotado",
-        ),
-        Err(SessionEnd::Stop(AcpStop::Failed(failure))) => (
-            RunOutcome::Failed(acp_failure(failure, agent)),
-            "fallo de la sesión ACP",
-        ),
-        Err(SessionEnd::Internal) => (
-            RunOutcome::Failed(RunFailure::Internal),
-            "no se pudo registrar la sesión",
-        ),
-        Err(SessionEnd::Missing) => (
-            RunOutcome::Failed(RunFailure::AdapterMissing(agent)),
-            "el adaptador no se pudo ejecutar",
-        ),
-        Err(SessionEnd::Unlaunchable) => (
-            RunOutcome::Failed(RunFailure::AdapterSpawnFailed(agent)),
-            "el adaptador no se pudo ejecutar",
-        ),
     };
     let outcome = if running {
         outcome
     } else {
-        RunOutcome::Failed(RunFailure::Internal)
+        Some(RunOutcome::Failed(RunFailure::Internal))
     };
     if let Some(mut log) = log {
         let stats = report.output;
@@ -1587,9 +1639,60 @@ async fn run_acp(
         ));
         let _ = log.finish();
     }
-    finish(shared, dispatch, outcome).await;
+    if let Some(outcome) = outcome {
+        finish(shared, dispatch, outcome).await;
+    }
 }
 
+/// Resultado y resumen (para el registro) de una sesión que no se cerró de forma ordenada.
+fn failed_session(
+    end: SessionEnd,
+    agent: AcpAgent,
+    dispatch: &Dispatch,
+) -> (RunOutcome, &'static str) {
+    match end {
+        SessionEnd::Stop(AcpStop::Cancelled) => (RunOutcome::Cancelled, "cancelado"),
+        SessionEnd::Stop(AcpStop::CostLimitReached) => {
+            (RunOutcome::CostLimitReached, "tope de gasto alcanzado")
+        }
+        SessionEnd::Stop(AcpStop::TimedOut) => (
+            RunOutcome::TimedOut {
+                minutes: dispatch.timeout_minutes,
+            },
+            "tiempo máximo del turno agotado",
+        ),
+        SessionEnd::Stop(AcpStop::Failed(failure)) => (
+            RunOutcome::Failed(acp_failure(failure, agent)),
+            "fallo de la sesión ACP",
+        ),
+        SessionEnd::Internal => (
+            RunOutcome::Failed(RunFailure::Internal),
+            "error interno al registrar la sesión o su espera",
+        ),
+        SessionEnd::Missing => (
+            RunOutcome::Failed(RunFailure::AdapterMissing(agent)),
+            "el adaptador no se pudo ejecutar",
+        ),
+        SessionEnd::Unlaunchable => (
+            RunOutcome::Failed(RunFailure::AdapterSpawnFailed(agent)),
+            "el adaptador no se pudo ejecutar",
+        ),
+    }
+}
+
+/// Plazos de los turnos de una sesión (HU-048).
+#[derive(Debug, Clone, Copy)]
+struct SessionTurns {
+    /// Hora límite del primer turno, negociación incluida (lanzamiento + plazo).
+    first_deadline: tokio::time::Instant,
+    /// Plazo de cada turno posterior, desde que se entrega su indicación.
+    timeout: Duration,
+}
+
+/// Sesión ACP completa (HU-048): negocia, envía las instrucciones de la instantánea y, al
+/// terminar cada turno, deja el intento esperando una indicación de la persona hasta que llega
+/// (otro turno en la misma sesión), se pide terminar, pasan los minutos de inactividad o se
+/// alcanza el máximo de turnos.
 #[allow(clippy::too_many_arguments)]
 async fn acp_session(
     shared: &Shared,
@@ -1599,8 +1702,9 @@ async fn acp_session(
     worktree: &Path,
     instructions: &str,
     token: &mut CancelToken,
-    deadline: tokio::time::Instant,
-) -> Result<TurnEnd, SessionEnd> {
+    turns: SessionTurns,
+) -> Result<SessionClose, SessionEnd> {
+    let deadline = turns.first_deadline;
     let declared = client
         .initialize(token, deadline)
         .await
@@ -1619,10 +1723,253 @@ async fn acp_session(
         instructions,
     )
     .await?;
-    client
-        .prompt(instructions, token, deadline)
-        .await
-        .map_err(SessionEnd::Stop)
+    let sink = client.sink();
+    let mut text = instructions.to_owned();
+    let mut deadline = deadline;
+    loop {
+        let ended = client
+            .prompt(&text, token, deadline)
+            .await
+            .map_err(SessionEnd::Stop)?;
+        let kind = match ended {
+            TurnEnd::EndTurn => TurnEndKind::EndTurn,
+            TurnEnd::StoppedAfterRejection => TurnEndKind::StoppedAfterRejection,
+        };
+        // El núcleo lleva la cuenta de los turnos y decide si la sesión espera o se cierra.
+        let waiting =
+            match runs::await_instruction(&shared.store, &shared.token, &dispatch.run_id, kind)
+                .await
+            {
+                Ok(TurnBoundary::Awaiting(waiting)) => waiting,
+                Ok(TurnBoundary::TurnLimit { run, turn }) => {
+                    shared.notify(&run.id, &run.story_id);
+                    sink.system(&format!(
+                        "El agente terminó el turno {turn}, el último que admite una sesión: se \
+                         cierra."
+                    ))
+                    .await;
+                    return Ok(SessionClose::TurnLimit);
+                }
+                Err(error) => {
+                    log_core("dejar la sesión esperando una indicación", &error);
+                    return Err(SessionEnd::Internal);
+                }
+            };
+        shared.notify(&waiting.run.id, &waiting.run.story_id);
+        sink.system(&format!(
+            "El agente terminó el turno {}. La sesión sigue abierta esperando una indicación de \
+             la persona; se cierra sola tras {} min sin indicaciones.",
+            waiting.turn, waiting.idle_minutes
+        ))
+        .await;
+        match wait_for_instruction(shared, dispatch, client, token, waiting.idle_minutes).await? {
+            Waited::Close(close) => return Ok(close),
+            Waited::Instruction {
+                number,
+                turn,
+                text: next,
+            } => {
+                sink.system(&format!(
+                    "Se entrega al agente la indicación #{number} de la persona: empieza el \
+                     turno {turn} de la misma sesión."
+                ))
+                .await;
+                sink.user(number, &next).await;
+                text = next;
+                // Cada turno estrena su plazo.
+                deadline = tokio::time::Instant::now() + turns.timeout;
+            }
+        }
+    }
+}
+
+/// Qué pasó mientras la sesión esperaba.
+enum Waited {
+    /// Indicación ya marcada como entregada en el núcleo (el intento vuelve a `running`).
+    Instruction {
+        number: i64,
+        /// Turno que empieza con ella, según el núcleo.
+        turn: i64,
+        text: String,
+    },
+    Close(SessionClose),
+}
+
+/// Fallos seguidos del núcleo que una sesión en espera tolera antes de cerrarse (B-2): no puede
+/// quedar abierta sin saber si hay algo que atender.
+const MAX_WAIT_FAILURES: u32 = 5;
+/// Margen sobre el tiempo de inactividad para el tope de la espera medido con el reloj del
+/// supervisor (el cierre normal lo decide el reloj del núcleo).
+const IDLE_HARD_MARGIN: Duration = Duration::from_secs(60);
+
+/// Espera, con el adaptador vivo, la siguiente indicación de la persona o el cierre de la
+/// sesión (HU-048). Mira el núcleo con cada aviso (`wake`) y, como respaldo, cada
+/// `poll_interval`; mientras tanto el cliente sigue leyendo al agente (y vigila el tope de
+/// gasto). La inactividad la mide y la decide el núcleo con su reloj (`next_instruction`,
+/// `close_idle_session`). La espera nunca queda abierta sin control: tras
+/// [`MAX_WAIT_FAILURES`] fallos seguidos del núcleo, o pasado el tiempo de inactividad más
+/// [`IDLE_HARD_MARGIN`] según el reloj del supervisor (como mucho el máximo configurable),
+/// termina con un error interno y quien llama mata el árbol.
+async fn wait_for_instruction(
+    shared: &Shared,
+    dispatch: &Dispatch,
+    client: &mut AcpClient,
+    token: &mut CancelToken,
+    idle_minutes: i64,
+) -> Result<Waited, SessionEnd> {
+    let sink = client.sink();
+    let mut epoch = shared.session_wake.subscribe();
+    let minutes =
+        |minutes: i64| Duration::from_secs(u64::try_from(minutes.max(1)).unwrap_or(1) * 60);
+    let started = tokio::time::Instant::now();
+    // Por mucho que cambien la configuración o el reloj del núcleo, nunca más que esto.
+    let absolute = started + minutes(runs::MAX_IDLE_MINUTES) + IDLE_HARD_MARGIN;
+    let mut hard_until = (started + minutes(idle_minutes) + IDLE_HARD_MARGIN).min(absolute);
+    let mut failures: u32 = 0;
+    loop {
+        // Se marca como visto antes de mirar: un aviso que llegue después despierta la espera.
+        epoch.borrow_and_update();
+        let mut nap = shared.config.poll_interval;
+        match runs::next_instruction(&shared.store, &shared.token, &dispatch.run_id).await {
+            Ok(SessionStep::Instruction { instruction_id }) => {
+                // El tope vale para la suma de los turnos: con el coste ya en el tope no se
+                // entrega nada más.
+                if client.over_cost_limit() {
+                    sink.system(
+                        "El coste estimado que informa el agente ya alcanzó el tope de gasto \
+                         del intento: la indicación no se entrega y la sesión se cierra.",
+                    )
+                    .await;
+                    return Err(SessionEnd::Stop(AcpStop::CostLimitReached));
+                }
+                match runs::begin_turn(
+                    &shared.store,
+                    &shared.token,
+                    &dispatch.run_id,
+                    &instruction_id,
+                )
+                .await
+                {
+                    Ok(TurnStart::Deliver(delivered)) => {
+                        shared.notify(&delivered.run.id, &delivered.run.story_id);
+                        return Ok(Waited::Instruction {
+                            number: delivered.number,
+                            turn: delivered.turn,
+                            text: delivered.text,
+                        });
+                    }
+                    Ok(TurnStart::CostLimitReached) => {
+                        sink.system(
+                            "El coste registrado del intento ya alcanzó su tope de gasto: la \
+                             indicación no se entrega y la sesión se cierra.",
+                        )
+                        .await;
+                        return Err(SessionEnd::Stop(AcpStop::CostLimitReached));
+                    }
+                    // Otra petición se adelantó (cancelar, terminar): la siguiente vuelta la ve.
+                    Ok(TurnStart::Closed) => failures = 0,
+                    Err(error) => {
+                        log_core("entregar una indicación", &error);
+                        failures += 1;
+                    }
+                }
+            }
+            Ok(SessionStep::EndRequested) => {
+                sink.system("La persona pidió terminar la sesión: se cierra el adaptador.")
+                    .await;
+                return Ok(Waited::Close(SessionClose::EndedByPerson));
+            }
+            Ok(SessionStep::Waiting { idle_remaining_ms }) if idle_remaining_ms > 0 => {
+                failures = 0;
+                let remaining =
+                    Duration::from_millis(u64::try_from(idle_remaining_ms).unwrap_or(0));
+                nap = nap.min(remaining);
+                hard_until =
+                    (tokio::time::Instant::now() + remaining + IDLE_HARD_MARGIN).min(absolute);
+            }
+            // Venció según el reloj del núcleo: él decide, en una transacción, si se cierra.
+            Ok(SessionStep::Waiting { .. }) => {
+                match runs::close_idle_session(&shared.store, &shared.token, &dispatch.run_id).await
+                {
+                    Ok(IdleClose::Closed(run)) => {
+                        shared.notify(&run.id, &run.story_id);
+                        sink.system(
+                            "La sesión se cierra por inactividad: no llegó ninguna indicación.",
+                        )
+                        .await;
+                        return Ok(Waited::Close(SessionClose::Idle));
+                    }
+                    // Algo llegó justo antes (o aún no venció): la siguiente vuelta lo atiende.
+                    Ok(IdleClose::NotYet { .. } | IdleClose::Pending) => failures = 0,
+                    Err(error) => {
+                        log_core("cerrar una sesión inactiva", &error);
+                        failures += 1;
+                    }
+                }
+            }
+            // Con una petición de cancelación, la cancelación del intento llega por `token` en
+            // la siguiente vuelta del supervisor. Si el intento ya no espera por otra vía (no
+            // debería pasar con el supervisor en marcha), no hay sesión que mantener.
+            Ok(SessionStep::Closed) => match pending_cancel(shared, dispatch).await {
+                Ok(true) => failures = 0,
+                Ok(false) => {
+                    sink.system(
+                        "El intento ya no espera una indicación según la app: se cierra la \
+                         sesión.",
+                    )
+                    .await;
+                    return Err(SessionEnd::Internal);
+                }
+                Err(error) => {
+                    log_core("releer un intento que espera", &error);
+                    failures += 1;
+                }
+            },
+            Err(error) => {
+                log_core("mirar la siguiente indicación", &error);
+                failures += 1;
+            }
+        }
+        if failures >= MAX_WAIT_FAILURES {
+            sink.system(
+                "La app no pudo consultar el estado del intento varias veces seguidas: se cierra \
+                 la sesión en vez de dejarla abierta sin control.",
+            )
+            .await;
+            return Err(SessionEnd::Internal);
+        }
+        if tokio::time::Instant::now() >= hard_until {
+            sink.system(
+                "La sesión superó el tiempo de inactividad sin que la app pudiera cerrarla de \
+                 forma ordenada: se cierra.",
+            )
+            .await;
+            return Err(SessionEnd::Internal);
+        }
+        let wake = async {
+            tokio::select! {
+                changed = epoch.changed() => {
+                    if changed.is_err() {
+                        // El supervisor se apaga: la cancelación cerrará la sesión.
+                        std::future::pending::<()>().await;
+                    }
+                }
+                () = tokio::time::sleep(nap) => {}
+            }
+        };
+        // `Woken` y `Elapsed` vuelven a mirar (el tope se comprueba arriba).
+        client
+            .idle(wake, hard_until, token)
+            .await
+            .map_err(SessionEnd::Stop)?;
+    }
+}
+
+/// El intento tiene una petición de cancelación sin confirmar (la atiende el bucle del
+/// supervisor cancelando esta tarea).
+async fn pending_cancel(shared: &Shared, dispatch: &Dispatch) -> Result<bool, CoreError> {
+    let run = runs::supervised_run(&shared.store, &shared.token, &dispatch.run_id).await?;
+    Ok(run.cancel_requested_at.is_some() && !run.state.is_terminal())
 }
 
 /// Registra una vez lo que el agente declaró (CA-1) con la huella del texto exacto que se
@@ -1749,7 +2096,7 @@ async fn approval_broker(
     open: &mut Vec<OpenApproval>,
     mut session_done: tokio::sync::oneshot::Receiver<()>,
 ) {
-    let mut epoch = shared.approvals.subscribe();
+    let mut epoch = shared.session_wake.subscribe();
     let mut next_expiry: Option<i64> = None;
     let mut events_closed = false;
     // La app está deteniendo el turno: ya no se entrega ninguna decisión (HU-038).

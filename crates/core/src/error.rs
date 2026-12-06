@@ -102,6 +102,12 @@ pub enum CoreError {
     #[error("{reason}")]
     ApprovalClosed { reason: &'static str },
 
+    /// El intento no admite ahora una indicación ni terminar su sesión (HU-048): no está
+    /// esperando una indicación, ya hay una pendiente de entregar, o se pidió cancelarlo o
+    /// terminar la sesión. `reason` es apto para el usuario.
+    #[error("{reason}")]
+    InstructionClosed { reason: &'static str },
+
     /// La máquina de estados de los intentos no admite el cambio. `from` y `to` son las
     /// etiquetas en español de los estados.
     #[error("Un intento «{from}» no puede pasar a «{to}».")]
@@ -159,6 +165,7 @@ pub enum ErrorCode {
     ClaimEnded,
     RunActive,
     ApprovalClosed,
+    InstructionClosed,
     InvalidRunTransition,
     StorageLocked,
     StorageNewerSchema,
@@ -210,6 +217,7 @@ impl CoreError {
             Self::ClaimEnded { .. } => ErrorCode::ClaimEnded,
             Self::RunActive { .. } => ErrorCode::RunActive,
             Self::ApprovalClosed { .. } => ErrorCode::ApprovalClosed,
+            Self::InstructionClosed { .. } => ErrorCode::InstructionClosed,
             Self::InvalidRunTransition { .. } => ErrorCode::InvalidRunTransition,
             Self::StorageLocked => ErrorCode::StorageLocked,
             Self::NewerSchema(_) => ErrorCode::StorageNewerSchema,
@@ -232,6 +240,9 @@ impl CoreError {
             | Self::AcceptanceRequired { .. }
             | Self::RunActive { .. }
             | Self::ClaimedForRun => (self.to_string(), true),
+            // La persona puede volver a intentarlo cuando el agente termine su turno o reciba la
+            // indicación pendiente.
+            Self::InstructionClosed { .. } => (self.to_string(), true),
             // El intento ya cambió de estado: reintentar lo mismo no sirve.
             Self::InvalidRunTransition { .. } | Self::ApprovalClosed { .. } => {
                 (self.to_string(), false)

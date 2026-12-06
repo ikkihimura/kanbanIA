@@ -30,7 +30,7 @@ pub struct BuildingOverview {
 pub struct BuildingFloor {
     pub project_id: String,
     pub project_name: String,
-    /// Intentos en marcha (`preparing`, `running`, `waiting_approval`) de historias sin
+    /// Intentos en marcha (`preparing`, `running`, `waiting_approval`, `waiting_instruction`) de historias sin
     /// archivar ni aceptar, del más reciente al más antiguo; como mucho [`MAX_FLOOR_RUNS`].
     pub runs: Vec<FloorRun>,
     /// Hay más intentos en marcha que los devueltos en `runs`.
@@ -70,6 +70,10 @@ pub struct FloorRun {
     /// Una persona pidió cancelarlo (o se archivó o aceptó su historia) y el supervisor aún no
     /// ha detenido el proceso: sigue en marcha, pero «cancelando».
     pub cancel_requested: bool,
+    /// El agente terminó su turno y la sesión espera una indicación de la persona (HU-048;
+    /// `state` es entonces `waiting_instruction`). Sigue ocupando un hueco de concurrencia.
+    #[serde(default)]
+    pub waiting_instruction: bool,
     /// Uso y coste informados hasta ahora (HU-038): totales acumulados del intento, `null` lo
     /// que el agente no ha informado (nunca 0). El coste es la estimación del agente.
     #[serde(default)]
@@ -128,6 +132,7 @@ struct FloorRunRow {
     agent_name: String,
     waiting_approval: bool,
     cancel_requested: bool,
+    waiting_instruction: bool,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     cost_usd_micros: Option<i64>,
@@ -188,7 +193,7 @@ async fn load(conn: &mut SqliteConnection, now: i64) -> Result<BuildingOverview,
     let rows: Vec<FloorRunRow> = sqlx::query_as(concat!(
         "SELECT project_id, run_id, run_number, state, story_id, story_number, story_title, \
                 agent_id, agent_number, agent_name, waiting_approval, cancel_requested, \
-                input_tokens, output_tokens, cost_usd_micros, cached_input_tokens, \
+                waiting_instruction, input_tokens, output_tokens, cost_usd_micros, cached_input_tokens, \
                 cost_limit_usd_micros \
          FROM (SELECT r.project_id, r.id AS run_id, r.number AS run_number, r.state, \
                       r.story_id, s.number AS story_number, s.title AS story_title, \
@@ -197,6 +202,7 @@ async fn load(conn: &mut SqliteConnection, now: i64) -> Result<BuildingOverview,
         waiting_approval!(),
         ") AS waiting_approval, \
                       r.cancel_requested_at_ms IS NOT NULL AS cancel_requested, \
+                      r.waiting_instruction_since_ms IS NOT NULL AS waiting_instruction, \
                       r.input_tokens, r.output_tokens, r.cost_usd_micros, \
                       r.cached_input_tokens, r.cost_limit_usd_micros, \
                       ROW_NUMBER() OVER (PARTITION BY r.project_id \
@@ -219,7 +225,7 @@ async fn load(conn: &mut SqliteConnection, now: i64) -> Result<BuildingOverview,
             .entry(row.project_id)
             .or_default()
             .push(FloorRun {
-                state: RunState::parse(&row.state)?,
+                state: RunState::from_stored(&row.state, row.waiting_instruction)?,
                 run_id: row.run_id,
                 run_number: row.run_number,
                 story_id: row.story_id,
@@ -230,6 +236,7 @@ async fn load(conn: &mut SqliteConnection, now: i64) -> Result<BuildingOverview,
                 agent_name: row.agent_name,
                 waiting_approval: row.waiting_approval,
                 cancel_requested: row.cancel_requested,
+                waiting_instruction: row.waiting_instruction,
                 usage: RunUsage {
                     input_tokens: row.input_tokens,
                     output_tokens: row.output_tokens,

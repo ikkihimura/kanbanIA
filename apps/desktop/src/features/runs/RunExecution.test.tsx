@@ -41,6 +41,7 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   getStoryRelations: vi.fn(),
   listAgents: vi.fn(),
   startRun: vi.fn(),
+  endRunSession: vi.fn(),
   getRunOutput: vi.fn(),
   getRunParticipants: vi.fn(),
   onRunActivity: vi.fn(),
@@ -116,6 +117,9 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    waitingInstructionSince: null,
+    endRequestedAt: null,
+    turn: 1,
     costLimitUsdMicros: null,
     ...overrides,
   };
@@ -168,6 +172,7 @@ function detail(
     eventsTruncated: false,
     startRequest: null,
     cancelReason: null,
+    instructions: [],
     worktree: null,
     approvals: [],
     outputRemovedAt: null,
@@ -214,6 +219,7 @@ function settings(overrides: Partial<RunSettings> = {}): RunSettings {
   return {
     maxConcurrency: 2,
     timeoutMinutes: 30,
+    idleMinutes: 10,
     claudeAcpPath: null,
     codexAcpPath: null,
     nodePath: null,
@@ -1372,9 +1378,7 @@ describe("Sistema → Ejecuciones", () => {
       screen.getByRole("heading", { name: "Ejecuciones" }),
     ).toBeInTheDocument();
     const concurrency = await screen.findByLabelText("Ejecuciones a la vez");
-    const timeout = screen.getByLabelText(
-      "Tiempo máximo por ejecución (minutos)",
-    );
+    const timeout = screen.getByLabelText("Tiempo máximo por turno (minutos)");
     expect(concurrency).toHaveValue(2);
     expect(timeout).toHaveValue(30);
     expect(concurrency).toHaveAccessibleDescription(
@@ -1401,6 +1405,7 @@ describe("Sistema → Ejecuciones", () => {
       expectedRevision: 1,
       maxConcurrency: 3,
       timeoutMinutes: 45,
+      idleMinutes: 10,
       claudeAcpPath: null,
       codexAcpPath: null,
       nodePath: null,
@@ -1444,7 +1449,7 @@ describe("Sistema → Ejecuciones", () => {
     await user.click(screen.getByRole("button", { name: "Guardar" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "La configuración cambió mientras la editabas. Ahora es: 4 a la vez, 60 min, limpieza a partir de 30 días, sin tope de gasto por defecto, sin adaptador de Claude Code, sin adaptador de Codex, sin ruta de node, sin modelo local y sin notificaciones de permisos.",
+      "La configuración cambió mientras la editabas. Ahora es: 4 a la vez, 60 min por turno, 10 min sin indicaciones, limpieza a partir de 30 días, sin tope de gasto por defecto, sin adaptador de Claude Code, sin adaptador de Codex, sin ruta de node, sin modelo local y sin notificaciones de permisos.",
     );
     // Lo escrito se conserva.
     expect(concurrency).toHaveValue(1);
@@ -1454,6 +1459,7 @@ describe("Sistema → Ejecuciones", () => {
       expectedRevision: 5,
       maxConcurrency: 1,
       timeoutMinutes: 30,
+      idleMinutes: 10,
       claudeAcpPath: null,
       codexAcpPath: null,
       nodePath: null,
@@ -1480,7 +1486,7 @@ describe("Sistema → Ejecuciones", () => {
     render(<RunSettingsPanel />);
 
     const timeout = await screen.findByLabelText(
-      "Tiempo máximo por ejecución (minutos)",
+      "Tiempo máximo por turno (minutos)",
     );
     await user.click(screen.getByRole("button", { name: "Guardar" }));
     const error = await screen.findByText(
@@ -1977,6 +1983,7 @@ describe("Sistema → Ejecuciones: adaptador de Claude Code", () => {
       expectedRevision: 1,
       maxConcurrency: 3,
       timeoutMinutes: 30,
+      idleMinutes: 10,
       claudeAcpPath: null,
       codexAcpPath: null,
       nodePath: null,
@@ -2644,6 +2651,7 @@ describe("Sistema → Ejecuciones: Codex", () => {
       expectedRevision: 1,
       maxConcurrency: 2,
       timeoutMinutes: 30,
+      idleMinutes: 10,
       claudeAcpPath: ACP_PATH,
       codexAcpPath: CODEX_PATH,
       nodePath: null,
@@ -3649,5 +3657,190 @@ describe("HU-039: iniciar con Claude Code con clave de API", () => {
         /necesita un tope de gasto: prepara un intento nuevo con tope/,
       );
     });
+  });
+});
+
+describe("HU-048: minutos sin indicaciones en Sistema → Ejecuciones", () => {
+  const LABEL = "Minutos sin indicaciones antes de cerrar la sesión";
+
+  it("muestra el valor, valida el rango en local y lo guarda como idleMinutes", async () => {
+    const user = userEvent.setup();
+    mocked.getRunSettings.mockResolvedValue(settings({ idleMinutes: 15 }));
+    mocked.updateRunSettings.mockResolvedValue(
+      settings({ idleMinutes: 45, revision: 2 }),
+    );
+    render(<RunSettingsPanel />);
+
+    const idle = await screen.findByLabelText(LABEL);
+    expect(idle).toHaveValue(15);
+    expect(idle).toHaveAccessibleDescription(
+      /Entre 1 y 120\. .*se cierra sola y el intento queda «Completado»/,
+    );
+    // El tiempo máximo dice que es por turno.
+    expect(
+      screen.getByLabelText("Tiempo máximo por turno (minutos)"),
+    ).toHaveAccessibleDescription(/plazo de cada turno de la sesión/);
+
+    await user.clear(idle);
+    await user.type(idle, "121");
+    expect(mocked.setUnsavedChanges).toHaveBeenLastCalledWith(true);
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+    expect(mocked.updateRunSettings).not.toHaveBeenCalled();
+    expect(idle).toHaveAttribute("aria-invalid", "true");
+    expect(idle).toHaveAccessibleDescription(
+      /Escribe un número entero de minutos entre 1 y 120\./,
+    );
+
+    await user.clear(idle);
+    await user.type(idle, "45");
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+    expect(mocked.updateRunSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedRevision: 1, idleMinutes: 45 }),
+    );
+    expect(
+      await screen.findByText("✓ Configuración guardada."),
+    ).toBeInTheDocument();
+    expect(idle).toHaveValue(45);
+    expect(idle).not.toHaveAttribute("aria-invalid");
+  });
+
+  it("un error del núcleo en idleMinutes aparece junto a su campo", async () => {
+    const user = userEvent.setup();
+    mocked.updateRunSettings.mockRejectedValue(
+      validation("idleMinutes", "La espera debe estar entre 1 y 120."),
+    );
+    render(<RunSettingsPanel />);
+
+    const idle = await screen.findByLabelText(LABEL);
+    await user.click(screen.getByRole("button", { name: "Guardar" }));
+    const error = await screen.findByText(
+      "La espera debe estar entre 1 y 120.",
+    );
+    expect(idle.getAttribute("aria-describedby")).toContain(error.id);
+    expect(idle).toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByText(/No se pudo guardar/)).not.toBeInTheDocument();
+  });
+});
+
+describe("HU-048: indicaciones en el detalle del intento", () => {
+  const request = {
+    repositoryId: "g1",
+    executor: { kind: "claudeAcp" },
+    requestedAt: "2026-11-12T10:02:00Z",
+    dispatchedAt: "2026-11-12T10:02:01Z",
+    voidedAt: null,
+  } as const;
+  const waiting = summary({
+    state: "waiting_instruction",
+    waitingInstructionSince: "2026-11-12T10:05:00Z",
+    turn: 2,
+  });
+
+  it("lista las indicaciones como texto plano, con su estado, y describe sus eventos", async () => {
+    const user = userEvent.setup();
+    mocked.listStoryRuns.mockResolvedValue([waiting]);
+    mocked.getRun.mockResolvedValue(
+      detail(waiting, {
+        startRequest: request,
+        instructions: [
+          {
+            id: "i1",
+            runId: "r1",
+            number: 1,
+            text: "Añade **pruebas** <b>ya</b>",
+            createdAt: "2026-11-12T10:03:00Z",
+            deliveredAt: "2026-11-12T10:03:01Z",
+          },
+          {
+            id: "i2",
+            runId: "r1",
+            number: 2,
+            text: "Y el README",
+            createdAt: "2026-11-12T10:06:00Z",
+            deliveredAt: null,
+          },
+        ],
+        events: [
+          {
+            sequence: 1,
+            at: "2026-11-12T10:03:00Z",
+            event: {
+              kind: "instruction_sent",
+              number: 1,
+              sha256: "ab".repeat(32),
+              chars: 27,
+            },
+          },
+          {
+            sequence: 2,
+            at: "2026-11-12T10:03:01Z",
+            event: { kind: "instruction_delivered", number: 1, turn: 2 },
+          },
+          {
+            sequence: 3,
+            at: "2026-11-12T10:05:00Z",
+            event: { kind: "turn_ended", turn: 2 },
+          },
+        ],
+      }),
+    );
+    renderPanel();
+    const region = await openDetail(user);
+
+    const list = within(region).getByRole("region", { name: "Indicaciones" });
+    const items = within(list).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveTextContent(/^Indicación #1 · .*Entregada/);
+    expect(within(list).getByText("Añade **pruebas** <b>ya</b>")).toBeVisible();
+    expect(list.querySelector("strong:not(:first-child), b")).toBeNull();
+    expect(items[1]).toHaveTextContent(/^Indicación #2 · .*Pendiente/);
+    expect(items[1]).toHaveTextContent("Y el README");
+
+    expect(region).toHaveTextContent("Esperando tu indicación");
+    expect(region).toHaveTextContent(
+      /El agente terminó su turno 2 y la sesión sigue abierta: espera tu indicación\./,
+    );
+    expect(region).toHaveTextContent("Indicación #1 enviada (27 caracteres)");
+    expect(region).toHaveTextContent(
+      "Indicación #1 entregada al agente (turno 2)",
+    );
+    expect(region).toHaveTextContent("Turno 2 terminado");
+  });
+
+  it("permite terminar la sesión desde el detalle, con confirmación", async () => {
+    const user = userEvent.setup();
+    mocked.listStoryRuns.mockResolvedValue([waiting]);
+    mocked.getRun.mockResolvedValue(detail(waiting, { startRequest: request }));
+    mocked.endRunSession.mockResolvedValue({
+      ...waiting,
+      endRequestedAt: "2026-11-12T10:07:00Z",
+    });
+    renderPanel();
+    const region = await openDetail(user);
+
+    await user.click(
+      within(region).getByRole("button", { name: "Terminar sesión" }),
+    );
+    expect(mocked.endRunSession).not.toHaveBeenCalled();
+    await user.click(
+      within(region).getByRole("button", { name: "Sí, terminar sesión" }),
+    );
+    expect(mocked.endRunSession).toHaveBeenCalledWith({
+      requestId: expect.stringMatching(/\S/) as string,
+      projectId: "p1",
+      runId: "r1",
+    });
+  });
+
+  it("un intento sin indicaciones no muestra la lista ni el botón de terminar", async () => {
+    const user = userEvent.setup();
+    renderPanel();
+    const region = await openDetail(user);
+    expect(
+      within(region).queryByRole("region", { name: "Indicaciones" }),
+    ).toBeNull();
+    expect(
+      within(region).queryByRole("button", { name: "Terminar sesión" }),
+    ).toBeNull();
   });
 });

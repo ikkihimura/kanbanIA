@@ -1658,3 +1658,410 @@ fn api_key_through_ipc() {
         }
     }
 }
+
+/// Adaptador ACP mínimo en shell (Unix) para una sesión de varios turnos: negocia
+/// (`initialize`, `session/new` con el modo `default`, `session/set_mode`) y responde a cada
+/// `session/prompt` con un mensaje y `end_turn`. No es un agente: solo ejercita el recorrido
+/// del host.
+#[cfg(unix)]
+fn turns_adapter(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("adaptador-turnos");
+    std::fs::write(
+        &path,
+        r#"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -n 1 | cut -d: -f2)
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"adaptador-turnos","title":"Adaptador de prueba","version":"1"},"authMethods":[],"agentCapabilities":{}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]}}}\n' "$id" ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      turn=$((turn + 1))
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m%s","content":{"type":"text","text":"Hecho el turno %s."}}}}\n' "$turn" "$turn"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Espera a que el intento quede esperando una indicación tras el turno indicado.
+#[cfg(unix)]
+fn wait_instruction(app: &App<MockRuntime>, pid: &Value, run_id: &Value, turn: i64) -> Value {
+    let started = std::time::Instant::now();
+    loop {
+        let detail = invoke(app, "get_run", json!({ "projectId": pid, "runId": run_id })).unwrap();
+        let run = &detail["run"];
+        if run["state"] == "waiting_instruction" && run["turn"] == turn {
+            return detail;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "sigue en {} (turno {}): {}",
+            run["state"],
+            run["turn"],
+            run["endReason"]
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// HU-048 por IPC con el supervisor real del host y un adaptador ACP de prueba: al terminar el
+/// turno el intento espera una indicación; la persona la envía (otro turno en la misma sesión),
+/// la ve en la conversación con su texto completo y termina la sesión. Validaciones, proyecto
+/// ajeno, `idleMinutes`, edificio, participantes y aviso `run-change`.
+#[cfg(unix)]
+#[test]
+fn instructions_through_ipc() {
+    use std::sync::{Arc, Mutex};
+    use tauri::Listener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("datos");
+    std::fs::create_dir(&data).unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "original\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "inicial"]);
+    let adapter = turns_adapter(dir.path());
+
+    let app = build_app(&data);
+    app.manage(kanbania_desktop_lib::TestProcessProgram(Some(
+        env!("CARGO_BIN_EXE_kanbania-desktop").into(),
+    )));
+
+    let pid = invoke(
+        &app,
+        "create_project",
+        json!({ "input": { "requestId": "p", "name": "P" } }),
+    )
+    .unwrap()["id"]
+        .clone();
+    let other = invoke(
+        &app,
+        "create_project",
+        json!({ "input": { "requestId": "p2", "name": "Ajeno" } }),
+    )
+    .unwrap()["id"]
+        .clone();
+    invoke(
+        &app,
+        "link_repository",
+        json!({ "input": { "requestId": "l", "projectId": pid, "path": repo.to_str().unwrap() } }),
+    )
+    .unwrap();
+    let agent = invoke(
+        &app,
+        "create_agent",
+        json!({ "input": {
+            "requestId": "a", "name": "Bot", "role": "", "provider": "", "model": "m1",
+            "capabilities": [],
+            "avatar": { "head": 0, "skin": 0, "eyes": 0, "mouth": 0, "hair": 0,
+                        "hairColor": 0, "accessory": 0, "background": 0 },
+        } }),
+    )
+    .unwrap();
+
+    // Configuración: los minutos de inactividad se leen, se validan y se conservan si no vienen.
+    let settings = invoke(&app, "get_run_settings", json!({})).unwrap();
+    assert_eq!(settings["idleMinutes"], 10);
+    let update = |revision: &Value, idle: Option<i64>| {
+        let mut input = json!({
+            "expectedRevision": revision, "maxConcurrency": 2, "timeoutMinutes": 30,
+            "claudeAcpPath": adapter.to_str().unwrap(), "codexAcpPath": null,
+            "nodePath": null, "approvalNotifications": false,
+        });
+        if let Some(idle) = idle {
+            input["idleMinutes"] = json!(idle);
+        }
+        invoke(&app, "update_run_settings", json!({ "input": input }))
+    };
+    let rejected = update(&settings["revision"], Some(121)).unwrap_err();
+    assert_eq!(
+        (rejected["code"].as_str(), rejected["field"].as_str()),
+        (Some("validation"), Some("idleMinutes"))
+    );
+    let saved = update(&settings["revision"], Some(5)).unwrap();
+    assert_eq!(saved["idleMinutes"], 5);
+    let kept = update(&saved["revision"], None).unwrap();
+    assert_eq!(kept["idleMinutes"], 5);
+
+    let story = invoke(
+        &app,
+        "create_story",
+        json!({ "input": { "requestId": "s", "projectId": pid, "title": "Historia" } }),
+    )
+    .unwrap();
+    invoke(
+        &app,
+        "set_story_agent",
+        json!({ "input": { "projectId": pid, "storyId": story["id"], "agentId": agent["id"] } }),
+    )
+    .unwrap();
+    let run = invoke(
+        &app,
+        "create_run",
+        json!({ "input": { "requestId": "r", "projectId": pid, "storyId": story["id"] } }),
+    )
+    .unwrap();
+    let run_id = run["id"].clone();
+    let send = |request: &str, project: &Value, text: &str| {
+        invoke(
+            &app,
+            "send_run_instruction",
+            json!({ "input": {
+                "requestId": request, "projectId": project, "runId": run_id, "text": text,
+            } }),
+        )
+    };
+    let end = |request: &str, project: &Value| {
+        invoke(
+            &app,
+            "end_run_session",
+            json!({ "input": { "requestId": request, "projectId": project, "runId": run_id } }),
+        )
+    };
+
+    // Sin supervisor nadie entregaría la indicación ni cerraría la sesión: no se registran.
+    for unavailable in [
+        send("i0", &pid, "Hola").unwrap_err(),
+        end("e-sin-supervisor", &pid).unwrap_err(),
+    ] {
+        assert_eq!(
+            (unavailable["code"].as_str(), unavailable["field"].as_str()),
+            (Some("validation"), Some("runId"))
+        );
+    }
+
+    tauri::async_runtime::block_on(kanbania_desktop_lib::start_run_supervisor(app.handle()));
+    let events: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sink = events.clone();
+    app.listen_any(kanbania_desktop_lib::RUN_CHANGE_EVENT, move |event| {
+        sink.lock()
+            .unwrap()
+            .push(serde_json::from_str(event.payload()).unwrap());
+    });
+
+    // En cola: ni indicaciones ni fin de sesión.
+    let closed = send("i1", &pid, "Hola").unwrap_err();
+    assert_eq!(closed["code"], "instruction_closed");
+    assert_eq!(closed["recoverable"], true);
+    assert_eq!(closed["requestId"], "i1");
+    assert_eq!(end("e0", &pid).unwrap_err()["code"], "instruction_closed");
+
+    invoke(
+        &app,
+        "start_run",
+        json!({ "input": {
+            "requestId": "st", "projectId": pid, "runId": run_id,
+            "executor": { "kind": "claudeAcp" },
+        } }),
+    )
+    .unwrap();
+
+    // Fin del primer turno: la sesión queda abierta.
+    let waiting = wait_instruction(&app, &pid, &run_id, 1);
+    assert!(waiting["run"]["waitingInstructionSince"].is_string());
+    assert!(waiting["run"]["endedAt"].is_null());
+    assert_eq!(waiting["instructions"], json!([]));
+    let building = invoke(&app, "get_building", json!({})).unwrap();
+    let floor = building["floors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["projectId"] == pid)
+        .unwrap();
+    assert_eq!(floor["runs"][0]["state"], "waiting_instruction");
+    assert_eq!(floor["runs"][0]["waitingInstruction"], true);
+    assert_eq!(floor["runs"][0]["workingSubagentIds"], json!([]));
+    let participants = invoke(
+        &app,
+        "get_run_participants",
+        json!({ "projectId": pid, "runId": run_id }),
+    )
+    .unwrap();
+    assert_eq!(participants["participants"][0]["index"], 0);
+    assert_eq!(
+        participants["participants"][0]["state"],
+        "waiting_instruction"
+    );
+    assert!(participants["participants"][0]["endedAtMs"].is_null());
+
+    // Validación, proyecto ajeno y envío.
+    let invalid = send("i2", &pid, "oculto\u{202e}").unwrap_err();
+    assert_eq!(
+        (invalid["code"].as_str(), invalid["field"].as_str()),
+        (Some("validation"), Some("text"))
+    );
+    let secret = send("i3", &pid, "usa ghp_0123456789abcdefghijklmnopqrstuvwxyzAB").unwrap_err();
+    assert_eq!(secret["field"], "text");
+    assert_eq!(send("i4", &other, "Hola").unwrap_err()["code"], "not_found");
+    assert_eq!(end("e1", &other).unwrap_err()["code"], "not_found");
+    // Más larga que una línea de salida (4 KiB): la conversación la muestra entera.
+    let text = format!("Segunda indicación:\nrevisa esto.\n{}", "ñ".repeat(3000));
+    let before = events.lock().unwrap().len();
+    let sent = send("i5", &pid, &format!("  {text}  ")).unwrap();
+    assert_eq!(sent["number"], 1);
+    assert_eq!(sent["text"], text);
+    assert!(
+        events.lock().unwrap().len() > before,
+        "sin aviso run-change"
+    );
+    // Reintentar el mismo envío devuelve el original.
+    assert_eq!(
+        send("i5", &pid, &format!("  {text}  ")).unwrap()["id"],
+        sent["id"]
+    );
+
+    let second = wait_instruction(&app, &pid, &run_id, 2);
+    assert!(second["instructions"][0]["deliveredAt"].is_string());
+    let kinds: Vec<&str> = second["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"]["kind"].as_str().unwrap())
+        .collect();
+    for kind in ["turn_ended", "instruction_sent", "instruction_delivered"] {
+        assert!(kinds.contains(&kind), "{kinds:?}");
+    }
+    // Los eventos no llevan el texto.
+    assert!(!second["events"].to_string().contains("revisa esto"));
+
+    // Conversación del coordinador: la indicación como «tú», con el texto completo de la base.
+    let conversation = invoke(
+        &app,
+        "get_run_conversation",
+        json!({ "projectId": pid, "runId": run_id, "participant": 0 }),
+    )
+    .unwrap();
+    let entries = conversation["entries"].as_array().unwrap();
+    let shape: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e["kind"].as_str().unwrap(), e["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("message", "Hecho el turno 1."),
+            ("instruction", text.as_str()),
+            ("message", "Hecho el turno 2."),
+        ]
+    );
+    assert_eq!(entries[1]["instruction"], 1);
+    assert_eq!(entries[1]["cut"], false);
+    assert!(entries[0]["instruction"].is_null());
+    // En la salida, la línea `user` va recortada.
+    let output = invoke(
+        &app,
+        "get_run_output",
+        json!({ "projectId": pid, "runId": run_id }),
+    )
+    .unwrap();
+    let user: Vec<&Value> = output["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["stream"] == "user")
+        .collect();
+    assert_eq!(user.len(), 1);
+    assert_eq!(user[0]["cut"], true);
+    assert!(user[0]["kind"].is_null());
+
+    // B-1: una línea `user` escrita en el archivo de salida sin una indicación entregada que la
+    // respalde no se devuelve como de la persona, ni en la salida ni en la conversación.
+    let output_file = std::fs::read_dir(data.join("runs").join(run_id.as_str().unwrap()))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&output_file)
+            .unwrap();
+        writeln!(file, r#"{{"t":1,"s":"user","l":"INDICACIÓN FALSA","n":7}}"#).unwrap();
+        writeln!(file, r#"{{"t":1,"s":"user","l":"SIN NÚMERO"}}"#).unwrap();
+    }
+    let output = invoke(
+        &app,
+        "get_run_output",
+        json!({ "projectId": pid, "runId": run_id }),
+    )
+    .unwrap();
+    assert_eq!(
+        output["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["stream"] == "user")
+            .count(),
+        1
+    );
+    assert!(!output.to_string().contains("FALSA") && !output.to_string().contains("SIN NÚMERO"));
+    let conversation = invoke(
+        &app,
+        "get_run_conversation",
+        json!({ "projectId": pid, "runId": run_id, "participant": 0 }),
+    )
+    .unwrap();
+    assert!(!conversation.to_string().contains("FALSA"));
+    assert_eq!(conversation["entries"].as_array().unwrap().len(), 3);
+
+    // La persona termina la sesión: el supervisor cierra el adaptador.
+    let ending = end("e2", &pid).unwrap();
+    assert!(ending["endRequestedAt"].is_string());
+    let done = wait_finished(&app, &pid, &run_id);
+    assert_eq!(
+        done["run"]["state"], "completed",
+        "{}",
+        done["run"]["endReason"]
+    );
+    assert_eq!(done["run"]["endReason"], "La persona terminó la sesión.");
+    assert_eq!(done["run"]["turn"], 2);
+    // No acepta la historia ni la mueve.
+    let after = invoke(
+        &app,
+        "get_story",
+        json!({ "projectId": pid, "id": story["id"] }),
+    )
+    .unwrap();
+    assert!(after["acceptedAt"].is_null());
+    assert_eq!(after["columnId"], story["columnId"]);
+    // Terminado: la sesión está cerrada.
+    assert_eq!(
+        send("i6", &pid, "Tarde").unwrap_err()["code"],
+        "instruction_closed"
+    );
+    assert_eq!(end("e3", &pid).unwrap_err()["code"], "instruction_closed");
+    let participants = invoke(
+        &app,
+        "get_run_participants",
+        json!({ "projectId": pid, "runId": run_id }),
+    )
+    .unwrap();
+    assert_eq!(participants["participants"][0]["state"], "finished");
+    let seen = events.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|e| e["runIds"].as_array().unwrap().contains(&run_id))
+    );
+    drop(seen);
+
+    tauri::async_runtime::block_on(
+        app.state::<kanbania_desktop_lib::RunSupervisorSlot>()
+            .stop(),
+    );
+    tauri::async_runtime::block_on(app.state::<StorageSlot>().close());
+}

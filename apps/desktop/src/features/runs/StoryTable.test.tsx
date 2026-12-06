@@ -7,8 +7,11 @@ import type { Agent } from "../../contracts/generated/Agent";
 import type { RunActivityChange } from "../../contracts/generated/RunActivityChange";
 import type { RunChange } from "../../contracts/generated/RunChange";
 import type { RunDetail } from "../../contracts/generated/RunDetail";
+import type { ErrorPayload } from "../../contracts/generated/ErrorPayload";
 import type { RunExecutor } from "../../contracts/generated/RunExecutor";
+import type { RunInstruction } from "../../contracts/generated/RunInstruction";
 import type { RunParticipant } from "../../contracts/generated/RunParticipant";
+import type { RunSettings } from "../../contracts/generated/RunSettings";
 import type { RunSummary } from "../../contracts/generated/RunSummary";
 import type { StoryClaim } from "../../contracts/generated/StoryClaim";
 import * as commands from "../../shared/ipc/commands";
@@ -27,6 +30,10 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   listActiveClaims: vi.fn(),
   onRunActivity: vi.fn(),
   onRunChange: vi.fn(),
+  sendRunInstruction: vi.fn(),
+  endRunSession: vi.fn(),
+  getRunSettings: vi.fn(),
+  setUnsavedChanges: vi.fn(),
 }));
 
 const mocked = vi.mocked(commands);
@@ -64,14 +71,22 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    waitingInstructionSince: null,
+    endRequestedAt: null,
+    turn: 1,
     costLimitUsdMicros: null,
     ...overrides,
   };
 }
 
-function detail(run: RunSummary, executor: RunExecutor | null): RunDetail {
+function detail(
+  run: RunSummary,
+  executor: RunExecutor | null,
+  instructions: RunInstruction[] = [],
+): RunDetail {
   return {
     run,
+    instructions,
     startRequest:
       executor === null
         ? null
@@ -172,6 +187,7 @@ function setup(options: {
   claims?: StoryClaim[];
   overflow?: boolean;
   visible?: boolean;
+  instructions?: RunInstruction[];
 }) {
   const runs = options.runs ?? [summary()];
   mocked.listStoryRuns.mockResolvedValue(runs);
@@ -184,6 +200,7 @@ function setup(options: {
         options.executor === undefined
           ? { kind: "claudeAcp" }
           : options.executor,
+        options.instructions,
       ),
     );
   });
@@ -212,6 +229,8 @@ beforeEach(() => {
   activityHandlers.clear();
   changeHandlers.clear();
   mocked.listAgents.mockResolvedValue(TEAM);
+  mocked.setUnsavedChanges.mockResolvedValue(undefined);
+  mocked.getRunSettings.mockResolvedValue({ idleMinutes: 10 } as RunSettings);
   mocked.onRunActivity.mockImplementation((handler) => {
     activityHandlers.add(handler);
     return Promise.resolve(() => {
@@ -1009,5 +1028,401 @@ describe("Mesa: Codex con modelo local (HU-037)", () => {
       }),
     ).toBeVisible();
     expect(screen.queryByText(/Proceso de prueba/)).toBeNull();
+  });
+});
+
+describe("Mesa: indicaciones al coordinador (HU-048)", () => {
+  const waitingRun = (overrides: Partial<RunSummary> = {}) =>
+    summary({
+      state: "waiting_instruction",
+      waitingInstructionSince: "2026-12-05T10:00:00Z",
+      turn: 2,
+      ...overrides,
+    });
+  const WAITING_SCENE = [
+    participant(0, { state: "waiting_instruction" }),
+    participant(1, { state: "finished", endedAtMs: 9 }),
+  ];
+  const instruction = (
+    fields: Partial<RunInstruction> = {},
+  ): RunInstruction => ({
+    id: "i1",
+    runId: "r1",
+    number: 1,
+    text: "Sigue con las pruebas",
+    createdAt: "2026-12-05T10:01:00Z",
+    deliveredAt: null,
+    ...fields,
+  });
+  const box = () => screen.findByLabelText("Indicación para el coordinador");
+
+  it("en espera: el coordinador espera sin globo ni animación, con el turno y el cuadro habilitado", async () => {
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Intento #1 · Esperando tu indicación",
+      }),
+    ).toBeVisible();
+    expect(await screen.findByText("Turno 2")).toBeVisible();
+    const items = within(
+      await screen.findByRole("list", {
+        name: "Participantes del intento #1",
+      }),
+    ).getAllByRole("listitem");
+    const head = seat(items, 0);
+    expect(within(head).getByText("Esperando tu indicación")).toBeVisible();
+    expect(head).toHaveClass("mesa__seat--waiting_instruction");
+    expect(head).not.toHaveClass("mesa__seat--working");
+    // Nadie trabaja: ningún globo de pensamiento en toda la mesa.
+    expect(screen.queryByRole("button", { name: /Pensamiento de/ })).toBeNull();
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    const text = await box();
+    expect(text).not.toHaveAttribute("readonly");
+    expect(text).not.toHaveAttribute("aria-disabled");
+    expect(text).toHaveAccessibleDescription(
+      /La sesión se cierra sola tras 10 minutos sin indicaciones\. Terminar la sesión no acepta la historia\./,
+    );
+    expect(text).toHaveAccessibleDescription(/0 de 4\s000 caracteres/);
+    expect(screen.getByRole("button", { name: "Enviar" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Terminar sesión" }),
+    ).toBeEnabled();
+  });
+
+  it("en espera nadie figura trabajando aunque la última foto diga otra cosa", async () => {
+    setup({
+      runs: [waitingRun()],
+      participants: [
+        participant(0, { activity: "Leo", activityKind: "tool" }),
+        participant(1, { activity: "Busco", activityKind: "tool" }),
+      ],
+    });
+    const items = within(
+      await screen.findByRole("list", {
+        name: "Participantes del intento #1",
+      }),
+    ).getAllByRole("listitem");
+    expect(
+      within(seat(items, 0)).getByText("Esperando tu indicación"),
+    ).toBeVisible();
+    expect(within(seat(items, 1)).getByText("Terminado")).toBeVisible();
+    expect(screen.queryByText("Trabajando")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Pensamiento de/ })).toBeNull();
+  });
+
+  it("sin poder leer la configuración no dice ningún número de minutos", async () => {
+    mocked.getRunSettings.mockRejectedValue(new Error("sin almacén"));
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+    const text = await box();
+    await waitFor(() => {
+      expect(text).toHaveAccessibleDescription(
+        /La sesión se cierra sola tras un tiempo sin indicaciones\./,
+      );
+    });
+    expect(text).not.toHaveAccessibleDescription(/minutos? sin indicaciones/);
+  });
+
+  it("enviar manda el texto recortado con proyecto, intento y requestId; después vacía, anuncia y devuelve el foco", async () => {
+    const user = userEvent.setup();
+    mocked.sendRunInstruction.mockResolvedValue(instruction({ number: 3 }));
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+
+    const text = await box();
+    await user.type(text, "  Añade **pruebas**\ny revisa el README  ");
+    expect(mocked.setUnsavedChanges).toHaveBeenLastCalledWith(true);
+    const reads = mocked.listStoryRuns.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "Enviar" }));
+
+    expect(mocked.sendRunInstruction).toHaveBeenCalledTimes(1);
+    expect(mocked.sendRunInstruction).toHaveBeenCalledWith({
+      requestId: expect.stringMatching(/\S/) as string,
+      projectId: "p1",
+      runId: "r1",
+      text: "Añade **pruebas**\ny revisa el README",
+    });
+    expect(await screen.findByText("Indicación enviada (#3).")).toBeVisible();
+    expect(text).toHaveValue("");
+    expect(text).toHaveFocus();
+    await waitFor(() => {
+      expect(mocked.setUnsavedChanges).toHaveBeenLastCalledWith(false);
+    });
+    // Se relee el intento.
+    await waitFor(() => {
+      expect(mocked.listStoryRuns.mock.calls.length).toBeGreaterThan(reads);
+    });
+
+    // Otro envío estrena `requestId`.
+    await user.type(text, "Otra");
+    await user.click(screen.getByRole("button", { name: "Enviar" }));
+    const [first, second] = mocked.sendRunInstruction.mock.calls;
+    expect(second?.[0].requestId).not.toBe(first?.[0].requestId);
+  });
+
+  it("⌘+Intro y Ctrl+Intro envían; Intro solo añade una línea", async () => {
+    const user = userEvent.setup();
+    mocked.sendRunInstruction.mockResolvedValue(instruction());
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+
+    const text = await box();
+    await user.type(text, "Uno{Enter}dos");
+    expect(text).toHaveValue("Uno\ndos");
+    expect(mocked.sendRunInstruction).not.toHaveBeenCalled();
+
+    await user.keyboard("{Meta>}{Enter}{/Meta}");
+    await waitFor(() => {
+      expect(mocked.sendRunInstruction).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "Uno\ndos" }),
+      );
+    });
+    await waitFor(() => {
+      expect(text).toHaveValue("");
+    });
+    await user.type(text, "Tres");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() => {
+      expect(mocked.sendRunInstruction).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("con un error conserva el borrador y repite con el mismo requestId", async () => {
+    const user = userEvent.setup();
+    mocked.sendRunInstruction
+      .mockRejectedValueOnce({
+        code: "internal",
+        message: "La base está ocupada.",
+        recoverable: true,
+      } satisfies ErrorPayload)
+      .mockResolvedValue(instruction());
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+
+    const text = await box();
+    await user.type(text, "Revisa el fallo");
+    await user.click(screen.getByRole("button", { name: "Enviar" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No se envió la indicación: La base está ocupada.",
+    );
+    expect(text).toHaveValue("Revisa el fallo");
+    expect(screen.queryByText(/Indicación enviada/)).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Enviar" }));
+    await waitFor(() => {
+      expect(mocked.sendRunInstruction).toHaveBeenCalledTimes(2);
+    });
+    const [first, second] = mocked.sendRunInstruction.mock.calls;
+    expect(second?.[0].requestId).toBe(first?.[0].requestId);
+    expect(await screen.findByText("Indicación enviada (#1).")).toBeVisible();
+  });
+
+  it("un error de validación del texto aparece junto al cuadro; vacío o demasiado largo no se envía", async () => {
+    const user = userEvent.setup();
+    mocked.sendRunInstruction.mockRejectedValue({
+      code: "validation",
+      field: "text",
+      message: "El texto parece contener un secreto.",
+      recoverable: true,
+    } satisfies ErrorPayload);
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+
+    const text = await box();
+    await user.click(screen.getByRole("button", { name: "Enviar" }));
+    expect(mocked.sendRunInstruction).not.toHaveBeenCalled();
+    expect(text).toHaveAttribute("aria-invalid", "true");
+    expect(text).toHaveAccessibleDescription(
+      /Escribe la indicación antes de enviarla\./,
+    );
+
+    await user.click(text);
+    await user.paste("x".repeat(4001));
+    expect(text).toHaveAccessibleDescription(/4\s001 de 4\s000 caracteres/);
+    await user.click(screen.getByRole("button", { name: "Enviar" }));
+    expect(mocked.sendRunInstruction).not.toHaveBeenCalled();
+    expect(text).toHaveAccessibleDescription(/como máximo 4\s000 caracteres/);
+
+    await user.clear(text);
+    await user.type(text, "clave");
+    await user.click(screen.getByRole("button", { name: "Enviar" }));
+    await waitFor(() => {
+      expect(text).toHaveAccessibleDescription(
+        /El texto parece contener un secreto\./,
+      );
+    });
+    expect(text).toHaveValue("clave");
+  });
+
+  it("instruction_closed muestra su mensaje, conserva el borrador y relee el intento", async () => {
+    const user = userEvent.setup();
+    mocked.sendRunInstruction.mockRejectedValue({
+      code: "instruction_closed",
+      message: "La sesión se cerró por inactividad.",
+      recoverable: true,
+    } satisfies ErrorPayload);
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+
+    const text = await box();
+    await user.type(text, "Sigue");
+    const reads = mocked.listStoryRuns.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "Enviar" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "La sesión se cerró por inactividad.",
+    );
+    expect(text).toHaveValue("Sigue");
+    await waitFor(() => {
+      expect(mocked.listStoryRuns.mock.calls.length).toBeGreaterThan(reads);
+    });
+  });
+
+  it("mientras el agente trabaja el cuadro se ve bloqueado con su explicación", async () => {
+    const user = userEvent.setup();
+    setup({ participants: [participant(0)] });
+
+    const text = await box();
+    expect(text).toHaveAttribute("readonly");
+    expect(text).toHaveAttribute("aria-disabled", "true");
+    expect(text).toHaveAccessibleDescription(
+      /Podrás escribirle cuando termine su turno\./,
+    );
+    expect(screen.getByRole("button", { name: "Enviar" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Terminar sesión" }),
+    ).toBeDisabled();
+    await user.type(text, "hola");
+    await user.keyboard("{Meta>}{Enter}{/Meta}");
+    expect(text).toHaveValue("");
+    expect(mocked.sendRunInstruction).not.toHaveBeenCalled();
+  });
+
+  it("el proceso de prueba, la cola y los intentos terminados no tienen cuadro de indicaciones", async () => {
+    const { unmount } = setup({
+      executor: { kind: "testProcess", scenario: "slow" },
+    });
+    expect(
+      await screen.findByText(/proceso de\s+prueba: no hay/),
+    ).toBeVisible();
+    expect(
+      screen.queryByLabelText("Indicación para el coordinador"),
+    ).toBeNull();
+    unmount();
+
+    setup({
+      runs: [summary({ state: "completed", endedAt: "2026-12-05T10:00:00Z" })],
+      participants: [participant(0, { state: "finished" })],
+    });
+    expect(await screen.findByText("Terminado")).toBeVisible();
+    expect(
+      screen.queryByLabelText("Indicación para el coordinador"),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Terminar sesión" }),
+    ).toBeNull();
+  });
+
+  it("con una indicación enviada sin entregar no admite otra", async () => {
+    setup({
+      runs: [waitingRun()],
+      participants: WAITING_SCENE,
+      instructions: [
+        instruction({ number: 1, deliveredAt: "2026-12-05T10:01:01Z" }),
+        instruction({ id: "i2", number: 2 }),
+      ],
+    });
+    const text = await box();
+    await waitFor(() => {
+      expect(text).toHaveAccessibleDescription(
+        /La indicación #2 está enviada: el agente aún no la ha recibido\./,
+      );
+    });
+    expect(text).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Enviar" })).toBeDisabled();
+  });
+
+  it("«Terminar sesión» pide confirmación en línea y llama a endRunSession", async () => {
+    const user = userEvent.setup();
+    mocked.endRunSession.mockResolvedValue(
+      waitingRun({ endRequestedAt: "2026-12-05T10:05:00Z" }),
+    );
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+    await box();
+
+    await user.click(screen.getByRole("button", { name: "Terminar sesión" }));
+    expect(mocked.endRunSession).not.toHaveBeenCalled();
+    const confirm = screen.getByRole("group", { name: "Terminar sesión" });
+    expect(confirm).toHaveTextContent(
+      "¿Terminar la sesión del intento #1? El agente se cierra y el intento queda «Completado». No acepta la historia.",
+    );
+    // Sin diálogo modal; el foco va a la opción que no cambia nada.
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const keep = within(confirm).getByRole("button", { name: "No, seguir" });
+    expect(keep).toHaveFocus();
+
+    await user.click(keep);
+    expect(screen.queryByRole("group", { name: "Terminar sesión" })).toBeNull();
+    expect(mocked.endRunSession).not.toHaveBeenCalled();
+    const trigger = screen.getByRole("button", { name: "Terminar sesión" });
+    expect(trigger).toHaveFocus();
+
+    await user.click(trigger);
+    const reads = mocked.listStoryRuns.mock.calls.length;
+    await user.click(
+      screen.getByRole("button", { name: "Sí, terminar sesión" }),
+    );
+    expect(mocked.endRunSession).toHaveBeenCalledWith({
+      requestId: expect.stringMatching(/\S/) as string,
+      projectId: "p1",
+      runId: "r1",
+    });
+    await waitFor(() => {
+      expect(mocked.listStoryRuns.mock.calls.length).toBeGreaterThan(reads);
+    });
+    expect(screen.queryByRole("group", { name: "Terminar sesión" })).toBeNull();
+  });
+
+  it("si terminar la sesión falla, lo dice y conserva la confirmación", async () => {
+    const user = userEvent.setup();
+    mocked.endRunSession.mockRejectedValue({
+      code: "instruction_closed",
+      message: "El agente ya está en otro turno.",
+      recoverable: true,
+    } satisfies ErrorPayload);
+    setup({ runs: [waitingRun()], participants: WAITING_SCENE });
+    await box();
+    await user.click(screen.getByRole("button", { name: "Terminar sesión" }));
+    await user.click(
+      screen.getByRole("button", { name: "Sí, terminar sesión" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No se terminó la sesión: El agente ya está en otro turno.",
+    );
+  });
+
+  it("con el fin de la sesión pedido todo queda bloqueado y lo dice", async () => {
+    setup({
+      runs: [waitingRun({ endRequestedAt: "2026-12-05T10:05:00Z" })],
+      participants: WAITING_SCENE,
+    });
+    expect(
+      await screen.findByRole("heading", {
+        name: "Intento #1 · Terminando la sesión",
+      }),
+    ).toBeVisible();
+    const text = await box();
+    expect(text).toHaveAttribute("aria-disabled", "true");
+    expect(text).toHaveAccessibleDescription(/Terminando la sesión…/);
+    expect(screen.getByRole("button", { name: "Enviar" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Terminar sesión" }),
+    ).toBeDisabled();
+    expect(
+      screen
+        .getAllByRole("status")
+        .some((el) => el.textContent === "Terminando la sesión…"),
+    ).toBe(true);
+  });
+
+  it("la mesa prefiere la sesión en espera a un intento terminado posterior", () => {
+    const waiting = waitingRun({ id: "r1", number: 1 });
+    const done = summary({ id: "r2", number: 2, state: "failed" });
+    expect(pickTableRun([done, waiting])?.id).toBe("r1");
   });
 });

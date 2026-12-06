@@ -23,6 +23,22 @@ pub struct ReportedUsage {
     pub cost_usd_micros: Option<i64>,
 }
 
+impl ReportedUsage {
+    /// Anota un coste informado. El coste vigilado **nunca baja** durante la sesión: se guarda
+    /// el mayor de los vistos (el SDK de Claude Code informa un total acumulado, pero un
+    /// resultado de error puede traer ceros y `/clear` reinicia su cuenta; un agente tampoco
+    /// puede «rebajar» su gasto para esquivar el tope). Devuelve si cambió.
+    pub(crate) fn raise_cost(&mut self, micros: i64) -> bool {
+        match self.cost_usd_micros {
+            Some(current) if micros <= current => false,
+            _ => {
+                self.cost_usd_micros = Some(micros);
+                true
+            }
+        }
+    }
+}
+
 /// Coste leído de un `usage_update`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CostReading {
@@ -98,6 +114,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn the_watched_cost_never_goes_down() {
+        let mut usage = ReportedUsage::default();
+        assert!(usage.raise_cost(800_000));
+        assert!(!usage.raise_cost(300_000));
+        assert!(!usage.raise_cost(0));
+        assert_eq!(usage.cost_usd_micros, Some(800_000));
+        assert!(!usage.raise_cost(800_000));
+        assert!(usage.raise_cost(1_200_000));
+        assert_eq!(usage.cost_usd_micros, Some(1_200_000));
+        // El primer valor se guarda aunque sea 0.
+        let mut fresh = ReportedUsage::default();
+        assert!(fresh.raise_cost(0));
+        assert_eq!(fresh.cost_usd_micros, Some(0));
+    }
 
     #[test]
     fn only_finite_non_negative_usd_is_a_cost() {

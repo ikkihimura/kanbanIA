@@ -19,6 +19,11 @@ nodePath: string | null, approvalNotifications: boolean,
  */
 retentionDays?: number | null, 
 /**
+ * Minutos de espera sin indicaciones antes de cerrar una sesión (HU-048; 1..120). Ausente
+ * o `null` → se conserva el valor vigente. Fuera de rango → `validation` en `idleMinutes`.
+ */
+idleMinutes?: number | null, 
+/**
  * Tope de gasto por defecto (HU-038). Tres casos, para poder quitarlo: campo **ausente** →
  * se conserva el vigente; `null` → sin tope; un número → ese tope (0,01–1 000 USD en
  * millonésimas de dólar; fuera de rango → `validation` en `defaultCostLimitUsdMicros`).

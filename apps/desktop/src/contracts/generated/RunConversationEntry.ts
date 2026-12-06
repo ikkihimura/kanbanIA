@@ -3,7 +3,8 @@ import type { RunOutputKind } from "./RunOutputKind";
 
 /**
  * Una línea de la conversación de un participante (HU-033): lo que el agente **reporta**, dato
- * no confiable (texto plano o Markdown sin HTML en la UI).
+ * no confiable (texto plano o Markdown sin HTML en la UI). Las de tipo `instruction` (HU-048)
+ * son las indicaciones de la persona al coordinador, con su texto completo.
  */
 export type RunConversationEntry = { 
 /**
@@ -11,10 +12,14 @@ export type RunConversationEntry = {
  */
 cursor: string, atMs: number, 
 /**
- * `message`, `thought`, `tool`, `plan` o `permission` (nunca `usage`).
+ * `message`, `thought`, `tool`, `plan`, `permission` o `instruction` (nunca `usage`).
  */
 kind: RunOutputKind, text: string, 
 /**
  * La línea superaba 4 KiB y se cortó.
  */
-cut: boolean, };
+cut: boolean, 
+/**
+ * Número de la indicación en las entradas `instruction` (HU-048); `null` en las demás.
+ */
+instruction: number | null, };

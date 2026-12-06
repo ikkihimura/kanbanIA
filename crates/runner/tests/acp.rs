@@ -21,11 +21,12 @@ use kanbania_core::features::relations::{SetStoryAgentInput, set_story_agent};
 use kanbania_core::features::repositories::{LinkRepositoryInput, link_repository};
 use kanbania_core::features::runs::{
     APPROVAL_TTL_MS, AcpAgent, AcpSessionInfo, ApprovalDecision, ApprovalState, CancelRunInput,
-    CostLimitChange, CreateRunInput, DecideApprovalInput, RunActivityChange, RunActivityKind,
-    RunApproval, RunDetail, RunEvent, RunExecutor, RunOutputKind, RunOutputLine, RunOutputStream,
-    RunParticipantState, RunParticipantsView, RunState, RunSummary, RunUsage, StartRunInput,
-    SupervisorToken, UpdateRunSettingsInput, cancel_run, create_run, decide_approval, get_run,
-    get_run_settings, prompt_digest, start_run, update_run_settings,
+    CostLimitChange, CreateRunInput, DecideApprovalInput, EndRunSessionInput, RunActivityChange,
+    RunActivityKind, RunApproval, RunDetail, RunEvent, RunExecutor, RunInstruction, RunOutputKind,
+    RunOutputLine, RunOutputStream, RunParticipantState, RunParticipantsView, RunState, RunSummary,
+    RunUsage, SendRunInstructionInput, StartRunInput, SupervisorToken, UpdateRunSettingsInput,
+    cancel_run, create_run, decide_approval, end_run_session, get_run, get_run_settings,
+    prompt_digest, send_run_instruction, start_run, update_run_settings,
 };
 use kanbania_core::features::stories::{CreateStoryInput, Priority, create_story};
 use kanbania_core::features::team::{
@@ -43,8 +44,8 @@ use kanbania_runner::acp::{
 use kanbania_runner::output::{AgentKind, OutputLog, read_tail};
 use kanbania_runner::process::{ProcessSpec, RunningProcess, cancel_pair};
 use kanbania_runner::supervisor::{
-    ActivitySink, ApprovalNotice, ApprovalNotifier, DeliveryHook, Supervisor, SupervisorConfig,
-    read_run_output, read_run_participants,
+    ActivitySink, ApprovalNotice, ApprovalNotifier, DeliveryHook, ParticipantsPhase, Supervisor,
+    SupervisorConfig, read_run_conversation, read_run_output, read_run_participants,
 };
 
 const UI: &str = "ui";
@@ -223,6 +224,7 @@ impl Env {
                 codex_acp_path: path,
                 node_path: None,
                 retention_days: None,
+                idle_minutes: None,
                 approval_notifications,
                 default_cost_limit_usd_micros: CostLimitChange::Keep,
                 local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -249,6 +251,7 @@ impl Env {
                 node_path,
                 approval_notifications: current.approval_notifications,
                 retention_days: None,
+                idle_minutes: None,
                 default_cost_limit_usd_micros: CostLimitChange::Keep,
                 local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
                 local_model_name: kanbania_core::features::runs::TextChange::Keep,
@@ -433,7 +436,33 @@ impl Env {
         }
     }
 
+    /// Espera el final del intento. Desde HU-048 un turno que termina bien no cierra el
+    /// intento: la sesión queda esperando una indicación. Aquí, cuando eso pasa, la persona
+    /// **termina la sesión** (`end_run_session`) y el supervisor la cierra: `completed` con «La
+    /// persona terminó la sesión.» solo se alcanza así, tras un turno terminado (cómo terminó
+    /// cada turno está en [`turn_ends`]).
     async fn wait_terminal(&self, run: &RunSummary) -> RunDetail {
+        let detail = self
+            .wait_for(
+                run,
+                &[
+                    RunState::WaitingInstruction,
+                    RunState::Completed,
+                    RunState::Failed,
+                    RunState::Cancelled,
+                    RunState::Interrupted,
+                ],
+            )
+            .await;
+        if detail.run.state != RunState::WaitingInstruction {
+            return detail;
+        }
+        self.end_session(run).await;
+        self.wait_ended(run).await
+    }
+
+    /// Espera un estado terminal sin intervenir.
+    async fn wait_ended(&self, run: &RunSummary) -> RunDetail {
         self.wait_for(
             run,
             &[
@@ -444,6 +473,54 @@ impl Env {
             ],
         )
         .await
+    }
+
+    /// La persona termina la sesión de un intento que espera una indicación (HU-048).
+    async fn end_session(&self, run: &RunSummary) {
+        end_run_session(
+            &self.store,
+            &Actor::Human,
+            &EndRunSessionInput {
+                request_id: rid(),
+                project_id: self.project.id.clone(),
+                run_id: run.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// La persona envía una indicación a un intento que espera (HU-048).
+    async fn instruct(&self, run: &RunSummary, text: &str) -> RunInstruction {
+        send_run_instruction(
+            &self.store,
+            &Actor::Human,
+            &SendRunInstructionInput {
+                request_id: rid(),
+                project_id: self.project.id.clone(),
+                run_id: run.id.clone(),
+                text: text.into(),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Espera a que el intento quede esperando una indicación tras su turno `turn`.
+    async fn wait_turn(&self, run: &RunSummary, turn: i64) -> RunDetail {
+        let started = Instant::now();
+        loop {
+            let detail = self.detail(run).await;
+            if detail.run.state == RunState::WaitingInstruction && detail.run.turn == turn {
+                return detail;
+            }
+            assert!(
+                !detail.run.state.is_terminal() && started.elapsed() < Duration::from_secs(60),
+                "el intento no espera tras el turno {turn}: {:?}",
+                detail.run
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     async fn cancel(&self, run: &RunSummary) {
@@ -461,7 +538,12 @@ impl Env {
     }
 
     fn output(&self, run: &RunSummary) -> Vec<RunOutputLine> {
-        read_run_output(&self.data_dir, &run.id).unwrap().lines
+        // La prueba da por entregadas todas las indicaciones posibles (el filtro de las líneas
+        // `user` tiene su propia prueba).
+        let delivered: Vec<i64> = (1..=20).collect();
+        read_run_output(&self.data_dir, &run.id, &delivered)
+            .unwrap()
+            .lines
     }
 
     fn texts(&self, run: &RunSummary, stream: RunOutputStream) -> Vec<String> {
@@ -554,6 +636,34 @@ fn sessions(detail: &RunDetail) -> Vec<AcpSessionInfo> {
         .collect()
 }
 
+/// Cómo terminó cada turno que dejó la sesión esperando una indicación (HU-048): el motivo del
+/// núcleo de cada cambio a `waiting_instruction`, en orden.
+fn turn_ends(detail: &RunDetail) -> Vec<String> {
+    detail
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            RunEvent::StateChanged {
+                to: RunState::WaitingInstruction,
+                reason,
+            } => Some(reason.clone().unwrap_or_default()),
+            _ => None,
+        })
+        .collect()
+}
+
+const TURN_ENDED: &str = "El agente terminó su turno.";
+const TURN_STOPPED: &str = "El agente detuvo su turno tras un permiso rechazado.";
+const SESSION_ENDED: &str = "La persona terminó la sesión.";
+
+fn phase(active: bool) -> ParticipantsPhase {
+    if active {
+        ParticipantsPhase::Active
+    } else {
+        ParticipantsPhase::Ended
+    }
+}
+
 fn assert_failed(detail: &RunDetail, reason: &str) {
     assert_eq!(detail.run.state, RunState::Failed, "{:?}", detail.run);
     assert_eq!(detail.run.end_reason.as_deref(), Some(reason));
@@ -587,10 +697,9 @@ async fn full_turn_is_normalized_and_session_recorded() {
         .scenario(&["ok", "--prompt-file", received.to_str().unwrap()])
         .await;
     assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
-    assert_eq!(
-        detail.run.end_reason.as_deref(),
-        Some("El agente terminó su turno.")
-    );
+    // HU-048: el turno terminó (la sesión quedó esperando) y la persona cerró la sesión.
+    assert_eq!(turn_ends(&detail), [TURN_ENDED]);
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
 
     // CA-1: lo declarado, sin `_meta`, con el modo fijado y la huella del texto que recibió
     // el agente (byte a byte).
@@ -698,7 +807,12 @@ async fn full_turn_is_normalized_and_session_recorded() {
     assert!(
         system
             .iter()
-            .any(|l| l.starts_with("Fin de la sesión ACP: el agente terminó su turno."))
+            .any(|l| l.starts_with("El agente terminó el turno 1. La sesión sigue abierta"))
+    );
+    assert!(
+        system
+            .iter()
+            .any(|l| l.starts_with("Fin de la sesión ACP: la persona terminó la sesión."))
     );
     assert_nothing_hidden(&env.raw_output(&run));
 }
@@ -774,6 +888,8 @@ async fn an_allow_once_is_applied_and_the_action_runs() {
             RunState::Running,
             RunState::WaitingApproval,
             RunState::Running,
+            // HU-048: el turno termina y la sesión espera hasta que la persona la cierra.
+            RunState::WaitingInstruction,
             RunState::Completed
         ]
     );
@@ -928,7 +1044,7 @@ async fn parallel_subagents_are_attributed_with_their_current_activity() {
 
     // En vivo: el subagente 2 espera el permiso y el 1 sigue con su herramienta.
     let participants = |active: bool| -> RunParticipantsView {
-        read_run_participants(&env.data_dir, &run.id, active).unwrap()
+        read_run_participants(&env.data_dir, &run.id, phase(active)).unwrap()
     };
     let started = Instant::now();
     let live = loop {
@@ -1101,12 +1217,20 @@ async fn real_supervised_run_shows_its_subagents() {
     let mut seen_live = 0;
     let detail = loop {
         let detail = env.detail(&run).await;
+        // HU-048: al terminar su turno la sesión queda esperando una indicación; aquí la
+        // persona la termina (una vez).
+        if detail.run.state == RunState::WaitingInstruction && detail.run.end_requested_at.is_none()
+        {
+            env.end_session(&run).await;
+            supervisor.wake();
+        }
         if matches!(detail.run.state, RunState::WaitingApproval) {
             // No debería pedir permisos (solo lectura dentro del worktree); si lo hace, se rechaza.
             env.decide_pending(&run, ApprovalDecision::Reject).await;
             supervisor.wake();
         }
-        let live = read_run_participants(&env.data_dir, &run.id, true).unwrap();
+        let live =
+            read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Active).unwrap();
         let working = live
             .participants
             .iter()
@@ -1123,7 +1247,7 @@ async fn real_supervised_run_shows_its_subagents() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     supervisor.shutdown().await;
-    let done = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    let done = read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Ended).unwrap();
     let lines = env.output(&run);
     let attributed: std::collections::BTreeSet<u32> =
         lines.iter().filter_map(|l| l.participant).collect();
@@ -1237,6 +1361,13 @@ async fn real_supervised_run_uses_team_subagents() {
     let started = Instant::now();
     let detail = loop {
         let detail = env.detail(&run).await;
+        // HU-048: al terminar su turno la sesión queda esperando una indicación; aquí la
+        // persona la termina (una vez).
+        if detail.run.state == RunState::WaitingInstruction && detail.run.end_requested_at.is_none()
+        {
+            env.end_session(&run).await;
+            supervisor.wake();
+        }
         if matches!(detail.run.state, RunState::WaitingApproval) {
             env.decide_pending(&run, ApprovalDecision::Reject).await;
             supervisor.wake();
@@ -1254,7 +1385,7 @@ async fn real_supervised_run_uses_team_subagents() {
         .iter()
         .map(|s| s.handle.clone())
         .collect();
-    let view = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    let view = read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Ended).unwrap();
     let lines = env.output(&run);
     let matched: Vec<(u32, Option<String>, Option<String>)> = view
         .participants
@@ -1359,6 +1490,13 @@ async fn real_supervised_run_records_usage_and_respects_the_cost_limit() {
     let started = Instant::now();
     let detail = loop {
         let detail = env.detail(&run).await;
+        // HU-048: al terminar su turno la sesión queda esperando una indicación; aquí la
+        // persona la termina (una vez).
+        if detail.run.state == RunState::WaitingInstruction && detail.run.end_requested_at.is_none()
+        {
+            env.end_session(&run).await;
+            supervisor.wake();
+        }
         if matches!(detail.run.state, RunState::WaitingApproval) {
             env.decide_pending(&run, ApprovalDecision::Reject).await;
             supervisor.wake();
@@ -1407,6 +1545,120 @@ async fn real_supervised_run_records_usage_and_respects_the_cost_limit() {
                 .is_some_and(|r| r.starts_with("Alcanzó el tope de gasto de ")),
             "{:?}",
             detail.run.end_reason
+        );
+    }
+}
+
+/// HU-048 con Claude Code real: la misma sesión acepta un segundo turno con una indicación de la
+/// persona. Dos turnos mínimos sin herramientas (el agente solo dice el proyecto y la historia),
+/// con tope de gasto (por defecto 0,50 USD; `KANBANIA_REAL_COST_LIMIT_MICROS`). Consume la
+/// suscripción: solo con `KANBANIA_ACP_REAL` y autorización del propietario; nunca en CI.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Claude Code: solo con KANBANIA_ACP_REAL y autorización"]
+async fn real_supervised_run_takes_a_second_instruction() {
+    let Some(adapter) = std::env::var_os("KANBANIA_ACP_REAL").map(PathBuf::from) else {
+        println!("KANBANIA_ACP_REAL no está definida: no se ejecuta nada.");
+        return;
+    };
+    assert!(adapter.is_absolute());
+    let limit: i64 = std::env::var("KANBANIA_REAL_COST_LIMIT_MICROS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500_000);
+    let env = Env::new().await;
+    env.set_adapter(Some(adapter.to_str().unwrap().to_owned()))
+        .await;
+    let mut config = env.config(&[]);
+    config.acp_limits = AcpLimits::default();
+    let supervisor = env.supervisor(config).await;
+    let note = "No uses herramientas, no leas archivos y no ejecutes comandos. Responde solo con \
+                una línea que diga en qué proyecto y en qué historia (número y título) estás \
+                trabajando, con lo que sepas por estas instrucciones.";
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeAcp,
+            Some(note.into()),
+            Vec::new(),
+            Some(limit),
+        )
+        .await;
+    let messages = |env: &Env| -> Vec<String> {
+        env.output(&run)
+            .into_iter()
+            .filter(|l| l.kind == Some(RunOutputKind::Message))
+            .map(|l| l.text)
+            .collect()
+    };
+    let started = Instant::now();
+    let mut usage_after_first = None;
+    let mut instructed = false;
+    let detail = loop {
+        let detail = env.detail(&run).await;
+        if detail.run.state == RunState::WaitingInstruction && detail.run.end_requested_at.is_none()
+        {
+            if !instructed {
+                // Fin del primer turno: la persona envía su indicación.
+                println!("TURNO 1: {:?}", messages(&env));
+                usage_after_first = Some(detail.run.usage.clone());
+                env.instruct(
+                    &run,
+                    "Ahora repite solo el número de la historia y añade la palabra SEGUNDO.",
+                )
+                .await;
+                instructed = true;
+                supervisor.wake();
+            } else if detail.run.turn == 2 {
+                // Fin del segundo turno: la persona termina la sesión.
+                env.end_session(&run).await;
+                supervisor.wake();
+            }
+        }
+        if matches!(detail.run.state, RunState::WaitingApproval) {
+            env.decide_pending(&run, ApprovalDecision::Reject).await;
+            supervisor.wake();
+        }
+        if detail.run.state.is_terminal() {
+            break detail;
+        }
+        assert!(started.elapsed() < Duration::from_secs(300), "sin terminar");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    supervisor.shutdown().await;
+    let said = messages(&env);
+    println!(
+        "OBSERVADO: estado {:?}; motivo {:?}; turno {}; uso tras el primero {:?}; uso final {:?}",
+        detail.run.state,
+        detail.run.end_reason,
+        detail.run.turn,
+        usage_after_first,
+        detail.run.usage
+    );
+    println!("MENSAJES: {said:?}");
+    println!("SYS: {:?}", env.texts(&run, RunOutputStream::System));
+    println!("ERR: {:?}", env.texts(&run, RunOutputStream::Stderr));
+    assert!(instructed, "nunca quedó esperando una indicación");
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert_eq!(
+        detail.run.end_reason.as_deref(),
+        Some("La persona terminó la sesión.")
+    );
+    assert_eq!(detail.run.turn, 2);
+    // La indicación consta entregada y el agente la atendió en la misma sesión.
+    assert_eq!(detail.instructions.len(), 1);
+    assert!(detail.instructions[0].delivered_at.is_some());
+    assert!(said.iter().any(|m| m.contains("SEGUNDO")), "{said:?}");
+    // El uso es acumulado: tras el segundo turno hay más tokens de salida que tras el primero.
+    let first = usage_after_first.unwrap();
+    assert!(
+        detail.run.usage.output_tokens > first.output_tokens,
+        "{first:?} → {:?}",
+        detail.run.usage
+    );
+    if let (Some(before), Some(after)) = (first.cost_usd_micros, detail.run.usage.cost_usd_micros) {
+        assert!(
+            after >= before,
+            "el coste registrado bajó: {before} → {after}"
         );
     }
 }
@@ -1495,7 +1747,7 @@ async fn team_subagents_are_defined_in_the_session_and_matched_exactly() {
     );
 
     // Lo observado se asocia por coincidencia exacta con lo enviado; nada más.
-    let view = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    let view = read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Ended).unwrap();
     let declared: Vec<Option<String>> = view
         .participants
         .iter()
@@ -1541,14 +1793,15 @@ async fn runs_without_subagents_have_only_the_coordinator() {
     let env = Env::new().await;
     let (run, detail) = env.scenario(&["ok"]).await;
     assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
-    let view = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    let view = read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Ended).unwrap();
     assert_eq!(view.participants.len(), 1, "{view:?}");
     assert_eq!(view.participants[0].index, 0);
     assert_eq!(view.participants[0].state, RunParticipantState::Finished);
     assert!(env.output(&run).iter().all(|l| l.participant.is_none()));
     // Un id que no es de un intento no llega al disco; uno sin salida, vacío.
-    assert!(read_run_participants(&env.data_dir, "../otro", false).is_err());
-    let empty = read_run_participants(&env.data_dir, "sin-salida", true).unwrap();
+    assert!(read_run_participants(&env.data_dir, "../otro", ParticipantsPhase::Ended).is_err());
+    let empty =
+        read_run_participants(&env.data_dir, "sin-salida", ParticipantsPhase::Active).unwrap();
     assert!(empty.participants.is_empty() && !empty.overflow);
 
     // Con el perfil de Codex, el mismo `_meta` no crea subagentes.
@@ -1556,7 +1809,7 @@ async fn runs_without_subagents_have_only_the_coordinator() {
         .scenario_as(RunExecutor::CodexAcp, &["subagents_unattributed"])
         .await;
     assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
-    let view = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    let view = read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Ended).unwrap();
     assert_eq!(view.participants.len(), 1, "{view:?}");
     assert!(env.output(&run).iter().all(|l| l.participant.is_none()));
 }
@@ -1734,7 +1987,7 @@ async fn flood_output_is_bounded() {
     let env = Env::new().await;
     let (run, detail) = env.scenario(&["flood"]).await;
     assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
-    let view = read_run_output(&env.data_dir, &run.id).unwrap();
+    let view = read_run_output(&env.data_dir, &run.id, &[]).unwrap();
     assert!(view.lines.len() <= 500);
     assert!(view.earlier_dropped, "la rotación debió descartar salida");
     // Como mucho 4 archivos de salida; junto a ellos solo la foto de participantes (HU-030).
@@ -2200,10 +2453,9 @@ async fn contract_ends_turn(f: Flavor) {
     let env = Env::new().await;
     let (run, detail) = env.scenario_as(f.executor, &["ok"]).await;
     assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
-    assert_eq!(
-        detail.run.end_reason.as_deref(),
-        Some("El agente terminó su turno.")
-    );
+    // HU-048: el turno terminó (la sesión quedó esperando) y la persona cerró la sesión.
+    assert_eq!(turn_ends(&detail), [TURN_ENDED]);
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
     let sessions = sessions(&detail);
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].mode.as_deref(), Some(f.mode));
@@ -2265,10 +2517,9 @@ async fn contract_reject_keeps_the_turn(f: Flavor) {
     let detail = env.wait_terminal(&run).await;
     supervisor.shutdown().await;
     assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
-    assert_eq!(
-        detail.run.end_reason.as_deref(),
-        Some("El agente terminó su turno.")
-    );
+    // HU-048: el turno terminó (la sesión quedó esperando) y la persona cerró la sesión.
+    assert_eq!(turn_ends(&detail), [TURN_ENDED]);
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
     assert!(
         received(&log).contains(&format!("permiso: {}", f.reject)),
         "{:?}",
@@ -2559,10 +2810,10 @@ async fn codex_edit_rejection_stops_the_turn() {
     let detail = env.wait_terminal(&run).await;
     supervisor.shutdown().await;
     assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
-    assert_eq!(
-        detail.run.end_reason.as_deref(),
-        Some("El agente detuvo su turno tras un permiso rechazado.")
-    );
+    // HU-048: el agente detuvo su turno tras el rechazo y la sesión quedó esperando una
+    // indicación; después la persona la cerró.
+    assert_eq!(turn_ends(&detail), [TURN_STOPPED]);
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
     assert!(received(&log).contains(&"permiso: cancel".to_owned()));
     assert!(!worktree.join("nota.txt").exists());
     let permissions = env.agent_lines(&run, RunOutputKind::Permission);
@@ -2589,10 +2840,10 @@ async fn codex_expired_edit_stops_the_turn() {
     supervisor.wake();
     let detail = env.wait_terminal(&run).await;
     supervisor.shutdown().await;
-    assert_eq!(
-        detail.run.end_reason.as_deref(),
-        Some("El agente detuvo su turno tras un permiso rechazado.")
-    );
+    // HU-048: el agente detuvo su turno tras el rechazo y la sesión quedó esperando una
+    // indicación; después la persona la cerró.
+    assert_eq!(turn_ends(&detail), [TURN_STOPPED]);
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
     assert!(received(&log).contains(&"permiso: cancel".to_owned()));
     assert_eq!(detail.approvals[0].state, ApprovalState::Expired);
 }
@@ -3519,6 +3770,7 @@ impl Env {
                 node_path: current.node_path.clone(),
                 approval_notifications: current.approval_notifications,
                 retention_days: None,
+                idle_minutes: None,
                 default_cost_limit_usd_micros: CostLimitChange::Keep,
                 local_model_base_url: TextChange::Set(url.into()),
                 local_model_name: TextChange::Set(model.into()),
@@ -3775,6 +4027,13 @@ async fn real_codex_local_completes_a_supervised_run() {
     let mut rejected = 0;
     let detail = loop {
         let detail = env.detail(&run).await;
+        // HU-048: al terminar su turno la sesión queda esperando una indicación; aquí la
+        // persona la termina (una vez).
+        if detail.run.state == RunState::WaitingInstruction && detail.run.end_requested_at.is_none()
+        {
+            env.end_session(&run).await;
+            supervisor.wake();
+        }
         if matches!(detail.run.state, RunState::WaitingApproval) {
             env.decide_pending(&run, ApprovalDecision::Reject).await;
             rejected += 1;
@@ -4061,7 +4320,8 @@ async fn the_api_key_never_reaches_output_database_snapshot_or_backups() {
             .iter()
             .any(|l| l.contains("[oculto]")),
     );
-    let participants = read_run_participants(&env.data_dir, &run.id, false).unwrap();
+    let participants =
+        read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Ended).unwrap();
     assert!(!format!("{participants:?}").contains(FAKE_API_KEY));
     assert!(
         !serde_json::to_string(&detail)
@@ -4148,6 +4408,13 @@ async fn real_claude_api_key_run_records_cost_and_never_stores_the_key() {
     let started = Instant::now();
     let detail = loop {
         let detail = env.detail(&run).await;
+        // HU-048: al terminar su turno la sesión queda esperando una indicación; aquí la
+        // persona la termina (una vez).
+        if detail.run.state == RunState::WaitingInstruction && detail.run.end_requested_at.is_none()
+        {
+            env.end_session(&run).await;
+            supervisor.wake();
+        }
         if matches!(detail.run.state, RunState::WaitingApproval) {
             env.decide_pending(&run, ApprovalDecision::Reject).await;
             supervisor.wake();
@@ -4179,4 +4446,728 @@ async fn real_claude_api_key_run_records_cost_and_never_stores_the_key() {
     if cost >= limit {
         assert_eq!(detail.run.state, RunState::Failed, "{:?}", detail.run);
     }
+}
+
+// --- HU-048: indicaciones al coordinador (varios turnos en una sesión) ---
+
+const IDLE_REASON: &str = "Sesión cerrada tras 10 min sin indicaciones.";
+
+/// Líneas `turno <n>: sesión <id>: <texto>` que anotó el agente falso.
+fn turns_received(log: &Path) -> Vec<String> {
+    received(log)
+        .into_iter()
+        .filter(|line| line.starts_with("turno "))
+        .collect()
+}
+
+/// CA-1/CA-2: tres turnos en la **misma** sesión. Cada indicación de la persona es otro
+/// `session/prompt` con el mismo `sessionId`; la sesión se negocia y se registra una sola vez;
+/// las indicaciones quedan en la salida como líneas `user` y en la conversación del
+/// coordinador; el uso es el total acumulado de los tres turnos.
+#[tokio::test(flavor = "multi_thread")]
+async fn three_turns_run_in_the_same_session_with_accumulated_usage() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&["turns", "--log", log.to_str().unwrap()]))
+        .await;
+    let run = env.queued(&supervisor).await;
+
+    let first = env.wait_turn(&run, 1).await;
+    assert_eq!(turn_ends(&first), [TURN_ENDED]);
+    assert!(first.run.waiting_instruction_since.is_some());
+    // Esperando: el coordinador no trabaja ni está cerrado; la foto de quien no mira el estado
+    // (intento terminado) lo da por terminado.
+    let waiting = read_run_participants(
+        &env.data_dir,
+        &run.id,
+        ParticipantsPhase::WaitingInstruction,
+    )
+    .unwrap();
+    assert_eq!(waiting.participants.len(), 1);
+    assert_eq!(
+        waiting.participants[0].state,
+        RunParticipantState::WaitingInstruction
+    );
+    assert_eq!(waiting.participants[0].activity, None);
+    assert_eq!(waiting.participants[0].ended_at_ms, None);
+
+    // Una indicación larga (más de lo que cabe en una línea de salida) y con varias líneas.
+    let long = format!("Segunda indicación:\nrevisa esto.\n{}", "ñ".repeat(3000));
+    let sent = env.instruct(&run, &long).await;
+    assert_eq!(sent.number, 1);
+    supervisor.wake();
+    let second = env.wait_turn(&run, 2).await;
+    assert!(second.instructions[0].delivered_at.is_some());
+    env.instruct(&run, "Tercera y última.").await;
+    supervisor.wake();
+    let third = env.wait_turn(&run, 3).await;
+    assert_eq!(turn_ends(&third), [TURN_ENDED, TURN_ENDED, TURN_ENDED]);
+
+    // La persona termina la sesión.
+    env.end_session(&run).await;
+    supervisor.wake();
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
+    assert_eq!(detail.run.turn, 3);
+
+    // Una sola sesión: un `initialize`, un `session/new`, tres `session/prompt` con el mismo id.
+    let lines = received(&log);
+    for (method, times) in [("initialize", 1), ("session/new", 1), ("session/prompt", 3)] {
+        assert_eq!(
+            lines.iter().filter(|l| *l == method).count(),
+            times,
+            "{method}: {lines:?}"
+        );
+    }
+    let turns = turns_received(&log);
+    assert_eq!(turns.len(), 3, "{turns:?}");
+    assert!(turns[0].starts_with("turno 1: sesión sesion-falsa-1: "));
+    assert!(
+        turns[1].starts_with("turno 2: sesión sesion-falsa-1: Segunda indicación: revisa esto. ñ"),
+        "{}",
+        turns[1]
+    );
+    assert_eq!(
+        turns[2],
+        "turno 3: sesión sesion-falsa-1: Tercera y última."
+    );
+    // La sesión ACP se registra una vez, con la huella de las instrucciones de la instantánea.
+    assert_eq!(sessions(&detail).len(), 1);
+
+    // Uso: tokens de cada turno sumados; el coste es el total acumulado que informa el agente.
+    assert_eq!(
+        detail.run.usage,
+        RunUsage {
+            input_tokens: Some(300),
+            output_tokens: Some(60),
+            cost_usd_micros: Some(1_800_000),
+            cached_input_tokens: Some(18),
+        }
+    );
+    // Los totales registrados nunca bajan de un evento al siguiente.
+    let recorded = usage_events(&detail);
+    for pair in recorded.windows(2) {
+        for (before, after) in [
+            (pair[0].input_tokens, pair[1].input_tokens),
+            (pair[0].cost_usd_micros, pair[1].cost_usd_micros),
+        ] {
+            assert!(
+                !matches!((before, after), (Some(b), Some(a)) if a < b),
+                "{recorded:?}"
+            );
+        }
+    }
+
+    // Eventos de las indicaciones, sin el texto.
+    let delivered: Vec<(i64, i64)> = detail
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            RunEvent::InstructionDelivered { number, turn } => Some((*number, *turn)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, [(1, 2), (2, 3)]);
+
+    // Salida: una línea `user` por indicación (la larga, recortada a una línea de 4 KiB).
+    let user: Vec<RunOutputLine> = env
+        .output(&run)
+        .into_iter()
+        .filter(|l| l.stream == RunOutputStream::User)
+        .collect();
+    assert_eq!(user.len(), 2, "{user:?}");
+    assert!(
+        user[0]
+            .text
+            .starts_with("Segunda indicación:\nrevisa esto.\nñ")
+    );
+    assert!(user[0].cut && user[0].kind.is_none());
+    assert_eq!(user[1].text, "Tercera y última.");
+    assert!(!user[1].cut);
+    // B-1: solo se devuelven como de la persona las líneas `user` de indicaciones que la base
+    // da por entregadas; el resto de la salida no cambia.
+    let users = |delivered: &[i64]| {
+        let view = read_run_output(&env.data_dir, &run.id, delivered).unwrap();
+        let user = view
+            .lines
+            .iter()
+            .filter(|l| l.stream == RunOutputStream::User)
+            .count();
+        (user, view.lines.len() - user)
+    };
+    let (all, rest) = users(&[1, 2]);
+    assert_eq!(all, 2);
+    assert_eq!(users(&[2]), (1, rest));
+    assert_eq!(users(&[]), (0, rest));
+    assert_eq!(users(&[7]), (0, rest));
+    assert_eq!(
+        env.agent_lines(&run, RunOutputKind::Message),
+        [
+            "Hecho el turno 1.",
+            "Hecho el turno 2.",
+            "Hecho el turno 3."
+        ]
+    );
+
+    // Conversación del coordinador: las indicaciones en su sitio, con su número.
+    let page = read_run_conversation(&env.data_dir, &run.id, 0, None, 100).unwrap();
+    let shape: Vec<(RunOutputKind, Option<i64>)> = page
+        .entries
+        .iter()
+        .filter(|e| matches!(e.kind, RunOutputKind::Message | RunOutputKind::Instruction))
+        .map(|e| (e.kind, e.instruction))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (RunOutputKind::Message, None),
+            (RunOutputKind::Instruction, Some(1)),
+            (RunOutputKind::Message, None),
+            (RunOutputKind::Instruction, Some(2)),
+            (RunOutputKind::Message, None),
+        ]
+    );
+    // Un subagente nunca recibe indicaciones.
+    let sub = read_run_conversation(&env.data_dir, &run.id, 1, None, 100).unwrap();
+    assert!(sub.entries.is_empty());
+    // Terminado el intento, todos figuran terminados.
+    let done = read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Ended).unwrap();
+    assert_eq!(done.participants[0].state, RunParticipantState::Finished);
+    assert_nothing_hidden(&env.raw_output(&run));
+}
+
+/// CA-3: una sesión sin indicaciones se cierra sola. La inactividad la decide el núcleo con su
+/// reloj (aquí, uno manual): mientras no pasan los minutos configurados sigue esperando.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_session_closes_itself() {
+    let clock = Arc::new(ManualClock::new(1_794_744_000_000));
+    let env = Env::with_clock(clock.clone()).await;
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&["turns", "--log", log.to_str().unwrap()]))
+        .await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    // Nueve minutos: aún no.
+    clock.advance(Duration::from_secs(9 * 60));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        env.detail(&run).await.run.state,
+        RunState::WaitingInstruction
+    );
+    // Diez: el supervisor lo ve en su siguiente sondeo (nadie lo despierta) y el núcleo cierra.
+    clock.advance(Duration::from_secs(60));
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert_eq!(detail.run.end_reason.as_deref(), Some(IDLE_REASON));
+    assert_eq!(turns_received(&log).len(), 1);
+    let system = env.texts(&run, RunOutputStream::System);
+    assert!(
+        system
+            .iter()
+            .any(|l| l == "La sesión se cierra por inactividad: no llegó ninguna indicación."),
+        "{system:?}"
+    );
+    assert!(
+        system
+            .iter()
+            .any(|l| l.starts_with("Fin de la sesión ACP: cerrada por inactividad.")),
+        "{system:?}"
+    );
+}
+
+/// Una indicación que llega antes de que venza la inactividad abre otro turno, y la espera
+/// siguiente estrena su propio plazo de inactividad.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instruction_restarts_the_idle_wait() {
+    let clock = Arc::new(ManualClock::new(1_794_744_000_000));
+    let env = Env::with_clock(clock.clone()).await;
+    let supervisor = env.supervisor(env.config(&["turns"])).await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    clock.advance(Duration::from_secs(6 * 60));
+    env.instruct(&run, "Sigue.").await;
+    supervisor.wake();
+    env.wait_turn(&run, 2).await;
+    // Ya pasaron más de diez minutos desde el primer turno: la segunda espera cuenta desde su
+    // inicio.
+    clock.advance(Duration::from_secs(6 * 60));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        env.detail(&run).await.run.state,
+        RunState::WaitingInstruction
+    );
+    clock.advance(Duration::from_secs(4 * 60));
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.end_reason.as_deref(), Some(IDLE_REASON));
+    assert_eq!(detail.run.turn, 2);
+}
+
+/// Carrera: la inactividad ya venció según el reloj, pero la persona envió una indicación
+/// justo antes de que el supervisor fuera a cerrar. Gana la indicación: se entrega.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instruction_sent_as_the_idle_time_expires_wins() {
+    let clock = Arc::new(ManualClock::new(1_794_744_000_000));
+    let env = Env::with_clock(clock.clone()).await;
+    let log = env.base.join("registro del falso.txt");
+    let mut config = env.config(&["turns", "--log", log.to_str().unwrap()]);
+    // Sondeo lento: entre el envío y el salto del reloj el supervisor no mira por su cuenta.
+    config.poll_interval = Duration::from_secs(3);
+    let supervisor = env.supervisor(config).await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    // Deja que el supervisor entre en su espera (sin avisos, no vuelve a mirar en 3 s).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    env.instruct(&run, "Justo a tiempo.").await;
+    clock.advance(Duration::from_secs(11 * 60));
+    supervisor.wake();
+    let second = env.wait_turn(&run, 2).await;
+    assert!(second.instructions[0].delivered_at.is_some());
+    assert_eq!(turns_received(&log).len(), 2);
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
+}
+
+/// Al terminar el último turno admitido la sesión se cierra en vez de esperar. El recuento es
+/// del núcleo: veinte turnos reales en la misma sesión.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_turn_limit_closes_the_session_instead_of_waiting() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&["turns", "--log", log.to_str().unwrap()]))
+        .await;
+    let run = env.queued(&supervisor).await;
+    for turn in 1..20 {
+        env.wait_turn(&run, turn).await;
+        env.instruct(&run, &format!("Turno {}.", turn + 1)).await;
+        supervisor.wake();
+    }
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.state, RunState::Completed, "{:?}", detail.run);
+    assert_eq!(
+        detail.run.end_reason.as_deref(),
+        Some("Sesión cerrada al alcanzar el máximo de 20 turnos.")
+    );
+    assert_eq!(detail.run.turn, 20);
+    assert_eq!(turns_received(&log).len(), 20);
+    // El último turno también deja su `turn_ended`, pero no una espera.
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|e| e.event == RunEvent::TurnEnded { turn: 20 })
+    );
+    let last_states: Vec<RunState> = detail
+        .events
+        .iter()
+        .rev()
+        .filter_map(|e| match &e.event {
+            RunEvent::StateChanged { to, .. } => Some(*to),
+            _ => None,
+        })
+        .take(2)
+        .collect();
+    assert_eq!(last_states, [RunState::Completed, RunState::Running]);
+    assert!(
+        env.texts(&run, RunOutputStream::System)
+            .iter()
+            .any(|l| l.starts_with("El agente terminó el turno 20, el último"))
+    );
+}
+
+/// B-2: si el núcleo deja de responder mientras la sesión espera, la sesión no queda abierta:
+/// tras varios fallos seguidos el supervisor la cierra y mata el árbol.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_session_is_closed_when_the_core_keeps_failing() {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+
+    let env = Env::new().await;
+    let pids = env.base.join("pids del hijo.txt");
+    let supervisor = env
+        .supervisor(env.config(&["child", "--pids", pids.to_str().unwrap()]))
+        .await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    let pid: i32 = std::fs::read_to_string(&pids)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(kill(Pid::from_raw(pid), None).is_ok(), "el hijo murió");
+    // El almacén se cierra bajo el supervisor: toda consulta falla desde aquí.
+    env.store.close().await;
+    assert!(!alive_after_grace(pid).await, "el hijo {pid} sigue vivo");
+    supervisor.shutdown().await;
+    let raw = env.raw_output(&run);
+    assert!(
+        raw.contains("no pudo consultar el estado del intento varias veces seguidas"),
+        "{raw}"
+    );
+}
+
+/// CA-3: cancelar mientras la sesión espera cierra el adaptador y mata su árbol.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_while_waiting_kills_the_tree() {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+
+    let env = Env::new().await;
+    let pids = env.base.join("pids del hijo.txt");
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&[
+            "child",
+            "--pids",
+            pids.to_str().unwrap(),
+            "--log",
+            log.to_str().unwrap(),
+        ]))
+        .await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    let pid: i32 = std::fs::read_to_string(&pids)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Con la sesión esperando, el adaptador y su hijo siguen vivos.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(kill(Pid::from_raw(pid), None).is_ok(), "el hijo murió");
+    // Una indicación pendiente no se entrega si se cancela antes.
+    env.cancel(&run).await;
+    supervisor.wake();
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.state, RunState::Cancelled, "{:?}", detail.run);
+    assert_eq!(
+        detail.run.end_reason.as_deref(),
+        Some("Cancelado por una persona.")
+    );
+    assert!(!alive_after_grace(pid).await, "el hijo {pid} sigue vivo");
+    // Entre turnos no hay turno que cancelar: no se envía `session/cancel`.
+    assert!(!received(&log).contains(&"session/cancel".to_owned()));
+    assert_eq!(turns_received(&log).len(), 1);
+}
+
+/// CA-3: el tiempo máximo es por turno. Una espera más larga que el plazo de un turno no mata
+/// el proceso, y un segundo turno que se cuelga agota **su** plazo.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_turn_has_its_own_deadline_and_waiting_does_not_count() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let mut config = env.config(&["turn_hang", "--log", log.to_str().unwrap()]);
+    config.timeout_override = Some(Duration::from_secs(3));
+    let supervisor = env.supervisor(config).await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    // Más que el plazo de un turno, esperando: la sesión sigue abierta.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        env.detail(&run).await.run.state,
+        RunState::WaitingInstruction
+    );
+    let delivered = Instant::now();
+    env.instruct(&run, "Este turno se cuelga.").await;
+    supervisor.wake();
+    // En el turno nuevo el coordinador vuelve a figurar trabajando.
+    env.wait_for(&run, &[RunState::Running]).await;
+    let polled = Instant::now();
+    loop {
+        let live =
+            read_run_participants(&env.data_dir, &run.id, ParticipantsPhase::Active).unwrap();
+        if live.participants[0].state == RunParticipantState::Working {
+            assert_eq!(live.participants[0].ended_at_ms, None);
+            break;
+        }
+        assert!(
+            polled.elapsed() < Duration::from_secs(2),
+            "el coordinador no figura trabajando: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let detail = env.wait_ended(&run).await;
+    let elapsed = delivered.elapsed();
+    supervisor.shutdown().await;
+    assert_failed(&detail, "Superó el tiempo máximo (30 min).");
+    // El segundo turno tuvo su plazo entero (3 s), no lo que quedara del primero (nada).
+    assert!(
+        elapsed >= Duration::from_millis(2800) && elapsed < Duration::from_secs(20),
+        "{elapsed:?}"
+    );
+    let lines = received(&log);
+    assert_eq!(turns_received(&log).len(), 2, "{lines:?}");
+    assert!(lines.contains(&"session/cancel".to_owned()), "{lines:?}");
+}
+
+/// CA-3: el tope de gasto es de toda la sesión. El primer turno queda por debajo; el segundo
+/// lo supera con el total acumulado y la app lo cancela.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cost_limit_adds_up_across_turns() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&["turns", "--log", log.to_str().unwrap()]))
+        .await;
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeAcp,
+            None,
+            Vec::new(),
+            Some(1_000_000),
+        )
+        .await;
+    let first = env.wait_turn(&run, 1).await;
+    assert_eq!(first.run.cost_limit_usd_micros, Some(1_000_000));
+    env.instruct(&run, "Otro turno.").await;
+    supervisor.wake();
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_failed(&detail, COST_LIMIT_REASON);
+    assert_eq!(detail.run.usage.cost_usd_micros, Some(1_200_000));
+    let lines = received(&log);
+    assert_eq!(turns_received(&log).len(), 2, "{lines:?}");
+    assert!(lines.contains(&"session/cancel".to_owned()), "{lines:?}");
+    // El tope se pidió al agente una vez, para toda la sesión.
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("maxBudgetUsd"))
+            .count(),
+        1
+    );
+}
+
+/// M-2: el tope también se vigila entre turnos. Si el agente informa un coste que lo alcanza
+/// con la sesión esperando una indicación, la sesión se cierra por el tope (árbol muerto), sin
+/// esperar a que la persona escriba.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cost_over_the_limit_while_waiting_closes_the_session() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&["turn_late_cost", "--log", log.to_str().unwrap()]))
+        .await;
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeAcp,
+            None,
+            Vec::new(),
+            Some(1_000_000),
+        )
+        .await;
+    // Sin intervenir: nadie envía nada ni termina la sesión.
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_failed(&detail, COST_LIMIT_REASON);
+    // El turno terminó bien y el coste llegó después, con la sesión esperando.
+    assert_eq!(turn_ends(&detail), [TURN_ENDED]);
+    assert_eq!(detail.run.usage.cost_usd_micros, Some(1_500_000));
+    assert_eq!(turns_received(&log).len(), 1);
+    // Entre turnos no hay turno que cancelar: se cierra el adaptador directamente.
+    assert!(!received(&log).contains(&"session/cancel".to_owned()));
+    let system = env.texts(&run, RunOutputStream::System);
+    assert!(
+        system
+            .iter()
+            .any(|l| l.contains("con la sesión esperando una indicación: se cierra")),
+        "{system:?}"
+    );
+    assert!(
+        system
+            .iter()
+            .any(|l| l.starts_with("Fin de la sesión ACP: tope de gasto alcanzado.")),
+        "{system:?}"
+    );
+}
+
+/// M-1: el coste vigilado nunca baja. El agente informa 0,80 USD, después 0,30 (menos) y
+/// después 1,20: el registrado se queda en el máximo visto y el tope (1,00) se sigue
+/// comparando con él, así que el tercer turno lo alcanza.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lower_reported_cost_never_lowers_the_watched_cost() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&["turn_cost_drop", "--log", log.to_str().unwrap()]))
+        .await;
+    let run = env
+        .queued_full(
+            &supervisor,
+            RunExecutor::ClaudeAcp,
+            None,
+            Vec::new(),
+            Some(1_000_000),
+        )
+        .await;
+    let cost_recorded = |micros: i64| {
+        let (env, run) = (&env, &run);
+        async move {
+            let started = Instant::now();
+            while env.detail(run).await.run.usage.cost_usd_micros != Some(micros) {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    env.wait_turn(&run, 1).await;
+    cost_recorded(800_000).await;
+    env.instruct(&run, "Segundo.").await;
+    supervisor.wake();
+    env.wait_turn(&run, 2).await;
+    // El agente informó 0,30 en el segundo turno: lo registrado no baja (ni tras el margen del
+    // registro de uso).
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let second = env.detail(&run).await;
+    assert_eq!(second.run.usage.cost_usd_micros, Some(800_000));
+    assert_eq!(second.run.state, RunState::WaitingInstruction);
+    env.instruct(&run, "Tercero.").await;
+    supervisor.wake();
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_failed(&detail, COST_LIMIT_REASON);
+    assert_eq!(detail.run.usage.cost_usd_micros, Some(1_200_000));
+    let costs: Vec<i64> = usage_events(&detail)
+        .iter()
+        .filter_map(|u| u.cost_usd_micros)
+        .collect();
+    assert_eq!(costs, [800_000, 1_200_000]);
+    assert_eq!(turns_received(&log).len(), 3);
+}
+
+/// CA-3: las aprobaciones siguen funcionando en un turno posterior de la misma sesión.
+#[tokio::test(flavor = "multi_thread")]
+async fn approvals_work_in_a_later_turn() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&["turn_approval", "--log", log.to_str().unwrap()]))
+        .await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    assert!(env.detail(&run).await.approvals.is_empty());
+    env.instruct(&run, "Crea la nota.").await;
+    supervisor.wake();
+    let worktree = env.worktree(&run).await;
+    let decided = env.decide_pending(&run, ApprovalDecision::AllowOnce).await;
+    assert_eq!(decided.tool_title, "Crear nota.txt");
+    supervisor.wake();
+    let second = env.wait_turn(&run, 2).await;
+    assert_eq!(second.approvals.len(), 1);
+    assert_eq!(second.approvals[0].state, ApprovalState::Allowed);
+    assert!(second.approvals[0].delivered);
+    assert!(worktree.join("nota.txt").exists());
+    assert!(received(&log).contains(&"permiso: permitir-1".to_owned()));
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
+    let states: Vec<RunState> = detail
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            RunEvent::StateChanged { to, .. } => Some(*to),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            RunState::Queued,
+            RunState::Preparing,
+            RunState::Running,
+            RunState::WaitingInstruction,
+            RunState::Running,
+            RunState::WaitingApproval,
+            RunState::Running,
+            RunState::WaitingInstruction,
+            RunState::Completed
+        ]
+    );
+}
+
+/// CA-3: al apagarse el supervisor (salir de la app, restaurar una copia), una sesión que
+/// esperaba se cierra y el intento queda interrumpido.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutting_down_while_waiting_interrupts() {
+    let env = Env::new().await;
+    let supervisor = env.supervisor(env.config(&["turns"])).await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    env.instruct(&run, "No llegará.").await;
+    let started = Instant::now();
+    supervisor.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(11),
+        "{:?}",
+        started.elapsed()
+    );
+    let detail = env.detail(&run).await;
+    assert_eq!(detail.run.state, RunState::Interrupted, "{:?}", detail.run);
+    assert_eq!(detail.run.end_reason.as_deref(), Some("Se cerró la app."));
+    assert!(detail.run.waiting_instruction_since.is_none());
+}
+
+/// Si el adaptador muere mientras la sesión espera, el intento falla (no se queda esperando
+/// una indicación que nadie podría recibir).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapter_that_dies_while_waiting_fails_the_run() {
+    let env = Env::new().await;
+    let supervisor = env.supervisor(env.config(&["turn_exit"])).await;
+    let run = env.queued(&supervisor).await;
+    // Sin intervenir: nadie termina la sesión ni envía nada.
+    let detail = env.wait_ended(&run).await;
+    supervisor.shutdown().await;
+    assert_failed(&detail, "El agente se desconectó antes de terminar.");
+    assert_eq!(turn_ends(&detail), [TURN_ENDED]);
+    assert!(
+        env.texts(&run, RunOutputStream::System)
+            .iter()
+            .any(|l| l.contains("mientras la sesión esperaba una indicación"))
+    );
+}
+
+/// Un permiso que el agente pida sin turno en curso se responde `cancelled` sin preguntar a
+/// nadie: no crea una petición en la app.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_asked_between_turns_is_answered_cancelled() {
+    let env = Env::new().await;
+    let log = env.base.join("registro del falso.txt");
+    let supervisor = env
+        .supervisor(env.config(&["idle_permission", "--log", log.to_str().unwrap()]))
+        .await;
+    let run = env.queued(&supervisor).await;
+    env.wait_turn(&run, 1).await;
+    let started = Instant::now();
+    while !received(&log)
+        .iter()
+        .any(|l| l.ends_with("permiso entre turnos") || l.ends_with("cancelado entre turnos"))
+    {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let waiting = env.detail(&run).await;
+    assert_eq!(waiting.run.state, RunState::WaitingInstruction);
+    assert!(waiting.approvals.is_empty(), "{:?}", waiting.approvals);
+    let detail = env.wait_terminal(&run).await;
+    supervisor.shutdown().await;
+    assert_eq!(detail.run.end_reason.as_deref(), Some(SESSION_ENDED));
+    assert!(received(&log).contains(&"ok: permiso cancelado entre turnos".to_owned()));
+    assert_eq!(
+        env.agent_lines(&run, RunOutputKind::Permission),
+        [
+            "Permiso pedido para «Borrar todo»: respondido como cancelado (no hay un turno en curso)."
+        ]
+    );
 }

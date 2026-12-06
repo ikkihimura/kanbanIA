@@ -236,6 +236,8 @@ pub(super) enum ApprovalCloseCause {
     /// El supervisor está deteniendo el turno por su cuenta (tope de gasto, tiempo máximo o
     /// cierre de la app, HU-038): el agente recibe `cancelled`.
     TurnStopping,
+    /// El agente terminó su turno y la sesión queda esperando una indicación (HU-048).
+    TurnEnded,
 }
 
 impl ApprovalCloseCause {
@@ -244,6 +246,7 @@ impl ApprovalCloseCause {
             Self::RunEnded => "El intento terminó antes de aplicar una decisión.",
             Self::CancelRequested => "Se pidió cancelar el intento.",
             Self::Orphaned => "El intento ya no está activo.",
+            Self::TurnEnded => "El agente terminó su turno antes de aplicar una decisión.",
             Self::TurnStopping => {
                 "Se está deteniendo el turno del agente (tope de gasto, tiempo máximo o cierre de \
                  la app)."
@@ -304,7 +307,7 @@ async fn pending_count(conn: &mut SqliteConnection, run_id: &str) -> Result<i64,
 }
 
 /// `waiting_approval → running` si ya no queda ninguna pendiente.
-async fn resume_if_none_pending(
+pub(super) async fn resume_if_none_pending(
     conn: &mut SqliteConnection,
     run_id: &str,
     now: i64,

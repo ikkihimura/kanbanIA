@@ -567,6 +567,7 @@ fn status_for(code: ErrorCode) -> StatusCode {
         // Intentos (HU-017): ninguna ruta los sirve; el `match` debe ser exhaustivo.
         | ErrorCode::RunActive
         | ErrorCode::ApprovalClosed
+        | ErrorCode::InstructionClosed
         | ErrorCode::InvalidRunTransition => StatusCode::CONFLICT,
         ErrorCode::StorageLocked
         | ErrorCode::StorageNewerSchema

@@ -78,6 +78,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use kanbania_runner::acp::{
     AcpClient, AcpFailure, AcpLimits, AcpProfile, AcpStop, CLAUDE_CODE_PROFILE, CODEX_PROFILE,
     DataConfinement, PermissionEvent, PermissionPolicy, PermissionReply, TurnEnd, codex_config,
@@ -687,6 +689,7 @@ async fn real_codex_refuses_repository_config() {
             codex_acp_path: Some(adapter.to_str().unwrap().into()),
             node_path: None,
             retention_days: None,
+            idle_minutes: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -1958,4 +1961,92 @@ async fn real_claude_code_scrubs_credentials_from_commands() {
         .unwrap_or_default();
     // Con el señuelo heredado, `wc -c` daría 17 (16 caracteres + salto de línea).
     assert_eq!(result, "0", "{messages}");
+}
+
+/// HU-048 con Codex real: la misma sesión ACP acepta un segundo `session/prompt` (una indicación
+/// de la persona) y el agente recuerda el primero. Dos turnos mínimos sin herramientas. Consume
+/// la suscripción: solo con `KANBANIA_ACP_REAL_CODEX`, `KANBANIA_CODEX_HOME` y autorización.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "usa el adaptador real de Codex: solo con KANBANIA_ACP_REAL_CODEX, KANBANIA_CODEX_HOME y autorización"]
+async fn real_codex_second_prompt_in_the_same_session() {
+    let Some((adapter, profile, extra_env)) = real_setup(Real::Codex) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dunce::canonicalize(dir.path()).unwrap().join("repositorio");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("README.md"), "# KanbanIA\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "inicial"]);
+    let output_dir = dir.path().join("salida");
+    let log = OutputLog::create(&output_dir).unwrap();
+    let spec = ProcessSpec {
+        program: adapter,
+        args: Vec::new(),
+        cwd: repo.clone(),
+        extra_env,
+        timeout: Duration::from_secs(5 * 60),
+        grace: Duration::from_secs(5),
+        guard: None,
+        secret_env: None,
+    };
+    let (process, io) = RunningProcess::spawn_protocol(spec, log).unwrap();
+    let deadline = process.deadline();
+    let limits = AcpLimits::default();
+    let mut client = AcpClient::new(io, limits, None);
+    let usage = client.usage_reports();
+    let (_keep, mut token) = cancel_pair();
+    let declared = client.initialize(&mut token, deadline).await.unwrap();
+    client
+        .open_session(&repo, &declared, profile, &mut token, deadline)
+        .await
+        .unwrap();
+    let first = client
+        .prompt(
+            "Estás trabajando en el proyecto KanbanIA, en la historia HU-048 «Indicaciones al \
+             coordinador durante un intento». No uses herramientas ni ejecutes comandos. Responde \
+             solo con una línea que diga el proyecto y la historia.",
+            &mut token,
+            deadline,
+        )
+        .await;
+    let after_first = *usage.borrow();
+    let second = client
+        .prompt(
+            "Segunda indicación: sin herramientas, repite solo el número de la historia de antes \
+             y añade la palabra SEGUNDO.",
+            &mut token,
+            Instant::now() + Duration::from_secs(5 * 60),
+        )
+        .await;
+    let after_second = *usage.borrow();
+    client.close_input();
+    drop(client);
+    let (report, log) = process.close(limits.close_wait).await;
+    drop(log);
+    let lines = read_tail(&output_dir, 500).unwrap().lines;
+    let messages: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.stream == Stream::Agent && l.kind == Some(AgentKind::Message))
+        .map(|l| l.text.as_str())
+        .collect();
+    println!("TURNO 1: {first:?}; uso {after_first:?}");
+    println!(
+        "TURNO 2: {second:?}; uso {after_second:?}; proceso {:?}",
+        report.outcome
+    );
+    println!("MENSAJES: {messages:?}");
+    assert!(matches!(first, Ok(TurnEnd::EndTurn)), "{first:?}");
+    assert!(matches!(second, Ok(TurnEnd::EndTurn)), "{second:?}");
+    assert!(messages.iter().any(|m| m.contains("048")), "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m.contains("SEGUNDO")),
+        "{messages:?}"
+    );
+    // Tokens sumados por turno: tras el segundo hay más salida que tras el primero.
+    assert!(
+        after_second.output_tokens > after_first.output_tokens,
+        "{after_first:?} → {after_second:?}"
+    );
 }

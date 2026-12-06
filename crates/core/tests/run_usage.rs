@@ -176,6 +176,7 @@ impl Board {
                 node_path: None,
                 approval_notifications: current.approval_notifications,
                 retention_days: None,
+                idle_minutes: None,
                 default_cost_limit_usd_micros: change,
                 local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
                 local_model_name: kanbania_core::features::runs::TextChange::Keep,

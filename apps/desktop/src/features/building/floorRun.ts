@@ -7,10 +7,23 @@ export function plural(count: number, one: string, many: string): string {
   return `${String(count)} ${count === 1 ? one : many}`;
 }
 
-/** Insignia del estado: verde si trabaja, ámbar si espera permiso, neutra si se cancela. */
+/**
+ * Insignia del estado: verde si trabaja, ámbar si espera a la persona (un permiso o una
+ * indicación), neutra si se cancela.
+ */
 export function runBadgeClass(run: FloorRun): string {
   if (run.cancelRequested) return "badge";
-  return run.waitingApproval ? "badge badge--warn" : "badge badge--ok";
+  return run.waitingApproval || run.waitingInstruction
+    ? "badge badge--warn"
+    : "badge badge--ok";
+}
+
+/**
+ * La sesión espera una indicación de la persona (HU-048) y eso es lo que se muestra: una
+ * cancelación o un permiso pendiente mandan. En espera nadie trabaja.
+ */
+export function isAwaitingInstruction(run: FloorRun): boolean {
+  return !run.cancelRequested && !run.waitingApproval && run.waitingInstruction;
 }
 
 /**
@@ -21,6 +34,8 @@ export function runStatus(run: FloorRun): string {
   // Cancelación pedida que el supervisor aún no ha atendido: manda sobre lo demás.
   if (run.cancelRequested) return "Cancelando";
   if (run.waitingApproval) return "Espera permiso";
+  // El agente terminó su turno y la sesión sigue abierta (HU-048): no es «en ejecución».
+  if (run.waitingInstruction) return "Espera tu indicación";
   return run.state === "preparing" ? "Preparando" : "En ejecución";
 }
 

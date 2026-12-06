@@ -3,4 +3,4 @@
 /**
  * Estado de un intento (ver `docs/ARQUITECTURA.md`, «Ejecución y observación»).
  */
-export type RunState = "queued" | "preparing" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled" | "interrupted";
+export type RunState = "queued" | "preparing" | "running" | "waiting_approval" | "waiting_instruction" | "completed" | "failed" | "cancelled" | "interrupted";

@@ -334,7 +334,7 @@ impl Board {
                     .await
                     .unwrap();
                 }
-                RunState::Queued | RunState::WaitingApproval => {
+                RunState::Queued | RunState::WaitingApproval | RunState::WaitingInstruction => {
                     unreachable!("sin vía para llegar a {to:?}")
                 }
             }
@@ -595,6 +595,7 @@ async fn database_rejects_any_snapshot_update_and_deleting_runs_or_events() {
 async fn state_machine_accepts_exactly_the_documented_transitions() {
     use RunState::{
         Cancelled, Completed, Failed, Interrupted, Preparing, Queued, Running, WaitingApproval,
+        WaitingInstruction,
     };
     let allowed = [
         (Queued, Preparing),
@@ -615,6 +616,13 @@ async fn state_machine_accepts_exactly_the_documented_transitions() {
         (WaitingApproval, Failed),
         (WaitingApproval, Cancelled),
         (WaitingApproval, Interrupted),
+        // HU-048: esperando una indicación de la persona.
+        (Running, WaitingInstruction),
+        (WaitingInstruction, Running),
+        (WaitingInstruction, Completed),
+        (WaitingInstruction, Failed),
+        (WaitingInstruction, Cancelled),
+        (WaitingInstruction, Interrupted),
     ];
     let mut checked = 0;
     for from in RunState::ALL {
@@ -624,7 +632,7 @@ async fn state_machine_accepts_exactly_the_documented_transitions() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 64);
+    assert_eq!(checked, 81);
 
     // A través de la API pública del supervisor, sobre intentos reales en cada estado que
     // HU-018 alcanza (`waiting_approval` llegará con ACP): `mark_running` → `running` y

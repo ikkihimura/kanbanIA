@@ -9,6 +9,7 @@ import { describeCost } from "../runs/runFormat";
 import { CharacterSprite } from "../team/CharacterSprite";
 import {
   agentLabel,
+  isAwaitingInstruction,
   plural,
   runBadgeClass,
   runPeople,
@@ -52,6 +53,13 @@ function floorBadges(floor: BuildingFloor): string[] {
   if (floor.waitingApprovals > 0)
     badges.push(
       `${String(floor.waitingApprovals)} ${floor.waitingApprovals === 1 ? "espera" : "esperan"} permiso`,
+    );
+  // Sesiones que esperan una indicación (HU-048): se cuentan entre los intentos leídos de la
+  // planta, así que con la lista recortada puede haber más.
+  const idle = floor.runs.filter(isAwaitingInstruction).length;
+  if (idle > 0)
+    badges.push(
+      `${String(idle)}${floor.runsTruncated ? " o más" : ""} ${idle === 1 ? "espera" : "esperan"} tu indicación`,
     );
   if (floor.pendingDeliveries > 0)
     // El número cuenta historias con una entrega pendiente, no entregas.
@@ -221,11 +229,21 @@ function summary(floors: readonly BuildingFloor[]): string {
   const runs = floors.reduce((n, f) => n + f.runs.length, 0);
   const more = floors.some((f) => f.runsTruncated);
   const waiting = floors.reduce((n, f) => n + f.waitingApprovals, 0);
+  const idle = floors.reduce(
+    (n, f) => n + f.runs.filter(isAwaitingInstruction).length,
+    0,
+  );
   const stories = floors.reduce((n, f) => n + f.pendingDeliveries, 0);
   return [
     plural(floors.length, "proyecto", "proyectos"),
     `${plural(runs, "intento", "intentos")}${more ? " o más" : ""} en marcha`,
     `${String(waiting)} ${waiting === 1 ? "espera" : "esperan"} permiso`,
+    // Solo si hay alguna (HU-048): son sesiones abiertas en las que nadie trabaja.
+    ...(idle > 0
+      ? [
+          `${String(idle)}${more ? " o más" : ""} ${idle === 1 ? "espera" : "esperan"} tu indicación`,
+        ]
+      : []),
     `${plural(stories, "historia", "historias")} por revisar`,
   ].join(" · ");
 }
@@ -354,7 +372,7 @@ function Room({
   return (
     <button
       type="button"
-      className={`room${run.cancelRequested ? " room--cancelling" : run.waitingApproval ? " room--waiting" : ""}`}
+      className={`room${run.cancelRequested ? " room--cancelling" : run.waitingApproval ? " room--waiting" : run.waitingInstruction ? " room--idle" : ""}`}
       aria-label={`${describeRun(run, people)}. Abrir su mesa`}
       onClick={onOpen}
     >

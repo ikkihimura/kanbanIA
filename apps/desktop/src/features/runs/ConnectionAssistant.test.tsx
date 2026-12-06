@@ -34,6 +34,7 @@ function settings(overrides: Partial<RunSettings> = {}): RunSettings {
   return {
     maxConcurrency: 3,
     timeoutMinutes: 45,
+    idleMinutes: 10,
     claudeAcpPath: null,
     codexAcpPath: null,
     nodePath: null,

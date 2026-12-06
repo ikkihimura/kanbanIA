@@ -17,9 +17,10 @@ use kanbania_core::features::runs::{
     AcpAdapterCheck, AcpAgent, AcpSessionInfo, CreateRunInput, DispatchExecutor, DispatchOutcome,
     DispatchSubagent, MAX_RUN_SUBAGENTS, RecordRunEventInput, RunEvent, RunExecutor, RunFailure,
     RunOutcome, RunSettings, RunState, RunSummary, StartRunInput, SupervisorToken, TestScenario,
-    UpdateRunSettingsInput, begin_dispatch, create_run, finish_run, get_run, get_run_settings,
-    mark_running, prompt_digest, record_acp_session, record_run_event, record_worktree, start_run,
-    subagent_agent_id, update_run_settings,
+    TurnBoundary, TurnEndKind, UpdateRunSettingsInput, await_instruction, begin_dispatch,
+    create_run, finish_run, get_run, get_run_settings, mark_running, prompt_digest,
+    record_acp_session, record_run_event, record_worktree, start_run, subagent_agent_id,
+    update_run_settings,
 };
 #[cfg(unix)]
 use kanbania_core::features::runs::{NodeSearchRoots, check_node_path, find_node_candidates};
@@ -237,6 +238,7 @@ impl Board {
                 codex_acp_path: None,
                 node_path: None,
                 retention_days: None,
+                idle_minutes: None,
                 approval_notifications: false,
                 default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
                 local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -835,6 +837,7 @@ async fn adapter_path_is_checked_on_disk_before_saving() {
                     codex_acp_path: None,
                     node_path: None,
                     retention_days: None,
+                    idle_minutes: None,
                     approval_notifications: false,
                     default_cost_limit_usd_micros:
                         kanbania_core::features::runs::CostLimitChange::Keep,
@@ -1000,9 +1003,14 @@ async fn acp_session_is_recorded_as_a_reported_event() {
         error(record_acp_session(&b.store, &b.token, &queued.id, &session()).await).1,
         "runId"
     );
-    finish_run(&b.store, &b.token, &run.id, RunOutcome::AgentEndedTurn)
-        .await
-        .unwrap();
+    finish_run(
+        &b.store,
+        &b.token,
+        &run.id,
+        RunOutcome::Failed(RunFailure::AgentDisconnected),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         error(record_acp_session(&b.store, &b.token, &run.id, &session()).await).1,
         "runId"
@@ -1038,31 +1046,41 @@ async fn acp_session_is_recorded_as_a_reported_event() {
     assert_eq!((code, field.as_str()), (ErrorCode::Validation, "event"));
 }
 
+/// Motivo del último cambio a `waiting_instruction` (cómo terminó el turno).
+fn turn_end_reason(events: Vec<RunEvent>) -> Option<String> {
+    events.into_iter().rev().find_map(|event| match event {
+        RunEvent::StateChanged {
+            to: RunState::WaitingInstruction,
+            reason,
+        } => reason,
+        _ => None,
+    })
+}
+
 #[tokio::test]
 async fn acp_outcomes_produce_safe_core_reasons() {
     let b = Board::new().await;
+    // HU-048: un turno que termina ya no cierra el intento: deja la sesión esperando, con el
+    // motivo del núcleo en el cambio de estado.
     let run = b.running("Turno terminado").await;
-    let done = finish_run(&b.store, &b.token, &run.id, RunOutcome::AgentEndedTurn)
-        .await
-        .unwrap();
-    assert_eq!(done.state, RunState::Completed);
+    let TurnBoundary::Awaiting(waiting) =
+        await_instruction(&b.store, &b.token, &run.id, TurnEndKind::EndTurn)
+            .await
+            .unwrap()
+    else {
+        panic!("la sesión no quedó esperando");
+    };
+    assert_eq!(waiting.run.state, RunState::WaitingInstruction);
+    assert!(waiting.run.end_reason.is_none());
+    let events = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
     assert_eq!(
-        done.end_reason.as_deref(),
+        turn_end_reason(events.events.into_iter().map(|e| e.event).collect()).as_deref(),
         Some("El agente terminó su turno.")
     );
     // Terminar el turno exige un proceso en marcha: desde `preparing` no vale.
     let preparing = b.preparing("Sin proceso").await;
     assert_eq!(
-        error(
-            finish_run(
-                &b.store,
-                &b.token,
-                &preparing.id,
-                RunOutcome::AgentEndedTurn
-            )
-            .await
-        )
-        .0,
+        error(await_instruction(&b.store, &b.token, &preparing.id, TurnEndKind::EndTurn).await).0,
         ErrorCode::InvalidRunTransition
     );
 
@@ -1397,6 +1415,7 @@ async fn an_unchanged_adapter_path_is_not_checked_again() {
             codex_acp_path: None,
             node_path: None,
             retention_days: None,
+            idle_minutes: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -1428,6 +1447,7 @@ async fn an_unchanged_adapter_path_is_not_checked_again() {
             codex_acp_path: None,
             node_path: None,
             retention_days: None,
+            idle_minutes: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -1497,6 +1517,7 @@ async fn codex_executor_uses_its_own_adapter_path() {
         codex_acp_path: Some("codex-acp".into()),
         node_path: None,
         retention_days: None,
+        idle_minutes: None,
         approval_notifications: false,
         default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -1560,6 +1581,7 @@ async fn codex_executor_uses_its_own_adapter_path() {
             codex_acp_path: None,
             node_path: None,
             retention_days: None,
+            idle_minutes: None,
             ..input
         },
     )
@@ -1604,17 +1626,18 @@ async fn codex_outcomes_have_core_reasons() {
     }
     // Codex detiene el turno al rechazar una edición: termina como completado, con su motivo.
     let run = b.running("Rechazo que detiene el turno").await;
-    let done = finish_run(
+    await_instruction(
         &b.store,
         &b.token,
         &run.id,
-        RunOutcome::AgentStoppedAfterRejection,
+        TurnEndKind::StoppedAfterRejection,
     )
     .await
     .unwrap();
-    assert_eq!(done.state, RunState::Completed);
+    let detail = get_run(&b.store, &b.project.id, &run.id).await.unwrap();
+    assert_eq!(detail.run.state, RunState::WaitingInstruction);
     assert_eq!(
-        done.end_reason.as_deref(),
+        turn_end_reason(detail.events.into_iter().map(|e| e.event).collect()).as_deref(),
         Some("El agente detuvo su turno tras un permiso rechazado.")
     );
 }
@@ -1674,6 +1697,7 @@ async fn the_same_team_agent_runs_with_either_adapter() {
             codex_acp_path: Some(codex.to_str().unwrap().into()),
             node_path: None,
             retention_days: None,
+            idle_minutes: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -1711,9 +1735,14 @@ async fn the_same_team_agent_runs_with_either_adapter() {
         .await
         .unwrap();
     mark_running(&b.store, &b.token, &first.id).await.unwrap();
-    finish_run(&b.store, &b.token, &first.id, RunOutcome::AgentEndedTurn)
-        .await
-        .unwrap();
+    finish_run(
+        &b.store,
+        &b.token,
+        &first.id,
+        RunOutcome::Failed(RunFailure::AgentDisconnected),
+    )
+    .await
+    .unwrap();
 
     let fields = AgentFields {
         name: b.agent.name.clone(),
@@ -1783,6 +1812,7 @@ async fn a_stale_codex_path_change_is_a_conflict() {
         codex_acp_path: Some(codex.to_str().unwrap().into()),
         node_path: None,
         retention_days: None,
+        idle_minutes: None,
         approval_notifications: false,
         default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -1799,6 +1829,7 @@ async fn a_stale_codex_path_change_is_a_conflict() {
                 codex_acp_path: None,
                 node_path: None,
                 retention_days: None,
+                idle_minutes: None,
                 ..input
             },
         )
@@ -1838,6 +1869,7 @@ async fn node_path_is_validated_saved_and_dispatched() {
                     codex_acp_path: None,
                     node_path: path,
                     retention_days: None,
+                    idle_minutes: None,
                     approval_notifications: false,
                     default_cost_limit_usd_micros:
                         kanbania_core::features::runs::CostLimitChange::Keep,
@@ -2233,6 +2265,7 @@ async fn codex_never_receives_subagent_definitions() {
             codex_acp_path: Some(codex.to_str().unwrap().into()),
             node_path: None,
             retention_days: None,
+            idle_minutes: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -2599,6 +2632,7 @@ async fn set_local_model(
             codex_acp_path: current.codex_acp_path.clone(),
             node_path: current.node_path.clone(),
             retention_days: None,
+            idle_minutes: None,
             approval_notifications: current.approval_notifications,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             local_model_base_url: url,
@@ -2763,6 +2797,7 @@ async fn codex_local_needs_the_adapter_and_the_local_model_to_start() {
             codex_acp_path: Some(codex.to_str().unwrap().into()),
             node_path: None,
             retention_days: None,
+            idle_minutes: None,
             approval_notifications: false,
             default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
             local_model_base_url: TextChange::Keep,

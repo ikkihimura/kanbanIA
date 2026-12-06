@@ -645,6 +645,7 @@ describe("Sistema → Ejecuciones: días de retención", () => {
     return {
       maxConcurrency: 2,
       timeoutMinutes: 30,
+      idleMinutes: 10,
       claudeAcpPath: null,
       codexAcpPath: null,
       nodePath: null,
@@ -696,6 +697,7 @@ describe("Sistema → Ejecuciones: días de retención", () => {
       expectedRevision: 1,
       maxConcurrency: 2,
       timeoutMinutes: 30,
+      idleMinutes: 10,
       claudeAcpPath: null,
       codexAcpPath: null,
       nodePath: null,
@@ -774,6 +776,9 @@ describe("Detalle del intento tras limpiar", () => {
         snapshotSha256: "ab".repeat(32),
         startRequestedAt: "2026-09-01T10:00:00Z",
         cancelRequestedAt: null,
+        waitingInstructionSince: null,
+        endRequestedAt: null,
+        turn: 1,
         costLimitUsdMicros: null,
       },
       snapshot: {
@@ -811,6 +816,7 @@ describe("Detalle del intento tras limpiar", () => {
       eventsTruncated: false,
       startRequest: null,
       cancelReason: null,
+      instructions: [],
       worktree: worktree(),
       approvals: [],
       outputRemovedAt: null,

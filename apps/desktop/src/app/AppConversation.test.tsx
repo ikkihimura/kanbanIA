@@ -56,6 +56,9 @@ const run = {
   lastSequence: 3,
   startRequestedAt: null,
   cancelRequestedAt: null,
+  waitingInstructionSince: null,
+  endRequestedAt: null,
+  turn: 1,
   costLimitUsdMicros: null,
   usage: {
     inputTokens: null,

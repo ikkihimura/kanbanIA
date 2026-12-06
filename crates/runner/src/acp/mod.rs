@@ -15,7 +15,8 @@
 //!   ([`AcpProfile`]: `default` en Claude Code, `read-only` en Codex) con
 //!   `session/set_mode {sessionId, modeId}`. Cada petición ≤ 60 s;
 //! - turno ([`AcpClient::prompt`]): un único bloque `text` con las instrucciones de la
-//!   instantánea; `session/update` → salida normalizada (`agent`, [`normalize`]); permisos →
+//!   instantánea (o, desde HU-048, con una indicación de la persona: varios turnos en la misma
+//!   sesión, y entre ellos [`AcpClient::idle`] sigue leyendo al agente); `session/update` → salida normalizada (`agent`, [`normalize`]); permisos →
 //!   según la [`PermissionPolicy`]: rechazar en el acto (`reject_once`) o preguntar a una
 //!   persona (HU-020) y responder `allow_once`/`reject_once` cuando decide (`cancelled` si no
 //!   hay `reject_once`, si se cancela el turno o si se cierra sin decisión; nunca
@@ -53,7 +54,7 @@ mod usage;
 use std::time::Duration;
 
 pub use client::{
-    AcpClient, AgentDeclaration, AuthState, MAX_AUTH_METHODS, OpenedSession, TurnEnd,
+    AcpClient, AgentDeclaration, AuthState, IdleEnd, MAX_AUTH_METHODS, OpenedSession, TurnEnd,
 };
 pub use confine::{
     CLAUDE_SANDBOX_AVAILABLE, CLAUDE_SANDBOX_NOTE, CLAUDE_UNCONFINED_NOTE, CODEX_CONFINEMENT_NOTE,

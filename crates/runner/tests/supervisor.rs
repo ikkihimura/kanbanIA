@@ -324,6 +324,7 @@ impl Env {
                 codex_acp_path: current.codex_acp_path,
                 node_path: None,
                 retention_days: None,
+                idle_minutes: None,
                 approval_notifications: false,
                 default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
                 local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
@@ -335,7 +336,7 @@ impl Env {
     }
 
     fn output(&self, run: &RunSummary, stream: RunOutputStream) -> Vec<String> {
-        read_run_output(&self.data_dir, &run.id)
+        read_run_output(&self.data_dir, &run.id, &[])
             .unwrap()
             .lines
             .into_iter()

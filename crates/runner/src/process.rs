@@ -215,6 +215,8 @@ struct Record {
     participant: Option<u32>,
     /// `bytes` no es una línea: es la foto de los participantes (HU-030).
     roster: bool,
+    /// Número de la indicación de una línea `user` (HU-048).
+    instruction: Option<i64>,
     bytes: Vec<u8>,
     cut_bytes: u64,
 }
@@ -252,7 +254,25 @@ impl OutputSink {
                     kind: None,
                     participant: None,
                     roster: true,
+                    instruction: None,
                     bytes: roster,
+                    cut_bytes: 0,
+                })
+                .await;
+        }
+    }
+
+    /// Indicación de la persona entregada al agente (HU-048): una línea `user` con su número.
+    pub async fn user(&self, number: i64, text: &str) {
+        if let Some(sender) = self.0.upgrade() {
+            let _ = sender
+                .send(Record {
+                    stream: Stream::User,
+                    kind: None,
+                    participant: None,
+                    roster: false,
+                    instruction: Some(number),
+                    bytes: text.as_bytes().to_vec(),
                     cut_bytes: 0,
                 })
                 .await;
@@ -280,6 +300,7 @@ impl OutputSink {
                     kind,
                     participant,
                     roster: false,
+                    instruction: None,
                     bytes: text.as_bytes().to_vec(),
                     cut_bytes: 0,
                 })
@@ -685,6 +706,7 @@ async fn pump(
                     kind: None,
                     participant: None,
                     roster: false,
+                    instruction: None,
                     bytes: maybe_redact(std::mem::take(&mut line), redact),
                     cut_bytes: std::mem::take(&mut cut_bytes),
                 };
@@ -702,6 +724,7 @@ async fn pump(
                 kind: None,
                 participant: None,
                 roster: false,
+                instruction: None,
                 bytes: maybe_redact(line, redact),
                 cut_bytes,
             })
@@ -729,13 +752,17 @@ fn write_records(
             log.write_participants(&record.bytes);
             continue;
         }
-        log.write_record(
-            record.stream,
-            record.kind,
-            record.participant,
-            &record.bytes,
-            record.cut_bytes,
-        );
+        if let Some(number) = record.instruction {
+            log.write_user(number, &String::from_utf8_lossy(&record.bytes));
+        } else {
+            log.write_record(
+                record.stream,
+                record.kind,
+                record.participant,
+                &record.bytes,
+                record.cut_bytes,
+            );
+        }
         if receiver.is_empty() {
             let _ = log.flush();
         }

@@ -871,6 +871,9 @@ describe("StoryEditor · intentos (HU-017)", () => {
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    waitingInstructionSince: null,
+    endRequestedAt: null,
+    turn: 1,
     costLimitUsdMicros: null,
   };
   const frozen: RunDetail = {
@@ -910,6 +913,7 @@ describe("StoryEditor · intentos (HU-017)", () => {
     eventsTruncated: false,
     startRequest: null,
     cancelReason: null,
+    instructions: [],
     worktree: null,
     approvals: [],
     outputRemovedAt: null,

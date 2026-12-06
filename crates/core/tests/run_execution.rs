@@ -1000,6 +1000,7 @@ async fn settings_have_defaults_limits_and_revision() {
         codex_acp_path: None,
         node_path: None,
         retention_days: None,
+        idle_minutes: None,
         approval_notifications: false,
         default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         local_model_base_url: kanbania_core::features::runs::TextChange::Keep,

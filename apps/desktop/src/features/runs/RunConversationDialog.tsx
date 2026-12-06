@@ -79,7 +79,9 @@ function keepNewest(conversation: Conversation): Conversation {
 
 /**
  * Conversación de un participante de un intento (HU-033), de solo lectura: lo que el agente
- * reportó, en orden, como un chat. No hay ningún campo ni acción hacia el agente.
+ * reportó, en orden, como un chat, con las indicaciones que le envió la persona (HU-048)
+ * como «Tú». No hay ningún campo ni acción hacia el agente: las indicaciones se escriben en
+ * la Mesa.
  *
  * Todo el contenido es dato no confiable: los mensajes pasan por `MarkdownPreview` (sin HTML,
  * sin enlaces navegables ni imágenes) y el resto es texto plano.
@@ -501,6 +503,17 @@ function EntryContent({ entry }: { entry: RunConversationEntry }) {
               <MarkdownPreview source={entry.text} variant="chat" />
             </MarkdownBoundary>
           )}
+        </div>
+      );
+    case "instruction":
+      // Indicación de la persona al coordinador (HU-048): texto plano, nunca Markdown.
+      return (
+        <div className="chat__bubble chat__bubble--user">
+          <span className="chat__label chat__label--user">
+            Tú · Indicación
+            {entry.instruction !== null && ` #${String(entry.instruction)}`}
+          </span>
+          <p className="chat__plain">{entry.text}</p>
         </div>
       );
     case "tool":

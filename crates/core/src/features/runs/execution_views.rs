@@ -21,6 +21,9 @@ pub enum RunOutputStream {
     /// Reportado por el agente vía ACP (HU-019): lo que el agente **dice**, no algo observado
     /// por la app. El tipo va en `RunOutputLine.kind`.
     Agent,
+    /// Indicación de la persona entregada al agente (HU-048). El texto de la línea puede estar
+    /// recortado; el completo está en `RunDetail.instructions` y en la conversación.
+    User,
 }
 
 /// Tipo de una línea `agent` (HU-019). Siempre `null` en los demás orígenes.
@@ -40,6 +43,9 @@ pub enum RunOutputKind {
     Usage,
     /// Permiso que pidió el agente y cómo lo respondió la app.
     Permission,
+    /// Indicación de la persona al coordinador (HU-048). Solo en la conversación
+    /// ([`RunConversationEntry`]): no la reporta el agente, la escribió la persona («tú»).
+    Instruction,
 }
 
 /// Una línea de salida. `text` es dato no confiable: se muestra como texto plano, nunca como
@@ -70,6 +76,9 @@ pub enum RunParticipantState {
     Working,
     /// Tiene una petición de permiso sin responder.
     WaitingPermission,
+    /// Solo el coordinador (HU-048): terminó su turno y la sesión sigue abierta esperando una
+    /// indicación de la persona. No trabaja; sus subagentes figuran terminados.
+    WaitingInstruction,
     /// Terminó, o el intento ya no está en marcha.
     Finished,
 }
@@ -129,7 +138,8 @@ pub struct RunParticipantsView {
 }
 
 /// Una línea de la conversación de un participante (HU-033): lo que el agente **reporta**, dato
-/// no confiable (texto plano o Markdown sin HTML en la UI).
+/// no confiable (texto plano o Markdown sin HTML en la UI). Las de tipo `instruction` (HU-048)
+/// son las indicaciones de la persona al coordinador, con su texto completo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -138,11 +148,15 @@ pub struct RunConversationEntry {
     pub cursor: String,
     #[ts(type = "number")]
     pub at_ms: i64,
-    /// `message`, `thought`, `tool`, `plan` o `permission` (nunca `usage`).
+    /// `message`, `thought`, `tool`, `plan`, `permission` o `instruction` (nunca `usage`).
     pub kind: RunOutputKind,
     pub text: String,
     /// La línea superaba 4 KiB y se cortó.
     pub cut: bool,
+    /// Número de la indicación en las entradas `instruction` (HU-048); `null` en las demás.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub instruction: Option<i64>,
 }
 
 /// Página de la conversación de un participante de un intento, de la línea más vieja a la más
@@ -156,6 +170,32 @@ pub struct RunConversationPage {
     pub older_cursor: Option<String>,
     /// La rotación ya borró salida anterior a la que se conserva.
     pub earlier_dropped: bool,
+}
+
+impl RunConversationPage {
+    /// Deja las entradas `instruction` (HU-048) con el texto completo de la base. En la salida
+    /// guardada la línea puede estar recortada (4 KiB) y es un archivo en disco: cada entrada se
+    /// une por su número a una indicación **entregada** de ese intento (`instructions`), toma
+    /// su texto y deja de estar cortada; la que no corresponde a ninguna se descarta (nunca se
+    /// muestra como «tú» algo que la persona no escribió). Las demás entradas no cambian.
+    pub fn restore_instruction_texts(&mut self, instructions: &[super::RunInstruction]) {
+        self.entries.retain_mut(|entry| {
+            if entry.kind != RunOutputKind::Instruction {
+                return true;
+            }
+            let stored = instructions.iter().find(|instruction| {
+                Some(instruction.number) == entry.instruction && instruction.delivered_at.is_some()
+            });
+            match stored {
+                Some(instruction) => {
+                    entry.text.clone_from(&instruction.text);
+                    entry.cut = false;
+                    true
+                }
+                None => false,
+            }
+        });
+    }
 }
 
 /// Aviso `run-activity` del host: cambió la actividad de los participantes de un intento
@@ -221,4 +261,70 @@ pub struct RemoveRunWorktreeInput {
 pub struct RunChange {
     pub run_ids: Vec<String>,
     pub story_ids: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RunConversationEntry, RunConversationPage, RunOutputKind};
+    use crate::features::runs::RunInstruction;
+
+    fn entry(kind: RunOutputKind, text: &str, instruction: Option<i64>) -> RunConversationEntry {
+        RunConversationEntry {
+            cursor: "1-0".into(),
+            at_ms: 1,
+            kind,
+            text: text.into(),
+            cut: instruction.is_some(),
+            instruction,
+        }
+    }
+
+    fn instruction(number: i64, text: &str, delivered: bool) -> RunInstruction {
+        RunInstruction {
+            id: format!("i{number}"),
+            run_id: "r".into(),
+            number,
+            text: text.into(),
+            created_at: "2026-12-05T00:00:00.000Z".into(),
+            delivered_at: delivered.then(|| "2026-12-05T00:00:01.000Z".into()),
+        }
+    }
+
+    #[test]
+    fn instruction_entries_take_the_stored_text_or_are_dropped() {
+        let mut page = RunConversationPage {
+            entries: vec![
+                entry(RunOutputKind::Message, "Hecho.", None),
+                entry(RunOutputKind::Instruction, "recortada…", Some(1)),
+                // Sin entregar, de un número que no existe y sin número: no son de la persona.
+                entry(RunOutputKind::Instruction, "pendiente", Some(2)),
+                entry(RunOutputKind::Instruction, "inventada", Some(9)),
+                entry(RunOutputKind::Instruction, "sin número", None),
+                entry(RunOutputKind::Tool, "Leer", None),
+            ],
+            older_cursor: None,
+            earlier_dropped: false,
+        };
+        page.restore_instruction_texts(&[
+            instruction(1, "Texto completo de la persona", true),
+            instruction(2, "pendiente", false),
+        ]);
+        let shown: Vec<(RunOutputKind, &str, bool)> = page
+            .entries
+            .iter()
+            .map(|e| (e.kind, e.text.as_str(), e.cut))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (RunOutputKind::Message, "Hecho.", false),
+                (
+                    RunOutputKind::Instruction,
+                    "Texto completo de la persona",
+                    false
+                ),
+                (RunOutputKind::Tool, "Leer", false),
+            ]
+        );
+    }
 }

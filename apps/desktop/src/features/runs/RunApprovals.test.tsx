@@ -59,6 +59,9 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: "2026-11-12T10:00:00Z",
     cancelRequestedAt: null,
+    waitingInstructionSince: null,
+    endRequestedAt: null,
+    turn: 1,
     costLimitUsdMicros: null,
     ...overrides,
   };
@@ -124,6 +127,7 @@ function detail(
     eventsTruncated: false,
     startRequest: null,
     cancelReason: null,
+    instructions: [],
     worktree: null,
     approvals,
     outputRemovedAt: null,
@@ -465,6 +469,7 @@ describe("Sistema → Ejecuciones: notificaciones de permisos", () => {
     return {
       maxConcurrency: 2,
       timeoutMinutes: 30,
+      idleMinutes: 10,
       claudeAcpPath: null,
       codexAcpPath: null,
       nodePath: null,
@@ -506,6 +511,7 @@ describe("Sistema → Ejecuciones: notificaciones de permisos", () => {
       expectedRevision: 1,
       maxConcurrency: 2,
       timeoutMinutes: 30,
+      idleMinutes: 10,
       claudeAcpPath: null,
       codexAcpPath: null,
       nodePath: null,

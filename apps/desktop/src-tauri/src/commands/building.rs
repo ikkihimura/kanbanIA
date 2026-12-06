@@ -8,7 +8,7 @@ use kanbania_core::features::building::{self, BuildingOverview};
 use kanbania_core::features::runs::{
     self, RunParticipant, RunParticipantState, RunState, SnapshotSubagent,
 };
-use kanbania_runner::supervisor::read_run_participants;
+use kanbania_runner::supervisor::{ParticipantsPhase, read_run_participants};
 use tauri::State;
 
 use crate::storage::StorageSlot;
@@ -22,7 +22,8 @@ pub async fn get_building(slot: State<'_, StorageSlot>) -> Result<BuildingOvervi
     let data_dir = slot.data_dir().to_path_buf();
     for floor in &mut overview.floors {
         for run in &mut floor.runs {
-            // Solo hay participantes con el agente ya en su turno. Los intentos en marcha son
+            // Solo hay participantes con el agente ya en su turno (esperando una indicación,
+            // HU-048, nadie trabaja: se salta también). Los intentos en marcha son
             // pocos (los limita la concurrencia): una lectura ligera de la instantánea y una
             // de la foto por cada uno.
             if !matches!(run.state, RunState::Running | RunState::WaitingApproval) {
@@ -43,7 +44,7 @@ pub async fn get_building(slot: State<'_, StorageSlot>) -> Result<BuildingOvervi
             let dir = data_dir.clone();
             let run_id = run.run_id.clone();
             let view = tauri::async_runtime::spawn_blocking(move || {
-                read_run_participants(&dir, &run_id, true)
+                read_run_participants(&dir, &run_id, ParticipantsPhase::Active)
             })
             .await;
             let Ok(Ok(view)) = view else {

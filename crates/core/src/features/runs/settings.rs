@@ -21,6 +21,10 @@ pub const MAX_TIMEOUT_MINUTES: i64 = 240;
 /// Antigüedad (días) a partir de la cual un intento terminado se propone para limpiar (HU-025).
 pub const MIN_RETENTION_DAYS: i64 = 1;
 pub const MAX_RETENTION_DAYS: i64 = 3650;
+/// Minutos que una sesión espera una indicación antes de cerrarse sola (HU-048; también lo
+/// impone la base).
+pub const MIN_IDLE_MINUTES: i64 = 1;
+pub const MAX_IDLE_MINUTES: i64 = 120;
 /// Tope de gasto de un intento en millonésimas de dólar (HU-038): 0,01–1 000 USD (también lo
 /// impone la base).
 pub const MIN_COST_LIMIT_USD_MICROS: i64 = 10_000;
@@ -40,9 +44,15 @@ pub struct RunSettings {
     /// Procesos a la vez (1..8; por defecto 2). Bajarlo no detiene los que ya corren.
     #[ts(type = "number")]
     pub max_concurrency: i64,
-    /// Tiempo máximo de un proceso en minutos (1..240; por defecto 30).
+    /// Tiempo máximo en minutos (1..240; por defecto 30). Con un agente es el plazo de **cada
+    /// turno** de la sesión (HU-048: cada turno estrena plazo; la espera entre turnos la limita
+    /// `idleMinutes`); con el proceso de prueba, el del proceso.
     #[ts(type = "number")]
     pub timeout_minutes: i64,
+    /// Minutos que una sesión espera una indicación de la persona antes de cerrarse sola
+    /// (HU-048; 1..120; por defecto 10).
+    #[ts(type = "number")]
+    pub idle_minutes: i64,
     /// Ruta absoluta del ejecutable del adaptador de Claude Code (`claude-agent-acp`), tal como
     /// la escribió la persona; `null` = no configurado. Ruta local: nunca para agentes.
     pub claude_acp_path: Option<String>,
@@ -113,6 +123,11 @@ pub struct UpdateRunSettingsInput {
     #[serde(default)]
     #[ts(type = "number | null", optional)]
     pub retention_days: Option<i64>,
+    /// Minutos de espera sin indicaciones antes de cerrar una sesión (HU-048; 1..120). Ausente
+    /// o `null` → se conserva el valor vigente. Fuera de rango → `validation` en `idleMinutes`.
+    #[serde(default)]
+    #[ts(type = "number | null", optional)]
+    pub idle_minutes: Option<i64>,
     /// Tope de gasto por defecto (HU-038). Tres casos, para poder quitarlo: campo **ausente** →
     /// se conserva el vigente; `null` → sin tope; un número → ese tope (0,01–1 000 USD en
     /// millonésimas de dólar; fuera de rango → `validation` en `defaultCostLimitUsdMicros`).
@@ -218,6 +233,7 @@ const ENTITY: &str = "Configuración de ejecución";
 struct SettingsRow {
     max_concurrency: i64,
     timeout_minutes: i64,
+    idle_minutes: i64,
     claude_acp_path: Option<String>,
     codex_acp_path: Option<String>,
     node_path: Option<String>,
@@ -231,7 +247,7 @@ struct SettingsRow {
 
 pub(super) async fn load_settings(conn: &mut SqliteConnection) -> Result<RunSettings, CoreError> {
     let row: SettingsRow = sqlx::query_as(
-        "SELECT max_concurrency, timeout_minutes, claude_acp_path, codex_acp_path, node_path, \
+        "SELECT max_concurrency, timeout_minutes, idle_minutes, claude_acp_path, codex_acp_path, node_path, \
          approval_notifications, retention_days, default_cost_limit_usd_micros, \
          local_model_base_url, local_model_name, revision \
          FROM run_settings WHERE id = 1",
@@ -242,6 +258,7 @@ pub(super) async fn load_settings(conn: &mut SqliteConnection) -> Result<RunSett
     Ok(RunSettings {
         max_concurrency: row.max_concurrency,
         timeout_minutes: row.timeout_minutes,
+        idle_minutes: row.idle_minutes,
         claude_acp_path: row.claude_acp_path,
         codex_acp_path: row.codex_acp_path,
         node_path: row.node_path,
@@ -304,6 +321,17 @@ pub async fn update_run_settings(
             ),
         });
     }
+    if let Some(minutes) = input.idle_minutes
+        && !(MIN_IDLE_MINUTES..=MAX_IDLE_MINUTES).contains(&minutes)
+    {
+        return Err(CoreError::Validation {
+            field: "idleMinutes",
+            reason: format!(
+                "La espera sin indicaciones debe estar entre {MIN_IDLE_MINUTES} y \
+                 {MAX_IDLE_MINUTES} minutos."
+            ),
+        });
+    }
     if let CostLimitChange::Set(limit) = input.default_cost_limit_usd_micros {
         validate_cost_limit("defaultCostLimitUsdMicros", Some(limit))?;
     }
@@ -350,6 +378,7 @@ pub async fn update_run_settings(
                      claude_acp_path = ?, codex_acp_path = ?, node_path = ?, \
                      approval_notifications = ?, \
                      retention_days = coalesce(?, retention_days), \
+                     idle_minutes = coalesce(?, idle_minutes), \
                      default_cost_limit_usd_micros = \
                        CASE WHEN ? THEN ? ELSE default_cost_limit_usd_micros END, \
                      local_model_base_url = CASE WHEN ? THEN ? ELSE local_model_base_url END, \
@@ -364,6 +393,7 @@ pub async fn update_run_settings(
                 .bind(node_path)
                 .bind(input.approval_notifications)
                 .bind(input.retention_days)
+                .bind(input.idle_minutes)
                 .bind(input.default_cost_limit_usd_micros != CostLimitChange::Keep)
                 .bind(match input.default_cost_limit_usd_micros {
                     CostLimitChange::Set(micros) => Some(micros),

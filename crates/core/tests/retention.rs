@@ -86,6 +86,7 @@ async fn retention_days_are_configurable() {
         node_path: None,
         approval_notifications: false,
         retention_days: days,
+        idle_minutes: None,
         default_cost_limit_usd_micros: kanbania_core::features::runs::CostLimitChange::Keep,
         local_model_base_url: kanbania_core::features::runs::TextChange::Keep,
         local_model_name: kanbania_core::features::runs::TextChange::Keep,

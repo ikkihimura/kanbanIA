@@ -44,4 +44,18 @@ startRequestedAt: string | null,
  * Hora de la petición de cancelación (HU-018): el supervisor aún no ha parado el proceso.
  * Se conserva cuando el intento termina.
  */
-cancelRequestedAt: string | null, };
+cancelRequestedAt: string | null, 
+/**
+ * Desde cuándo espera una indicación (HU-048); `null` salvo en `waiting_instruction`.
+ */
+waitingInstructionSince: string | null, 
+/**
+ * Hora en que una persona pidió terminar la sesión (HU-048): el supervisor aún no ha
+ * cerrado el adaptador. Se conserva cuando el intento termina.
+ */
+endRequestedAt: string | null, 
+/**
+ * Turno en curso o último terminado (HU-048): 1 + indicaciones entregadas. Solo tiene
+ * sentido en intentos con agente que llegaron a ejecutarse.
+ */
+turn: number, };

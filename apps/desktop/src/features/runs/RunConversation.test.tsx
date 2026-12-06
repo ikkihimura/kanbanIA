@@ -88,6 +88,9 @@ function summary(overrides: Partial<RunSummary> = {}): RunSummary {
     snapshotSha256: "ab".repeat(32),
     startRequestedAt: null,
     cancelRequestedAt: null,
+    waitingInstructionSince: null,
+    endRequestedAt: null,
+    turn: 1,
     costLimitUsdMicros: null,
     ...overrides,
   };
@@ -147,6 +150,7 @@ function entry(
     kind: "message",
     text: `Texto ${cursor}`,
     cut: false,
+    instruction: null,
     ...fields,
   };
 }
@@ -181,6 +185,7 @@ function setup(
         voidedAt: null,
       },
       outputRemovedAt: options.outputRemovedAt ?? null,
+      instructions: [],
     } as unknown as RunDetail);
   });
   mocked.getRunParticipants.mockResolvedValue({
@@ -883,4 +888,73 @@ describe("Conversación: agente hablador", () => {
       within(dialog).queryByText(/las más recientes no están cargadas/),
     ).toBeNull();
   }, 20_000);
+});
+
+describe("Conversación: indicaciones de la persona (HU-048)", () => {
+  it("una indicación se pinta como «Tú · Indicación #n», en texto plano y distinta de las del agente", async () => {
+    mocked.getRunConversation.mockResolvedValue(
+      page([
+        entry("c1", { kind: "message", text: "Terminé el **primer** paso." }),
+        entry("c2", {
+          kind: "instruction",
+          instruction: 2,
+          text: "Ahora **revisa** <b>esto</b>\n# y sigue",
+        }),
+        entry("c3", { kind: "message", text: "De acuerdo." }),
+      ]),
+    );
+    setup();
+    const { dialog } = await openConversation();
+
+    const items = await within(dialog).findAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    const mine = items[1];
+    if (!mine) throw new Error("falta la indicación");
+    expect(within(mine).getByText("Tú · Indicación #2")).toBeVisible();
+    expect(within(mine).queryByText("Mensaje del agente")).toBeNull();
+    // Texto plano: ni Markdown ni HTML.
+    expect(
+      within(mine).getByText(/Ahora \*\*revisa\*\* <b>esto<\/b>\s+# y sigue/),
+    ).toBeVisible();
+    expect(mine.querySelector("strong, b, h1, h2, h3, h4, h5, h6")).toBeNull();
+    // Distinta de las del agente también sin leer el rótulo.
+    expect(mine).toHaveClass("chat__entry--instruction");
+    expect(mine.querySelector(".chat__bubble--user")).not.toBeNull();
+    expect(items[0]?.querySelector(".chat__bubble--user")).toBeNull();
+    // El orden se conserva y los mensajes del agente siguen pasando por Markdown.
+    expect(shownLines(dialog).map((line) => line.slice(0, 12))).toEqual([
+      "Mensaje del ",
+      "Tú · Indicac",
+      "Mensaje del ",
+    ]);
+    expect(within(dialog).getByText("primer").tagName).toBe("STRONG");
+  });
+
+  it("con la sesión esperando una indicación, la conversación sigue pidiendo líneas nuevas", async () => {
+    mocked.getRunConversation.mockResolvedValue(page([entry("c1")]));
+    setup({
+      runs: [
+        summary({
+          state: "waiting_instruction",
+          waitingInstructionSince: "2026-12-05T10:00:00Z",
+        }),
+      ],
+      participants: [participant(0, { state: "waiting_instruction" })],
+    });
+    const { dialog } = await openConversation();
+    await within(dialog).findAllByRole("listitem");
+    const reads = mocked.getRunConversation.mock.calls.length;
+
+    mocked.getRunConversation.mockResolvedValue(
+      page([
+        entry("c1"),
+        entry("c2", { kind: "instruction", instruction: 1, text: "Sigue" }),
+      ]),
+    );
+    emitActivity("r1");
+    expect(await within(dialog).findByText("Tú · Indicación #1")).toBeVisible();
+    expect(mocked.getRunConversation.mock.calls.length).toBeGreaterThan(reads);
+    // Fusión por cursor: la línea ya cargada no se duplica.
+    expect(within(dialog).getAllByRole("listitem")).toHaveLength(2);
+  });
 });

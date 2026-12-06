@@ -3,4 +3,4 @@
 /**
  * Estado de un participante según lo que reporta el agente (HU-030).
  */
-export type RunParticipantState = "working" | "waiting_permission" | "finished";
+export type RunParticipantState = "working" | "waiting_permission" | "waiting_instruction" | "finished";

@@ -129,6 +129,15 @@ impl Tracker {
         }
     }
 
+    /// Empieza otro turno de la misma sesión (HU-048): el coordinador vuelve a trabajar. Los
+    /// subagentes de turnos anteriores siguen terminados (los nuevos nacen con su herramienta).
+    pub(crate) fn begin_turn(&mut self) {
+        self.begin();
+        if let Some(coordinator) = self.entry(COORDINATOR) {
+            coordinator.participant.ended_ms = None;
+        }
+    }
+
     /// A quién pertenece algo que trae este `_meta` (de una actualización o de la herramienta
     /// de un permiso).
     pub(crate) fn owner(&self, meta: Option<&Value>) -> Owner {
