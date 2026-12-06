@@ -6,12 +6,16 @@ use sqlx::SqliteConnection;
 use ts_rs::TS;
 
 use super::package::{Package, invalid, read_package};
-use super::plan::{ImportAction, ImportPreview, PackageStory, Plan, build_plan, find_column};
+use super::plan::{
+    ImportAction, ImportPreview, PackageStory, Plan, PlanTarget, build_plan, find_column,
+};
+use super::repository::record_sync;
 use crate::error::CoreError;
 use crate::features::columns::{
     ColumnCategory, columns_of_project, ensure_capacity, validate_column_name,
 };
 use crate::features::relations::{is_self_or_ancestor, reaches_through_dependencies};
+use crate::features::repositories::linked_repository_path;
 use crate::features::stories::{Document, count_in_column, replace_document};
 use crate::platform::actor::Actor;
 use crate::platform::storage::Store;
@@ -79,7 +83,7 @@ pub async fn preview_import(
     actor.require_human("importar un paquete")?;
     let package = load_package(path).await?;
     let mut conn = store.reader().acquire().await?;
-    Ok(build_plan(&mut conn, &package).await?.preview)
+    Ok(build_plan(&mut conn, &package, None).await?.preview)
 }
 
 /// Aplica el paquete en **una** transacción: o todo o nada. Recalcula el plan dentro de la
@@ -92,21 +96,77 @@ pub async fn apply_import(
 ) -> Result<ImportResult, CoreError> {
     actor.require_human("importar un paquete")?;
     let package = load_package(&input.path).await?;
-    let fingerprint = input.fingerprint.clone();
-    let resolutions: HashMap<String, ResolutionChoice> = input
-        .resolutions
+    apply_package(store, package, None, &input.fingerprint, &input.resolutions).await
+}
+
+/// Destino explícito de una importación (HU-050): el proyecto y, si el paquete sale de un
+/// repositorio vinculado, ese vínculo (id y ruta con la que se leyó), que se vuelve a comprobar
+/// dentro de la transacción.
+pub(super) struct ImportTarget {
+    pub project_id: String,
+    pub repository: Option<(String, String)>,
+}
+
+/// Aplica un paquete ya leído: recalcula el plan en la transacción (con el mismo destino que la
+/// vista previa) y exige su huella. Común a «Importar paquete» y a la planificación del
+/// repositorio (HU-050).
+pub(super) async fn apply_package(
+    store: &Store,
+    package: Package,
+    target: Option<ImportTarget>,
+    fingerprint: &str,
+    resolutions: &[ImportResolution],
+) -> Result<ImportResult, CoreError> {
+    let fingerprint = fingerprint.to_owned();
+    let resolutions: HashMap<String, ResolutionChoice> = resolutions
         .iter()
         .map(|r| (r.id.clone(), r.choice))
         .collect();
+    // Hora del reloj del núcleo, leída dentro de la transacción.
+    let clock = store.clone();
 
     store
         .write(move |conn| {
             Box::pin(async move {
-                let plan = build_plan(conn, &package).await?;
+                if let Some(ImportTarget {
+                    project_id,
+                    repository: Some((repository_id, path)),
+                }) = &target
+                {
+                    // Desvinculado o vuelto a vincular en otra ruta desde que se leyó: no se
+                    // aplica lo leído de una carpeta que ya no es la del vínculo.
+                    let current = linked_repository_path(conn, project_id, repository_id).await?;
+                    if current != *path {
+                        return Err(stale());
+                    }
+                }
+                let plan_target = target.as_ref().map(|t| PlanTarget {
+                    project_id: &t.project_id,
+                    repository_id: t.repository.as_ref().map(|(id, _)| id.as_str()),
+                });
+                let plan = build_plan(conn, &package, plan_target).await?;
                 if plan.preview.fingerprint != fingerprint {
                     return Err(stale());
                 }
-                apply_plan(conn, &package, &plan, &resolutions).await
+                let result = apply_plan(conn, &package, &plan, &resolutions).await?;
+                // HU-050: la versión del repositorio ya reconciliada pasa a ser la base de la
+                // próxima importación (también la de lo conservado o elegido como local: si no,
+                // la siguiente vista previa propondría deshacer lo local).
+                if let Some(ImportTarget {
+                    project_id,
+                    repository: Some((repository_id, _)),
+                }) = &target
+                {
+                    record_sync(
+                        conn,
+                        project_id,
+                        repository_id,
+                        &plan.sync_hashes,
+                        clock.now_ms(),
+                    )
+                    .await?;
+                }
+                Ok(result)
             })
         })
         .await
@@ -127,7 +187,7 @@ async fn apply_plan(
     plan: &Plan<'_>,
     resolutions: &HashMap<String, ResolutionChoice>,
 ) -> Result<ImportResult, CoreError> {
-    let project_id = package.manifest.project.id.as_str();
+    let project_id = plan.project_id.as_str();
     // Acción efectiva: los conflictos se resuelven con la elección explícita.
     let mut effective: HashMap<&str, ImportAction> = HashMap::new();
     for item in &plan.preview.items {

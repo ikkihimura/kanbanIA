@@ -61,6 +61,9 @@ import type { ExportProjectInput } from "../../contracts/generated/ExportProject
 import type { ExportResult } from "../../contracts/generated/ExportResult";
 import type { ImportPreview } from "../../contracts/generated/ImportPreview";
 import type { ImportResult } from "../../contracts/generated/ImportResult";
+import type { ApplyRepositoryPlanInput } from "../../contracts/generated/ApplyRepositoryPlanInput";
+import type { RepositoryPlan } from "../../contracts/generated/RepositoryPlan";
+import type { RepositoryPlanInput } from "../../contracts/generated/RepositoryPlanInput";
 import type { MoveStoryInput } from "../../contracts/generated/MoveStoryInput";
 import type { AcceptStoryInput } from "../../contracts/generated/AcceptStoryInput";
 import type { AttentionItem } from "../../contracts/generated/AttentionItem";
@@ -792,6 +795,44 @@ export function previewImport(path: string): Promise<ImportPreview> {
 
 export function applyImport(input: ApplyImportInput): Promise<ImportResult> {
   return call("apply_import", { input });
+}
+
+// --- planificación versionada en el repositorio (HU-050) ---
+
+/**
+ * Busca la carpeta `kanbania/` del repositorio vinculado (la ruta sale del vínculo, nunca de
+ * la ventana) y calcula la vista previa de importarla **en el proyecto vinculado**. Sin
+ * carpeta: `found = false` (no es un error). Paquete inválido, `kanbania` como enlace o
+ * lectura que no termina a tiempo: `validation` en `repositoryId`. `foreignProject` = el
+ * paquete se exportó desde otro proyecto (también lo dice un aviso de la vista previa).
+ */
+export function previewRepositoryPlan(
+  input: RepositoryPlanInput,
+): Promise<RepositoryPlan> {
+  return call("preview_repository_plan", { input });
+}
+
+/**
+ * Aplica `kanbania/` al proyecto vinculado con la huella de la vista previa (ligada al
+ * proyecto destino). Si el paquete, los datos locales o el vínculo cambiaron, `validation` en
+ * `fingerprint`: vuelve a previsualizar.
+ */
+export function applyRepositoryPlan(
+  input: ApplyRepositoryPlanInput,
+): Promise<ImportResult> {
+  return call("apply_repository_plan", { input });
+}
+
+/**
+ * Escribe el paquete del proyecto en `kanbania/` del repositorio vinculado (`folderName` =
+ * `"kanbania"`). Solo sustituye un paquete anterior de Kanban IA (o una carpeta vacía); con
+ * contenido ajeno o un enlace, `validation` en `repositoryId` sin tocar nada. Nunca ejecuta
+ * `git` ni hace commit.
+ */
+export function exportRepositoryPlan(
+  input: RepositoryPlanInput,
+): Promise<ExportResult> {
+  return call("export_repository_plan", { input });
 }
 
 // --- copias de seguridad (HU-011) ---

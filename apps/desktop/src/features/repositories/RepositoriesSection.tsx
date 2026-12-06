@@ -1,10 +1,12 @@
 import { useCallback, useRef, useState } from "react";
 import type { RepositoryAgentScan } from "../../contracts/generated/RepositoryAgentScan";
 import type { RepositoryLink } from "../../contracts/generated/RepositoryLink";
+import type { RepositoryPlan } from "../../contracts/generated/RepositoryPlan";
 import {
   linkRepository,
   listRepositories,
   newRequestId,
+  previewRepositoryPlan,
   scanRepositoryAgents,
   toUiError,
 } from "../../shared/ipc/commands";
@@ -13,6 +15,7 @@ import { useMutation } from "../../shared/ipc/useMutation";
 import { FolderField } from "./FolderField";
 import { ImportAgentsDialog, scanHasFindings } from "./ImportAgentsDialog";
 import { RepositoryItem } from "./RepositoryItem";
+import { RepositoryPlanDialog } from "./RepositoryPlanDialog";
 import { useUnsavedChangesGuard } from "../../shared/ui/useUnsavedChangesGuard";
 
 interface Props {
@@ -33,6 +36,14 @@ export function RepositoriesSection({ projectId }: Props) {
     repository: RepositoryLink;
     scan: RepositoryAgentScan | null;
     error?: string;
+  } | null>(null);
+  // Diálogo de planificación del repositorio (HU-050). Al vincular, si el repositorio trae
+  // `kanbania/`, se abre primero y, al cerrarlo, el de agentes si había alguno.
+  const [planning, setPlanning] = useState<{
+    repository: RepositoryLink;
+    plan?: RepositoryPlan;
+    /** Lo que encontró la búsqueda de agentes al vincular: se abre al cerrar este. */
+    thenAgents?: RepositoryAgentScan;
   } | null>(null);
 
   // A petición, desde la fila de un repositorio: el diálogo se abre con lo encontrado (o con
@@ -71,18 +82,23 @@ export function RepositoriesSection({ projectId }: Props) {
       setPath("");
       setAnnouncement(`Repositorio «${result.value.name}» vinculado.`);
       reload();
-      // Buscar agentes definidos en el repositorio (solo lectura). Si falla o no hay nada,
-      // el vínculo ya está hecho: se puede buscar después desde su fila.
-      try {
-        const scan = await scanRepositoryAgents({
-          projectId,
-          repositoryId: result.value.id,
-        });
-        if (scanHasFindings(scan)) {
-          setImporting({ repository: result.value, scan });
-        }
-      } catch {
-        // Sin aviso: «Buscar agentes…» sigue disponible.
+      // Buscar planificación (`kanbania/`) y agentes en el repositorio (solo lectura). Si una
+      // lectura falla o no hay nada, el vínculo ya está hecho: se puede abrir después desde
+      // su fila.
+      const repository = result.value;
+      const target = { projectId, repositoryId: repository.id };
+      const [plan, scan] = await Promise.allSettled([
+        previewRepositoryPlan(target),
+        scanRepositoryAgents(target),
+      ]);
+      const agents =
+        scan.status === "fulfilled" && scanHasFindings(scan.value)
+          ? scan.value
+          : undefined;
+      if (plan.status === "fulfilled" && plan.value.found) {
+        setPlanning({ repository, plan: plan.value, thenAgents: agents });
+      } else if (agents) {
+        setImporting({ repository, scan: agents });
       }
     }
   }
@@ -121,8 +137,9 @@ export function RepositoriesSection({ projectId }: Props) {
         </button>
       </form>
       <p className="panel__hint">
-        Kanban IA solo lee el repositorio para comprobarlo; nunca modifica sus
-        archivos.
+        Kanban IA solo lee el repositorio para comprobarlo. Solo escribe en su
+        carpeta <code>kanbania/</code> cuando exportas la planificación, y nunca
+        hace commit.
       </p>
 
       <div role="status" aria-live="polite" className="visually-hidden">
@@ -159,9 +176,30 @@ export function RepositoriesSection({ projectId }: Props) {
               onImportAgents={() => {
                 void handleFindAgents(repository);
               }}
+              onOpenPlan={() => {
+                setPlanning({ repository });
+              }}
             />
           ))}
         </ul>
+      )}
+
+      {planning !== null && (
+        <RepositoryPlanDialog
+          key={planning.repository.id}
+          projectId={projectId}
+          repository={planning.repository}
+          initialPlan={planning.plan}
+          onClose={() => {
+            const { repository, thenAgents } = planning;
+            setPlanning(null);
+            if (thenAgents) {
+              setImporting({ repository, scan: thenAgents });
+            } else {
+              titleRef.current?.focus();
+            }
+          }}
+        />
       )}
 
       {importing !== null && (

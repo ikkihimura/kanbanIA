@@ -14,7 +14,8 @@ use sqlx::SqliteConnection;
 use ts_rs::TS;
 
 use super::package::{
-    EpicContent, ManifestColumn, Package, StoryContent, StoryDoc, content_hash, invalid,
+    EpicContent, ManifestColumn, ManifestEntry, Package, StoryContent, StoryDoc, clean_text,
+    content_hash, invalid,
 };
 use super::snapshot::{LocalProject, load_local};
 use crate::error::CoreError;
@@ -28,6 +29,7 @@ use crate::features::stories::{
     MAX_CRITERIA, validate_criterion, validate_story_description, validate_story_title,
 };
 use crate::features::team::load_agent;
+use crate::platform::text::has_invisible_formatting;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -101,18 +103,58 @@ pub(super) struct Plan<'a> {
     pub agents: HashMap<String, String>,
     /// Límites WIP de las columnas de un proyecto nuevo (ajustados para que quepan).
     pub column_limits: HashMap<String, Option<i64>>,
+    /// Proyecto en el que se aplica: el destino explícito o, sin él, el del manifiesto.
+    pub project_id: String,
+    /// El paquete se exportó desde otro proyecto (id distinto del destino explícito).
+    pub foreign_project: bool,
+    /// Solo con repositorio (HU-050): base que se guardará al aplicar, por entidad
+    /// (`epic`/`story`, id, hash del paquete). No incluye las historias archivadas aquí cuyos
+    /// cambios no se importan: conservan su base para recibirlos al restaurarlas.
+    pub sync_hashes: Vec<(&'static str, String, String)>,
 }
 
+/// Destino explícito de un plan (HU-050).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlanTarget<'t> {
+    pub project_id: &'t str,
+    /// Repositorio vinculado del que sale el paquete: su base de sincronización
+    /// (`repository_plan_sync`) sustituye a la del manifiesto cuando existe.
+    pub repository_id: Option<&'t str>,
+}
+
+/// Máximo de caracteres del nombre de otro proyecto en los avisos.
+const MAX_FOREIGN_NAME_CHARS: usize = 60;
+
+/// Calcula el plan. Sin `target_project_id` (HU-010), el paquete se aplica al proyecto de su
+/// manifiesto, que se crea si no existe. Con destino (HU-050, planificación del repositorio),
+/// se aplica siempre a ese proyecto, que debe existir, aunque el paquete se exportara desde
+/// otro: historias y épicas se emparejan por id y las columnas por id o por categoría.
 pub(super) async fn build_plan<'a>(
     conn: &mut SqliteConnection,
     package: &'a Package,
+    target: Option<PlanTarget<'_>>,
 ) -> Result<Plan<'a>, CoreError> {
     let manifest = &package.manifest;
     let mut warnings = Vec::new();
+    let target_project_id = target.map(|t| t.project_id);
 
-    let project = load_project(conn, &manifest.project.id).await?;
+    let project_id = target_project_id.unwrap_or(&manifest.project.id).to_owned();
+    let foreign_project = target_project_id.is_some_and(|t| t != manifest.project.id);
+    let project = load_project(conn, &project_id).await?;
+    if target_project_id.is_some() && project.is_none() {
+        return Err(CoreError::NotFound { entity: "Proyecto" });
+    }
     let project_exists = project.is_some();
     let project_name = match &project {
+        Some(p) if foreign_project => {
+            warnings.push(format!(
+                "El paquete se exportó desde otro proyecto («{}»): se importa en «{}», \
+                 emparejando historias y épicas por id y las columnas por id o por categoría.",
+                foreign_name(&manifest.project.name),
+                p.name
+            ));
+            p.name.clone()
+        }
         Some(p) => {
             if p.name != manifest.project.name.trim() {
                 warnings.push(format!(
@@ -125,7 +167,7 @@ pub(super) async fn build_plan<'a>(
         None => validate_project_name(&manifest.project.name).map_err(prefixed("manifest.json"))?,
     };
     let local = if project_exists {
-        load_local(conn, &manifest.project.id).await?
+        load_local(conn, &project_id).await?
     } else {
         LocalProject {
             epics: Vec::new(),
@@ -133,7 +175,7 @@ pub(super) async fn build_plan<'a>(
         }
     };
     let local_columns = if project_exists {
-        columns_of_project(conn, &manifest.project.id).await?
+        columns_of_project(conn, &project_id).await?
     } else {
         Vec::new()
     };
@@ -141,7 +183,10 @@ pub(super) async fn build_plan<'a>(
         validate_new_columns(conn, &manifest.columns).await?;
     }
 
-    ensure_ids_free(conn, package, &manifest.project.id).await?;
+    ensure_ids_free(conn, package, &project_id).await?;
+    // Planificación de un repositorio (HU-050): base de sincronización propia, sin asignaciones
+    // de agente y sin formato invisible en títulos ni criterios.
+    let tracking = target.is_some_and(|t| t.repository_id.is_some());
 
     // Validar y normalizar contenido.
     let mut epics = Vec::with_capacity(package.epics.len());
@@ -151,6 +196,9 @@ pub(super) async fn build_plan<'a>(
             description: validate_epic_description(&doc.description)
                 .map_err(prefixed(&doc.entry.file))?,
         };
+        if tracking {
+            reject_invisible(&doc.entry.file, [content.title.as_str()])?;
+        }
         epics.push((doc, content));
     }
     let epic_ids: HashSet<&str> = package
@@ -211,6 +259,13 @@ pub(super) async fn build_plan<'a>(
             parent: h.parent.clone(),
             depends_on,
         };
+        if tracking {
+            reject_invisible(
+                file,
+                std::iter::once(content.title.as_str())
+                    .chain(content.criteria.iter().map(|(_, text)| text.as_str())),
+            )?;
+        }
         stories.push(PackageStory { doc, content });
     }
 
@@ -219,15 +274,40 @@ pub(super) async fn build_plan<'a>(
     let mut actions = HashMap::new();
     let mut state: Vec<String> = Vec::new();
     let mut items = Vec::new();
+    // Base del cruce. Sin repositorio (HU-010): la del manifiesto. Con repositorio (HU-050): la
+    // de la última sincronización guardada; si no hay, **ninguna** (el manifiesto no es de
+    // fiar como base: quien escribe el paquete podría hacer pasar un cambio por «solo cambió
+    // el paquete»), y entonces lo distinto es un conflicto. La base usada entra en la huella.
+    let synced = match target.and_then(|t| t.repository_id) {
+        Some(repository_id) => load_sync_bases(conn, &project_id, repository_id).await?,
+        None => HashMap::new(),
+    };
+    let mut sync_hashes = Vec::new();
+    let base_of = |state: &mut Vec<String>, kind: &'static str, entry: &ManifestEntry| {
+        if !tracking {
+            return Some(entry.content_hash.clone());
+        }
+        let base = synced.get(&(kind, entry.id.clone())).cloned();
+        state.push(format!(
+            "base:{kind}:{}:{}",
+            entry.id,
+            base.as_deref().unwrap_or("-")
+        ));
+        base
+    };
     for (doc, content) in &epics {
         let label = format!("E-{} {}", doc.header.number, content.title);
+        let package_hash = content_hash(content)?;
+        if tracking {
+            sync_hashes.push(("epic", doc.entry.id.clone(), package_hash.clone()));
+        }
         let (action, local_label) = match local.epic(&doc.entry.id) {
             None => (ImportAction::Create, None),
             Some(l) => (
                 decide(
                     &record(&mut state, &l.id, content_hash(&l.content())?),
-                    &content_hash(content)?,
-                    &doc.entry.content_hash,
+                    &package_hash,
+                    base_of(&mut state, "epic", &doc.entry).as_deref(),
                 ),
                 (l.title != content.title).then(|| format!("E-{} {}", l.number, l.title)),
             ),
@@ -244,13 +324,18 @@ pub(super) async fn build_plan<'a>(
     for story in &stories {
         let entry = &story.doc.entry;
         let label = format!("#{} {}", story.doc.header.number, story.content.title);
+        let package_hash = story.content.hash()?;
         let (mut action, local_label) = match local_index.get(entry.id.as_str()) {
             None => (ImportAction::Create, None),
             Some(l) => {
                 let local_hash = l.content().hash()?;
                 state.push(format!("{}:{local_hash}", l.id));
                 (
-                    decide(&local_hash, &story.content.hash()?, &entry.content_hash),
+                    decide(
+                        &local_hash,
+                        &package_hash,
+                        base_of(&mut state, "story", entry).as_deref(),
+                    ),
                     (l.title != story.content.title).then(|| format!("#{} {}", l.number, l.title)),
                 )
             }
@@ -265,6 +350,8 @@ pub(super) async fn build_plan<'a>(
                 "#{} está archivada aquí: sus cambios del paquete no se importan (restáurala antes).",
                 l.number
             ));
+        } else if tracking {
+            sync_hashes.push(("story", entry.id.clone(), package_hash));
         }
         actions.insert(entry.id.clone(), action);
         items.push(ImportItem {
@@ -377,9 +464,12 @@ pub(super) async fn build_plan<'a>(
             }
         };
         columns.insert(id.clone(), column);
+        // Desde un repositorio no se importan asignaciones (HU-050): el paquete no decide qué
+        // agente trabaja aquí.
         if let Some(review) = &h.review
             && let Some(agent_id) = &review.agent_id
             && !h.archived
+            && !tracking
         {
             if let Some(agent) = load_agent(conn, agent_id).await? {
                 // Visible en la vista previa: una asignación puede importar (M2).
@@ -389,7 +479,10 @@ pub(super) async fn build_plan<'a>(
                 warnings.push(format!(
                     "#{}: el agente «{}» no existe aquí; queda sin asignar.",
                     h.number,
-                    review.agent_name.as_deref().unwrap_or("?")
+                    review
+                        .agent_name
+                        .as_deref()
+                        .map_or_else(|| "?".to_owned(), |n| clean_text(n, MAX_FOREIGN_NAME_CHARS))
                 ));
             }
         }
@@ -457,7 +550,7 @@ pub(super) async fn build_plan<'a>(
         );
     }
 
-    let fingerprint = plan_fingerprint(
+    let mut fingerprint = plan_fingerprint(
         &package.fingerprint,
         &items,
         &state,
@@ -465,10 +558,15 @@ pub(super) async fn build_plan<'a>(
         &columns,
         &agents,
     )?;
+    // El destino explícito entra en la huella: lo previsualizado para un proyecto no se puede
+    // aplicar a otro. Sin destino, la huella es la de HU-010.
+    if let Some(target) = target_project_id {
+        fingerprint = content_hash(&("target", &fingerprint, target))?;
+    }
     Ok(Plan {
         preview: ImportPreview {
             fingerprint,
-            project_id: manifest.project.id.clone(),
+            project_id: project_id.clone(),
             project_name: project_name.clone(),
             project_exists,
             items,
@@ -482,7 +580,62 @@ pub(super) async fn build_plan<'a>(
         columns,
         agents,
         column_limits,
+        project_id,
+        foreign_project,
+        sync_hashes,
     })
+}
+
+/// Bases guardadas de la última sincronización del proyecto con ese repositorio.
+async fn load_sync_bases(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    repository_id: &str,
+) -> Result<HashMap<(&'static str, String), String>, CoreError> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT entity_kind, entity_id, content_hash FROM repository_plan_sync \
+         WHERE project_id = ? AND repository_id = ?",
+    )
+    .bind(project_id)
+    .bind(repository_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(kind, id, hash)| {
+            let kind = match kind.as_str() {
+                "epic" => "epic",
+                "story" => "story",
+                _ => return None,
+            };
+            Some(((kind, id), hash))
+        })
+        .collect())
+}
+
+/// Nombre de otro proyecto para un aviso: dato del paquete (no confiable), en una línea, sin
+/// controles ni formato invisible y recortado.
+fn foreign_name(name: &str) -> String {
+    let clean = clean_text(name, MAX_FOREIGN_NAME_CHARS);
+    if clean.is_empty() {
+        "sin nombre".to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Desde un repositorio (dato no confiable), títulos y criterios no pueden llevar formato
+/// invisible (bidi, ancho cero…) que disfrace lo que la persona revisa.
+fn reject_invisible<'t>(
+    file: &str,
+    texts: impl IntoIterator<Item = &'t str>,
+) -> Result<(), CoreError> {
+    if texts.into_iter().any(has_invisible_formatting) {
+        return Err(invalid(format!(
+            "{file}: un título o criterio contiene caracteres de formato invisibles."
+        )));
+    }
+    Ok(())
 }
 
 fn record(state: &mut Vec<String>, id: &str, hash: String) -> String {
@@ -526,12 +679,15 @@ fn plan_fingerprint(
     ))
 }
 
-fn decide(local: &str, package: &str, base: &str) -> ImportAction {
+/// Sin base (planificación de un repositorio sin sincronización previa): igual o conflicto.
+fn decide(local: &str, package: &str, base: Option<&str>) -> ImportAction {
     if local == package {
         ImportAction::Unchanged
-    } else if package == base {
+    } else if base.is_none() {
+        ImportAction::Conflict
+    } else if Some(package) == base {
         ImportAction::KeepLocal
-    } else if local == base {
+    } else if Some(local) == base {
         ImportAction::Update
     } else {
         ImportAction::Conflict

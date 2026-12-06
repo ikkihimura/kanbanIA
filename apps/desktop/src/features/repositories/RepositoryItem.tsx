@@ -24,6 +24,8 @@ interface Props {
   onStale: () => void;
   /** Abrir la importación de agentes de este repositorio (HU-047). */
   onImportAgents: () => void;
+  /** Abrir la planificación versionada en el repositorio (HU-050). */
+  onOpenPlan: () => void;
 }
 
 type Mode = "idle" | "relocating" | "confirm-unlink";
@@ -34,6 +36,7 @@ export function RepositoryItem({
   onChanged,
   onStale,
   onImportAgents,
+  onOpenPlan,
 }: Props) {
   const [mode, setMode] = useState<Mode>("idle");
   const [path, setPath] = useState(repository.path);
@@ -96,6 +99,15 @@ export function RepositoryItem({
               onClick={onImportAgents}
             >
               Buscar agentes…
+            </button>
+          )}
+          {healthy && (
+            <button
+              type="button"
+              className="button button--secondary"
+              onClick={onOpenPlan}
+            >
+              Planificación…
             </button>
           )}
           <button

@@ -19,6 +19,7 @@ vi.mock("../../shared/ipc/commands", async (importOriginal) => ({
   linkRepository: vi.fn(),
   scanRepositoryAgents: vi.fn(),
   importRepositoryAgents: vi.fn(),
+  previewRepositoryPlan: vi.fn(),
 }));
 
 const mocked = vi.mocked(commands);
@@ -108,6 +109,13 @@ beforeEach(() => {
   mocked.listRepositories.mockResolvedValue([REPO]);
   mocked.linkRepository.mockResolvedValue(REPO);
   mocked.scanRepositoryAgents.mockResolvedValue(scan());
+  // Sin planificación en el repositorio (HU-050): el flujo de agentes es el de HU-047.
+  mocked.previewRepositoryPlan.mockResolvedValue({
+    repositoryId: REPO.id,
+    found: false,
+    preview: null,
+    foreignProject: false,
+  });
 });
 
 describe("importar agentes del repositorio (HU-047)", () => {

@@ -3092,3 +3092,21 @@ fieldset.run-start__scenarios legend {
 .card__start:hover {
   text-decoration: underline;
 }
+
+/* ---------- planificación del repositorio (HU-050) ---------- */
+
+.repo-plan__preview,
+.repo-plan__export {
+  display: grid;
+  gap: 12px;
+}
+
+.repo-plan__preview .import-preview__warnings {
+  display: grid;
+  gap: 4px;
+}
+
+.repo-plan__export {
+  padding-top: 12px;
+  border-top: 2px solid var(--color-border);
+}

@@ -51,11 +51,49 @@ pub async fn export_project(
     if !destination.is_absolute() {
         return Err(destination_error());
     }
+    let package = package_files(store, &input.project_id, app_version).await?;
+    let folder_name = format!(
+        "kanbania-{}-{}",
+        slug(&package.project_name, "proyecto"),
+        package.stamp
+    );
+    let result = ExportResult {
+        folder_name: folder_name.clone(),
+        stories: package.stories,
+        epics: package.epics,
+    };
+    let files = package.files;
+    tokio::task::spawn_blocking(move || write_package(&destination, &folder_name, &files))
+        .await
+        .map_err(|_| invalid("No se pudo escribir el paquete."))??;
+    Ok(result)
+}
 
+/// Archivos de un paquete ya generados en memoria (rutas relativas + contenido).
+pub(super) struct PackageFiles {
+    pub project_name: String,
+    /// Marca de tiempo `AAAAMMDD-HHMMSS` de la exportación.
+    pub stamp: String,
+    /// `manifest.json`, `stories/*.md` y `epics/*.md`.
+    pub files: Vec<(String, String)>,
+    pub stories: i64,
+    pub epics: i64,
+    /// Hash de contenido de cada entidad exportada (`epic`/`story`, id, hash), el mismo del
+    /// manifiesto: base de sincronización con un repositorio (HU-050).
+    pub hashes: Vec<(&'static str, String, String)>,
+}
+
+/// Genera en memoria el paquete de un proyecto (común a «Exportar» y a la planificación del
+/// repositorio, HU-050). No toca el disco.
+pub(super) async fn package_files(
+    store: &Store,
+    project_id: &str,
+    app_version: &str,
+) -> Result<PackageFiles, CoreError> {
     // Una sola transacción de lectura: instantánea coherente aunque otra escritura llegue a
     // mitad de la exportación. Al soltarse, sqlx hace rollback.
     let mut tx = store.reader().begin().await?;
-    let project = load_project(&mut tx, &input.project_id)
+    let project = load_project(&mut tx, project_id)
         .await?
         .ok_or(CoreError::NotFound { entity: "Proyecto" })?;
     let columns = columns_of_project(&mut tx, &project.id).await?;
@@ -131,6 +169,15 @@ pub async fn export_project(
             content_hash: story.content().hash()?,
         });
     }
+    let hashes = epic_entries
+        .iter()
+        .map(|e| ("epic", e.id.clone(), e.content_hash.clone()))
+        .chain(
+            story_entries
+                .iter()
+                .map(|e| ("story", e.id.clone(), e.content_hash.clone())),
+        )
+        .collect();
     let manifest = Manifest {
         format: FORMAT.into(),
         version: VERSION,
@@ -159,16 +206,14 @@ pub async fn export_project(
         serde_json::to_string_pretty(&manifest)? + "\n",
     ));
 
-    let folder_name = format!("kanbania-{}-{stamp}", slug(&project.name, "proyecto"));
-    let result = ExportResult {
-        folder_name: folder_name.clone(),
+    Ok(PackageFiles {
+        hashes,
+        project_name: project.name,
+        stamp,
+        files,
         stories: i64::try_from(local.stories.len()).unwrap_or(i64::MAX),
         epics: i64::try_from(local.epics.len()).unwrap_or(i64::MAX),
-    };
-    tokio::task::spawn_blocking(move || write_package(&destination, &folder_name, &files))
-        .await
-        .map_err(|_| invalid("No se pudo escribir el paquete."))??;
-    Ok(result)
+    })
 }
 
 fn destination_error() -> CoreError {
@@ -198,20 +243,7 @@ fn write_package(
     if std::fs::create_dir(&temp).is_err() {
         return Err(destination_error());
     }
-    let written = (|| -> std::io::Result<()> {
-        std::fs::create_dir(temp.join("stories"))?;
-        std::fs::create_dir(temp.join("epics"))?;
-        for (name, content) in files {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(temp.join(name))?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp, &target)
-    })();
+    let written = write_files(&temp, files).and_then(|()| std::fs::rename(&temp, &target));
     if written.is_err() {
         // Sin restos: o el paquete completo o nada.
         if std::fs::remove_dir_all(&temp).is_err() {
@@ -223,6 +255,33 @@ fn write_package(
             });
         }
         return Err(destination_error());
+    }
+    Ok(())
+}
+
+/// Escribe los archivos del paquete en `dir` (carpeta nueva y vacía, propia de quien llama):
+/// crea `stories/` y `epics/` y cada archivo con `create_new` (nunca sobrescribe ni sigue un
+/// enlace existente).
+pub(super) fn write_files(dir: &Path, files: &[(String, String)]) -> std::io::Result<()> {
+    use std::io::Write;
+    // Antes de cada escritura, la carpeta padre debe resolverse a la esperada dentro de `dir`
+    // (mitigación parcial: entre la comprobación y la apertura queda una ventana).
+    let base = dunce::canonicalize(dir)?;
+    let moved = || std::io::Error::other("la carpeta del paquete cambió durante la escritura");
+    std::fs::create_dir(base.join("stories"))?;
+    std::fs::create_dir(base.join("epics"))?;
+    for (name, content) in files {
+        let path = base.join(name);
+        let parent = path.parent().ok_or_else(moved)?;
+        if dunce::canonicalize(parent)? != parent {
+            return Err(moved());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
     }
     Ok(())
 }

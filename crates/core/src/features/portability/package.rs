@@ -21,11 +21,12 @@ use crate::error::CoreError;
 use crate::features::columns::ColumnCategory;
 use crate::features::stories::Priority;
 use crate::platform::idempotency::payload_hash;
+use crate::platform::text::has_invisible_formatting;
 
 pub(super) const FORMAT: &str = "kanbania-package";
 pub(super) const VERSION: u32 = 1;
 pub(super) const MANIFEST: &str = "manifest.json";
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// Tope de bytes leídos en total (evita agotar memoria con miles de archivos grandes).
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -276,8 +277,21 @@ fn read_document<H: for<'de> Deserialize<'de>>(
     Ok((header, description))
 }
 
-fn first_line(message: &str) -> &str {
-    message.lines().next().unwrap_or("")
+/// Primera línea de un error de análisis, que puede citar texto del paquete: saneada y
+/// recortada.
+fn first_line(message: &str) -> String {
+    clean_text(message.lines().next().unwrap_or(""), 200)
+}
+
+/// Texto del paquete (dato no confiable) que se cita en un aviso o un error: sin controles ni
+/// formato invisible y recortado a `max` caracteres.
+pub(super) fn clean_text(text: &str, max: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !has_invisible_formatting(c.encode_utf8(&mut [0; 4])))
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 pub(super) fn validate_id(kind: &str, id: &str) -> Result<(), CoreError> {
@@ -295,7 +309,7 @@ pub(super) fn validate_id(kind: &str, id: &str) -> Result<(), CoreError> {
 }
 
 fn truncate(text: &str) -> String {
-    text.chars().take(40).collect()
+    clean_text(text, 40)
 }
 
 /// Nombre de archivo para exportar: solo ASCII alfanumérico y guiones, sin Unicode, para

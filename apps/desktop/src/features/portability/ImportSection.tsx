@@ -1,19 +1,16 @@
 import { useId, useState } from "react";
-import type { ImportAction } from "../../contracts/generated/ImportAction";
-import type { ImportItem } from "../../contracts/generated/ImportItem";
 import type { ImportPreview } from "../../contracts/generated/ImportPreview";
-import type { ResolutionChoice } from "../../contracts/generated/ResolutionChoice";
 import { applyImport, previewImport } from "../../shared/ipc/commands";
 import { useMutation } from "../../shared/ipc/useMutation";
 import { chooseFolder } from "../../shared/ui/chooseFolder";
-
-const ACTION_LABEL: Record<ImportAction, string> = {
-  create: "Se crea",
-  update: "Se actualiza con el paquete",
-  unchanged: "Sin cambios",
-  keep_local: "Se conserva lo local (más reciente)",
-  conflict: "Conflicto: elige",
-};
+import {
+  allResolved,
+  conflictsOf,
+  ImportPreviewChoices,
+  resolutionsFor,
+  summarizeActions,
+  type Choices,
+} from "./ImportPreviewChoices";
 
 interface Props {
   /** Importación aplicada: abrir el proyecto con un aviso del resultado. */
@@ -28,7 +25,7 @@ export function ImportSection({ onImported }: Props) {
   const id = useId();
   const [path, setPath] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [choices, setChoices] = useState<Record<string, ResolutionChoice>>({});
+  const [choices, setChoices] = useState<Choices>({});
   const previewer = useMutation(previewImport);
   const applier = useMutation(applyImport);
 
@@ -57,24 +54,15 @@ export function ImportSection({ onImported }: Props) {
     applier.reset();
   }
 
-  const conflicts = preview?.items.filter((i) => i.action === "conflict") ?? [];
-  const resolved = conflicts.every((c) => choices[c.id] !== undefined);
-  const counts = (preview?.items ?? []).reduce<
-    Partial<Record<ImportAction, number>>
-  >(
-    (acc, item) => ({ ...acc, [item.action]: (acc[item.action] ?? 0) + 1 }),
-    {},
-  );
+  const conflicts = conflictsOf(preview);
+  const resolved = allResolved(conflicts, choices);
 
   async function handleApply() {
     if (!preview || path === null) return;
     const result = await applier.mutate({
       path,
       fingerprint: preview.fingerprint,
-      resolutions: conflicts.flatMap((c) => {
-        const choice = choices[c.id];
-        return choice ? [{ id: c.id, choice }] : [];
-      }),
+      resolutions: resolutionsFor(conflicts, choices),
     });
     if (result.ok) {
       const r = result.value;
@@ -137,53 +125,16 @@ export function ImportSection({ onImported }: Props) {
               : `Crear el proyecto «${preview.projectName}»`}
           </h3>
           <p role="status">
-            Vista previa lista.{" "}
-            {(
-              [
-                "create",
-                "update",
-                "conflict",
-                "keep_local",
-                "unchanged",
-              ] as const
-            )
-              .filter((a) => counts[a])
-              .map((a) => `${ACTION_LABEL[a]}: ${String(counts[a])}`)
-              .join(" · ")}
+            Vista previa lista. {summarizeActions(preview.items)}
           </p>
-          {preview.warnings.length > 0 && (
-            <ul className="import-preview__warnings">
-              {preview.warnings.map((w) => (
-                <li key={w}>{w}</li>
-              ))}
-            </ul>
-          )}
-
-          {conflicts.map((item) => (
-            <ConflictChoice
-              key={item.id}
-              item={item}
-              value={choices[item.id]}
-              onChange={(choice) => {
-                setChoices({ ...choices, [item.id]: choice });
-                applier.reset();
-              }}
-            />
-          ))}
-
-          <details>
-            <summary>Ver los {preview.items.length} elementos</summary>
-            <ul className="item-list">
-              {preview.items.map((item) => (
-                <li key={item.id} className="import-preview__item">
-                  <span>{item.label}</span>
-                  <span className="item-list__meta">
-                    {ACTION_LABEL[item.action]}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </details>
+          <ImportPreviewChoices
+            preview={preview}
+            choices={choices}
+            onChoose={(itemId, choice) => {
+              setChoices({ ...choices, [itemId]: choice });
+              applier.reset();
+            }}
+          />
 
           {applier.error && (
             <div role="alert">
@@ -221,49 +172,5 @@ export function ImportSection({ onImported }: Props) {
         </div>
       )}
     </section>
-  );
-}
-
-function ConflictChoice({
-  item,
-  value,
-  onChange,
-}: {
-  item: ImportItem;
-  value: ResolutionChoice | undefined;
-  onChange: (choice: ResolutionChoice) => void;
-}) {
-  const name = useId();
-  const kind = item.kind === "story" ? "Historia" : "Épica";
-  return (
-    <fieldset className="field import-preview__conflict">
-      <legend>
-        Conflicto en {kind.toLowerCase()} {item.label}: cambió aquí y en el
-        paquete
-      </legend>
-      <label className="checkbox">
-        <input
-          type="radio"
-          name={name}
-          checked={value === "local"}
-          onChange={() => {
-            onChange("local");
-          }}
-        />
-        Conservar la versión local
-        {item.localLabel ? ` (${item.localLabel})` : ""}
-      </label>
-      <label className="checkbox">
-        <input
-          type="radio"
-          name={name}
-          checked={value === "package"}
-          onChange={() => {
-            onChange("package");
-          }}
-        />
-        Usar la del paquete ({item.label})
-      </label>
-    </fieldset>
   );
 }

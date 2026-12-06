@@ -21,11 +21,15 @@
 //! - Las historias y épicas no se borran en la app, así que nada «reaparece» al reimportar.
 //! - Formato: todo cambio (campos o hash de contenido) sube `VERSION`; las revisiones del
 //!   manifiesto son informativas.
+//! - HU-050: la planificación versionada en `kanbania/` de un repositorio vinculado
+//!   (`repository.rs`) reutiliza el mismo formato, lectura, plan y aplicación, con el proyecto
+//!   vinculado como destino explícito del plan (entra en la huella).
 
 mod apply;
 mod export;
 mod package;
 mod plan;
+mod repository;
 mod snapshot;
 
 pub use apply::{
@@ -34,3 +38,7 @@ pub use apply::{
 };
 pub use export::{ExportProjectInput, ExportResult, export_project};
 pub use plan::{ImportAction, ImportEntityKind, ImportItem, ImportPreview};
+pub use repository::{
+    ApplyRepositoryPlanInput, REPOSITORY_PLAN_DIR, RepositoryPlan, RepositoryPlanInput,
+    apply_repository_plan, export_repository_plan, preview_repository_plan,
+};
