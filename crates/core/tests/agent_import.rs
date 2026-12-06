@@ -35,6 +35,8 @@ fn fake_secret() -> String {
 
 struct Env {
     _data: tempfile::TempDir,
+    // Mantiene viva la carpeta; por su ruta solo preguntan las pruebas de enlaces (Unix).
+    #[cfg_attr(not(unix), allow(dead_code))]
     workspace: tempfile::TempDir,
     store: Store,
     project: Project,
